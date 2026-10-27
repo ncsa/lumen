@@ -44,6 +44,8 @@ Admin keys **cannot chat**: they are for monitoring and the [admin API](#admin-a
 | `POST` | `/v1/embeddings` | Turn text or token ids into embedding vectors |
 | `POST` | `/v1/messages` | Anthropic Messages API, see [Anthropic API](anthropic.md) |
 | `POST` | `/v1/messages/count_tokens` | Estimate the prompt tokens of a Messages request |
+| `POST` | `/v1/systemone` | Answer typed questions about a state with per-answer probabilities |
+| `POST` | `/v1/decisions` | Answer OpenAI Decisions API questions about an input |
 | `GET` | `/v1/organization/users` | Admin API: list users (admin key only) |
 | `GET` | `/v1/organization/users/<user_id>` | Admin API: one user's details (admin key only) |
 
@@ -429,6 +431,46 @@ Embeddings are billed **per input token** at the model's input price: cost = `pr
 
 ---
 
+## Structured Decisions
+
+Lumen proxies the [structured decisions models](https://docs.vllm.ai/en/latest/models/structured_decisions_models/) for backends that serve them (e.g. Clef-Flash). Instead of generating text, these models answer typed questions about a state with a probability for every allowed answer, which suits classification and routing. Both endpoints are non-streaming and are authorized, metered and logged exactly like `/v1/chat/completions`: coins are charged from the upstream `usage` and the request appears in the log. A backend that does not serve the route (`404`, `405`) or the model (`501`) answers with a clear message that the model does not support structured decisions.
+
+A model that only answers decisions (for example Cloudflare's Clef) is marked `output_modalities: ["decision"]` in its configuration: chat, completions, messages and the audio routes refuse it with a `400`, and the web chat does not list it.
+
+`POST /v1/systemone` is vLLM's native format: `state` is what the questions are about, and `questions` maps a question id to `{type, instructions, criteria}` with types `choice`, `noul` and `score`. An optional `instructions`, `chat_template_kwargs`, `joint` and the media fields `images`, `audio`, `videos` are forwarded too.
+
+```bash
+curl https://lumen.example.com/v1/systemone \
+  -H "Authorization: Bearer sk_your_api_key_here" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "clef-flash",
+    "state": "We are hiring a nurse.",
+    "questions": {
+      "urgent": {"type": "noul", "instructions": "Is this a healthcare job?"}
+    }
+  }'
+```
+
+`POST /v1/decisions` implements OpenAI's [Decisions API](https://developers.openai.com/api/docs/guides/decisions), so the OpenAI Python SDK (3.26.0 or newer) calls it with `client.decisions.create(...)` once its `base_url` points at Lumen.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="https://lumen.example.com/v1", api_key="sk_your_api_key_here")
+decision = client.decisions.create(
+    model="clef-flash",
+    input="The package arrived with a broken screen.",
+    questions=[{"type": "predicate", "instructions": "Is the item damaged?"}],
+)
+print(decision.answers)
+```
+
+Both endpoints carry a `cache_salt` for prefix-cache isolation, the same rule chat completions follows: a stable per-account salt, or the client's own non-empty string.
+
+
+---
+
 ## Using Lumen in Third-Party Chat Tools
 
 Many desktop and web chat applications support custom OpenAI-compatible endpoints. Look for a setting labelled **API Base URL**, **Custom endpoint**, or **OpenAI-compatible server** and enter:
@@ -516,7 +558,9 @@ Access-Control-Max-Age: 600
 | `401` | Unknown, revoked or expired API key, or an admin or monitoring key whose owner is no longer an admin |
 | `403` | Your account does not have access to the requested model, or the key's type may not use the endpoint (see [Key types and access](#key-types-and-access)) |
 | `404` | Model not found |
+| `405` | Wrong method on an endpoint that exists |
 | `429` | Rate limit exceeded, or coin budget exhausted (see Rate Limits) |
+| `501` | The model's backend does not implement the requested endpoint (e.g. structured decisions) |
 | `503` | Model backend is currently unavailable |
 
 A `403` on a consume endpoint either means the model is blocked for your account or — for a model that requires acknowledgment you have not given — that you must acknowledge it first. The two need opposite reactions, so they are told apart by `code`:

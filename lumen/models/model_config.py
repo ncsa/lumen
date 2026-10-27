@@ -15,6 +15,12 @@ from .model_alias import ModelAlias
 #: ``output_modalities: ["embedding"]``.
 EMBEDDING_MODALITY = "embedding"
 
+#: The output modality that marks a structured decisions model, which answers
+#: typed questions on ``/v1/systemone`` and ``/v1/decisions`` and cannot chat.
+#: Sync does not detect it, so config.yaml sets it by hand:
+#: ``output_modalities: ["decision"]``.
+DECISION_MODALITY = "decision"
+
 #: The input modality that marks a speech-to-text model. The audio routes
 #: (``/v1/audio/transcriptions``, ``/v1/audio/translations``) refuse any model
 #: without it.
@@ -35,6 +41,18 @@ def is_embedding_model(config) -> bool:
     # Only the list (DB) and tuple (snapshot) shapes can hold the marker; a
     # scalar or a string stored by an older config is simply not one.
     return isinstance(value, (list, tuple)) and EMBEDDING_MODALITY in value
+
+
+def is_decision_model(config) -> bool:
+    """True when the model answers structured decisions rather than chatting.
+
+    Takes the same objects as is_embedding_model. The chat, completions,
+    messages and audio routes refuse a decision model with a 400, the web chat
+    hides it and the OpenCode config leaves it out; only ``/v1/systemone`` and
+    ``/v1/decisions`` serve it.
+    """
+    value = getattr(config, "output_modalities", None)
+    return isinstance(value, (list, tuple)) and DECISION_MODALITY in value
 
 
 def accepts_audio_input(config) -> bool:
@@ -95,7 +113,7 @@ class ModelConfig(db.Model):
     supports_function_calling: Mapped[Optional[bool]] = mapped_column(db.Boolean, comment="Whether the model supports tool/function-calling")
     # e.g. ["text", "image"]
     input_modalities: Mapped[Optional[Any]] = mapped_column(db.JSON, comment='Supported input types, e.g. ["text", "image"]')
-    # e.g. ["text"]; ["embedding"] marks an embedding model
+    # e.g. ["text"]; ["embedding"] marks an embedding model, ["decision"] a decision model
     output_modalities: Mapped[Optional[Any]] = mapped_column(db.JSON, comment='Supported output types, e.g. ["text"]')
     # Total context window in tokens (input + output)
     context_window: Mapped[Optional[int]] = mapped_column(db.Integer, comment="Total context window in tokens (input + output)")

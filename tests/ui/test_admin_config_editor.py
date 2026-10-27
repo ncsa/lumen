@@ -196,6 +196,21 @@ def test_editor_keeps_the_embedding_marker(editor):
     assert yaml.safe_load(cfg.read_text())["models"][0]["output_modalities"] == ["embedding"]
 
 
+def test_editor_keeps_the_decision_marker(editor):
+    """A decision model shows the decision box ticked and saves as ["decision"]."""
+    page, cfg, posted = editor
+    cfg.write_text(EMBEDDING_CONFIG.format(input="[text]", output="[decision]"))
+
+    page.goto(f"{ORIGIN}/admin/config")
+    page.click("#nav-models")
+    page.wait_for_selector("#mdl-out-decision")
+    assert page.is_checked("#mdl-out-decision")
+
+    page.click("#btn-save")
+    page.wait_for_selector("#cfg-toast >> text=Saved successfully")
+
+    assert posted[0]["models"][0]["output_modalities"] == ["decision"]
+
 @pytest.mark.parametrize("inp", ["[text]", "[text, image]"])
 def test_editor_leaves_an_empty_output_unknown(editor, inp):
     """An empty output list is ambiguous (models.dev sync writes it for chat

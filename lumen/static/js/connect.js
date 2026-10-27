@@ -116,8 +116,8 @@
   function openCodeConfig() {
     const models = {};
     // OpenCode chats, so embedding models (callable only through
-    // /v1/embeddings) are left out.
-    const chatModels = data.models.filter((m) => !m.embedding);
+    // /v1/embeddings) and decision models are left out.
+    const chatModels = data.models.filter((m) => !m.embedding && !m.decision);
     if (chatModels.length) {
       chatModels.forEach((m) => {
         const entry = { name: m.name + " via " + data.provider_name };

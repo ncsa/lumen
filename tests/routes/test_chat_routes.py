@@ -828,6 +828,28 @@ def test_chat_stream_rejects_embedding_model(app, auth_client, test_user, test_m
     assert "/v1/embeddings" in error
 
 
+def test_chat_hides_and_rejects_decision_model(app, auth_client, test_user, test_model, test_model_endpoint, monkeypatch):
+    """A decision model cannot chat: the picker leaves it out and a chat request is a clear 400."""
+    from lumen.extensions import db
+    from lumen.models.model_config import ModelConfig
+    _grant_unlimited_pool(app, test_user["id"])
+    with app.app_context():
+        db.session.get(ModelConfig, test_model["id"]).output_modalities = ["decision"]
+        db.session.commit()
+
+    def _no_upstream(*a, **kw):
+        raise AssertionError("a decision model must not reach the upstream")
+    monkeypatch.setattr("lumen.blueprints.chat.routes.send_message_stream", _no_upstream)
+
+    assert f'value="{test_model["model_name"]}"'.encode() not in auth_client.get("/chat").data
+    resp = auth_client.post("/chat/stream", json={
+        "messages": [{"role": "user", "content": "hi"}],
+        "model": test_model["model_name"],
+    })
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    assert "/v1/systemone" in resp.get_json()["error"]
+
+
 @pytest.mark.parametrize("own", [True, False])
 def test_chat_stream_embedding_type_only_disclosed_to_a_user_with_access(
     app, auth_client, test_user, test_model, test_model_endpoint, own,
