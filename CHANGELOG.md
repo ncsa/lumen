@@ -6,6 +6,7 @@ All notable changes to Lumen will be documented in this file.
 
 ### Added
 - The API Reference endpoint table marks each `/v1/` endpoint as OpenAI-compatible, Anthropic-compatible or Lumen only.
+- Add `GET /v1/me`, returning the signed-in user's profile and per-model usage for a UTC calendar month (default: current; `?period=all` for lifetime) as JSON via the session or a personal API key; project and OAuth-issued keys are refused. (#72)
 
 ## [2.5.1] - 2026-12-13
 
