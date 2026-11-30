@@ -147,6 +147,7 @@ Each model can have one or more endpoints:
 | `url` | Base URL of the backend server (e.g. `https://internal-server/v1`) |
 | `api_key` | API key required by the backend |
 | `model` | The model name the endpoint actually expects (defaults to the parent `name` if omitted) |
+| `max_inflight` | Optional. Requests running at once on this endpoint (integer ≥ 1); overrides the model's `scheduling.max_inflight`. See [Scheduling](#scheduling) |
 
 Setting `model` to a different value lets Lumen map its internal model name to whatever the endpoint calls the same model. This is useful when a single server serves multiple variants.
 
@@ -173,6 +174,36 @@ You can configure multiple endpoints for one model to distribute load:
 ```
 
 The models page shows how many of those endpoints are healthy. If all endpoints for a model are down, the model shows a "down" status and the chat interface hides it.
+
+## Scheduling
+
+> **Takes effect in a later release.** These keys are validated now but not yet used; request handling is unchanged.
+
+A model can override any of the global [`scheduling.defaults`](config-scheduling.md) under its own `scheduling:` block, and each endpoint can set its own `max_inflight`:
+
+```yaml
+  - name: phi3
+    input_cost_per_million: 0.0
+    output_cost_per_million: 0.0
+    scheduling:
+      max_inflight: 8      # per endpoint, unless the endpoint sets its own
+      max_queue: 50
+    endpoints:
+      - url: http://gpu-server.internal/v1
+        api_key: internal-key
+        max_inflight: 4    # this endpoint only
+```
+
+| Key | Allowed | Description |
+|-----|---------|-------------|
+| `scheduling.max_inflight` | integer ≥ 1 | Requests running at once on each of this model's endpoints |
+| `scheduling.max_queue` | integer ≥ 0 | Requests waiting for this model (`0` = no queue) |
+| `scheduling.max_wait` | number > 0 | Seconds a request may wait before a 429 |
+| `scheduling.affinity_ttl` | number ≥ 0 | Seconds a session prefers its last endpoint (`0` = off) |
+| `scheduling.affinity_grace` | number ≥ 0 | Seconds to wait for the preferred endpoint (`0` = never wait) |
+| `endpoints[].max_inflight` | integer ≥ 1 | Overrides `max_inflight` for one endpoint |
+
+Any key left out uses the global default. Priority settings are global only. An unknown key or an out-of-range value rejects the whole config; see [Request Scheduling](config-scheduling.md#validation).
 
 ## Ollama (Local Models)
 

@@ -95,6 +95,7 @@ When running, Lumen watches `config.yaml` for changes and automatically reloads 
 | `api.keys.ttl` | Change the max/default API key lifetime (keys created afterwards; existing keys keep their expiry) |
 | `app.llmhub_url` | Show, change or hide the LLMHub link on the Models page |
 | `models[*].auto_cache_price` | Turn models.dev cache-price autofill on or off (applies on the next Update) |
+| `scheduling.enabled` / `scheduling.defaults` / `scheduling.priority` | Change [request scheduling](config-scheduling.md) settings |
 
 ## Changes That Require a Restart
 
@@ -111,6 +112,7 @@ Some settings are read only at startup and cannot be hot-reloaded. Lumen logs a 
 | `api.prometheus.enabled` | Metrics collector is initialized at startup |
 | `api.prometheus.multiproc_dir` | Multi-process aggregation directory |
 | `rate_limiting.storage_url` | Redis connection is established at startup, and it also selects the live-state backend |
+| `scheduling.store.url` | The scheduling store's Redis client is built once at startup |
 
 > **`app.encryption_key`** is as dangerous to rotate at runtime as it is to change at all — a new value invalidates every stored API key hash. See [Security Notes](#security-notes).
 

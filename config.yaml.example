@@ -134,6 +134,25 @@ rate_limiting:
   # storage_url: redis://localhost:6379/0  # omit for in-memory (single-process); requires restart to change
   limit: "30 per minute"  # per authenticated user identity; on /v1, chat, completions, messages and audio share one per-key budget, count_tokens and acknowledge each have their own, model listing and usage are not counted
 
+# Request scheduling for self-hosted GPU endpoints. Validated now; the scheduler
+# that applies these limits arrives in a later release, so request handling does
+# not change yet. Every key below is shown at its default. See docs/admin/config-scheduling.md.
+scheduling:
+  enabled: true            # hot-reloads; set false to turn scheduling off without a restart
+  # store:
+  #   url: redis://localhost:6379/1  # redis:// or rediss:// only; omit to reuse rate_limiting.storage_url; requires restart to change
+  defaults:                # each can be overridden per model under models[].scheduling
+    max_inflight: 16       # requests running at once per endpoint (>= 1); endpoints[].max_inflight overrides it
+    max_queue: 200         # requests waiting per model (0 = no queue: 429 as soon as the limit is hit)
+    max_wait: 120          # seconds a request may wait in the queue before a 429 (> 0)
+    affinity_ttl: 300      # seconds a session prefers its last endpoint (0 = affinity off)
+    affinity_grace: 2      # seconds to wait for the preferred endpoint (0 = never wait)
+  priority:
+    default: 0             # priority of a request; higher runs sooner
+    max_advantage: 60      # effective priority is clamped to [-max_advantage, +max_advantage] seconds (0 = strict FIFO)
+    usage_half_life: 1800  # seconds for a key's recent usage to decay by half (> 0)
+    usage_weight: 5        # how strongly recent usage lowers priority (0 = no usage penalty)
+
 # Groups — memberships, coin pools, model grants, and auto-join rules — are
 # managed in the app (each group's page), not here. There is no group_rules
 # config section. Auto-join rules match
@@ -201,6 +220,9 @@ models:
   - name: phi3
     input_cost_per_million: 0.0
     output_cost_per_million: 0.0
+    scheduling:                 # optional; overrides scheduling.defaults for this model (any subset of its keys)
+      max_inflight: 8
+      max_queue: 50
     endpoints:
       - url: http://localhost:11434/v1
         api_key: ollama
@@ -208,3 +230,4 @@ models:
       - url: http://gpu-server.internal/v1
         api_key: internal-key
         model: phi-3-mini-128k-instruct   # different name at the internal endpoint
+        max_inflight: 4                   # optional; overrides the model's max_inflight for this endpoint only (>= 1)

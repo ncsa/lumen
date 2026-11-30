@@ -26,6 +26,7 @@ dependencies = [
     "bleach>=6.0",
     "psutil>=7",
     "cryptography>=42",
+    "pydantic>=2",
 ]
 
 [project.scripts]
