@@ -45,6 +45,10 @@ defaults:
     refresh: 0.1
     starting: 50
 
+# No Redis in development, so keep scheduling off rather than log that it has no store.
+scheduling:
+  enabled: false
+
 # Fold usage totals often in development, so they show up quickly.
 stats:
   fold_interval: 10

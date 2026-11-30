@@ -96,6 +96,28 @@ def test_prometheus_without_token_is_disabled(tmp_path, monkeypatch, caplog):
         assert client.get("/metrics").status_code == HTTPStatus.NOT_FOUND
 
 
+def test_scheduling_store_url_logs_the_restart_warning(tmp_path, monkeypatch, caplog):
+    data = _base_config()
+    data["scheduling"] = {"store": {"url": "redis://localhost:6379/1"}}
+    with caplog.at_level(logging.WARNING):
+        app = _build(tmp_path, monkeypatch, data, record_workers=True)
+    assert app.config["SCHEDULING"].store.url == "redis://localhost:6379/1"
+    assert any("scheduling.store.url requires a restart" in r.getMessage() for r in caplog.records)
+
+
+def test_bad_scheduling_block_starts_with_scheduling_off_and_skips_the_sync(
+    tmp_path, monkeypatch, caplog, capsys,
+):
+    """Fail open: the app still starts, but nothing from the bad file reaches the database."""
+    data = _base_config()
+    data["scheduling"] = {"defaults": {"max_inflight": 0}}
+    with caplog.at_level(logging.ERROR):
+        app = _build(tmp_path, monkeypatch, data, record_workers=True)
+    assert app.config["SCHEDULING"].enabled is False
+    assert any("scheduling is off" in r.getMessage() for r in caplog.records)
+    assert "Could not sync models from yaml" in capsys.readouterr().err
+
+
 def test_dev_user_in_production_mode_exits(tmp_path, monkeypatch, caplog):
     data = _base_config()
     data["app"]["debug"] = False

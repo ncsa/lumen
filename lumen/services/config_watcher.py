@@ -11,6 +11,7 @@ from markupsafe import Markup
 from lumen.commands import model_alias_config_errors, sync_models_from_yaml
 from lumen.services import model_cache
 from lumen.services.key_expiry import parse_key_ttl
+from lumen.services.scheduling_config import SchedulingConfig, parse_scheduling, scheduling_config_errors
 from lumen.services.stats_fold import DEFAULT_FOLD_INTERVAL, DEFAULT_FOLD_LAG
 
 _ANNOUNCEMENT_ALLOWED_TAGS = {"a", "b", "br", "em", "i", "li", "ol", "p", "strong", "ul"}
@@ -123,6 +124,7 @@ def validate_config_structure(data) -> list:
                     or not math.isfinite(value) or value <= 0
                 ):
                     errors.append(f"stats.{key} must be a positive number of seconds")
+    errors.extend(scheduling_config_errors(data))
     models = data.get("models") or []
     if not isinstance(models, list):
         return errors + ["models: must be a list"]
@@ -353,6 +355,15 @@ def apply_hot_config(app, yaml_data: dict):
     keys_cfg = (api_cfg.get("keys") if isinstance(api_cfg, dict) else None) or {}
     app.config["KEY_TTL"] = _key_ttl(keys_cfg if isinstance(keys_cfg, dict) else {})
 
+    # The scheduling block. enabled, defaults and priority reload hot; store.url is
+    # restart-only. A block that does not parse turns scheduling off (fail open)
+    # rather than raising, so startup and the rest of a reload still complete.
+    try:
+        app.config["SCHEDULING"] = parse_scheduling(yaml_data)
+    except ValueError as e:
+        logger.error("config.yaml: invalid scheduling block, scheduling is off: %s", e)
+        app.config["SCHEDULING"] = SchedulingConfig(enabled=False)
+
     # api_key_required refuses non-ASCII bearer tokens, so such a monitor token
     # can never match. Never log the value: it is a credential.
     monitor_token = _resolve_path(yaml_data, ("api", "monitoring", "token"))
@@ -423,6 +434,9 @@ RESTART_REQUIRED = [
     # this list, so the config editor offered a hot reload that silently did
     # nothing -- the process kept the old storage while the UI said it had changed.
     ("rate_limiting", "storage_url"),
+    # The store client is built once from this URL. scheduling.enabled is
+    # deliberately absent: it reloads hot, as a kill switch.
+    ("scheduling", "store", "url"),
 ]
 
 
@@ -447,6 +461,7 @@ SENSITIVE_KEYS = [
     ("api", "prometheus", "debug_token"),
     ("api", "monitoring", "token"),
     ("rate_limiting", "storage_url"),
+    ("scheduling", "store", "url"),
 ]
 
 
@@ -655,6 +670,9 @@ def _watcher(app, config_path):
                 if not config_version_ok(new_data or {}):
                     config_errors.append(CONFIG_VERSION_ERROR)
                 config_errors.extend(removed_config_key_errors(new_data or {}))
+                # A bad scheduling block is a bad file, not a database outage:
+                # skip it here rather than let the sync fail and retry with backoff.
+                config_errors.extend(scheduling_config_errors(new_data or {}))
                 if config_errors:
                     logger.error("config_watcher: reload skipped — %s", "; ".join(config_errors))
                     continue

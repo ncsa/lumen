@@ -34,6 +34,7 @@ from lumen.models.model_stat import ModelStat
 from lumen.models.request_log import RequestLog
 from lumen.services.erasure import _erase_dependents, _ghost_keys, get_or_create_ghost, groups_losing_owner, merge_stats_into
 from lumen.services.llm import _bump
+from lumen.services.scheduling_config import scheduling_config_errors
 from lumen.services.stats_cutover import lock_fold_state
 from lumen.services.stats_fold import TOTALS, fold_increments, window_sums
 from lumen.services.timescale_health import extension_versions
@@ -381,6 +382,8 @@ def _reconcile_aliases(config, model_def):
 def sync_models_from_yaml(yaml_data):
     """Upsert ModelConfig and ModelEndpoint rows from yaml_data. Must run inside an app context."""
     validate_model_aliases(yaml_data)
+    if errors := scheduling_config_errors(yaml_data):
+        raise ValueError("; ".join(errors))
     for model_def in yaml_data.get("models", []):
         config = db.session.execute(select(ModelConfig).filter_by(model_name=model_def["name"])).scalar_one_or_none()
         if not config:

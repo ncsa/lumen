@@ -9,6 +9,7 @@ All notable changes to Lumen will be documented in this file.
 - `lumen.sh` adds `--aliases` and remembers the `--aliases`/`--no-aliases` choice in `config.ini` as `aliases = true/false`. (#734)
 - Add admin (sk_admin_, max 1-week TTL) and monitoring (sk_monitor_) API key types for admins; api.monitoring.token is deprecated (#737)
 - Read-only admin API with admin keys: GET /v1/organization/users and /v1/organization/users/{user_id} (#736)
+- Add the `scheduling:` config block, per-model `scheduling` overrides and endpoint `max_inflight`; they are validated on every load path but not used yet, so request handling is unchanged (#480, #781)
 
 ### Changed
 
