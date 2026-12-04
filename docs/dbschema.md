@@ -330,6 +330,7 @@ erDiagram
 - [group\_rules](#group_rules)
 - [group\_limits](#group_limits)
 - [entity\_managers](#entity_managers)
+- [project\_invitations](#project_invitations)
 - [model\_stats](#model_stats)
 - [entity\_stats](#entity_stats)
 - [stats\_fold\_state](#stats_fold_state)
@@ -439,6 +440,7 @@ Pending or handled API-key requests created by the OAuth device flow (`/oauth/de
 | `auth_code_hash` | String(64) | YES | SHA-256 hash of the short-lived authorization code, set at approval. Unique. |
 | `auth_code_expires_at` | DateTime | YES | UTC expiry of the authorization code (60s after approval) |
 | `entity_id` | Integer (FK → entities) | YES | Approving entity; set at approval. Cascades on delete. |
+| `project_id` | Integer (FK → entities) | YES | Owning project for a project device grant; null for personal keys. Cascades on delete. |
 | `overwrite` | Boolean | NO | Approver agreed to replace an existing same-name key (executed at mint). Default `false`. |
 | `ttl` | BigInteger | YES | Key TTL in seconds (`0` = never): the `ttl` the request asked for (null if none), replaced at approval by the approver's choice, checked against the `api.keys.ttl` cap. The minted key's `expires_at` is mint time plus this. |
 | `approved_at` | DateTime | YES | UTC approval timestamp |
@@ -628,6 +630,12 @@ Coin budget configuration for a group. Works identically to `entity_limits` but 
 | `starting_coins` | Numeric(12,6) | NO | Coins granted when the group is first created or reset |
 
 ---
+
+## project_invitations
+
+Pending user-role invitations live in `project_invitations` until first verified
+email match. Rows have an integer primary key, a public UUID, an exact email
+and a project FK (ON DELETE CASCADE); the (email, project_id) pair is unique.
 
 ## entity_managers
 

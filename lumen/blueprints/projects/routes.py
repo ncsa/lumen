@@ -1,4 +1,5 @@
 import hashlib
+import re
 from http import HTTPStatus
 from uuid import UUID
 
@@ -23,6 +24,7 @@ from lumen.models.entity_balance import EntityBalance
 from lumen.models.entity_limit import EntityLimit
 from lumen.models.entity_manager import (
     EntityManager,
+    ProjectInvitation,
     get_managed_projects,
     get_project_owner,
     get_project_role,
@@ -345,6 +347,8 @@ def detail(sid):
         caller_role=caller_role,
         can_manage=can_manage,
         can_add_members=can_add_members,
+        invitations=db.session.scalars(select(ProjectInvitation).filter_by(project_id=sid).order_by(ProjectInvitation.email)).all()
+        if can_add_members else [],
         key_limit_reached=key_limit_reached,
         show_key_creators=not plain_user,
         can_acknowledge=not plain_user,
@@ -516,7 +520,16 @@ def add_project_member(sid):
 
     user = db.session.execute(select(Entity).filter_by(email=email, entity_type="user")).scalar_one_or_none()
     if not user:
-        return jsonify({"error": "User not found"}), HTTPStatus.NOT_FOUND
+        if role != "user" or len(email) > 256 or not re.fullmatch(r"[^@\s]+@[^@\s]+", email):
+            return jsonify({"error": "Invitations require an email address and the user role"}), HTTPStatus.BAD_REQUEST
+        invitation = ProjectInvitation(project_id=sid, email=email)
+        db.session.add(invitation)
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            return jsonify({"error": "Invitation already exists"}), HTTPStatus.CONFLICT
+        return jsonify({"invitation_id": str(invitation.uuid), "email": email, "name": email}), HTTPStatus.CREATED
 
     existing = db.session.execute(
         select(EntityManager).filter_by(user_entity_id=user.id, project_entity_id=sid)
@@ -566,12 +579,28 @@ def remove_project_member(sid, uid):
         return jsonify({"error": "Only the owner can remove managers"}), HTTPStatus.FORBIDDEN
 
     db.session.delete(target_assoc)
+    # Only device-issued project keys are bound to continued membership.
+    db.session.execute(update(APIKey).where(
+        APIKey.entity_id == sid, APIKey.created_by_entity_id == uid,
+        APIKey.client_id.is_not(None), APIKey.revoked_at.is_(None),
+    ).values(revoked_at=utcnow(), revoked_by_entity_id=entity_id))
     try:
         db.session.commit()
     except IntegrityError:
         # fk_entities_owner_membership: ownership moved to this user concurrently.
         db.session.rollback()
         return jsonify({"error": "Transfer ownership before removing the owner"}), HTTPStatus.CONFLICT
+    return "", HTTPStatus.NO_CONTENT
+
+
+@projects_bp.delete("/projects/<uuid:sid>/invitations/<uuid:uid>")
+@login_required
+def withdraw_invitation(sid, uid):
+    project = _project_or_404(sid)
+    _require_project_manager(g.entity_id, project.id)
+    invitation = db.first_or_404(select(ProjectInvitation).filter_by(uuid=uid, project_id=project.id).with_for_update())
+    db.session.delete(invitation)
+    db.session.commit()
     return "", HTTPStatus.NO_CONTENT
 
 

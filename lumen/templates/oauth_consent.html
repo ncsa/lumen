@@ -32,7 +32,7 @@
   <dt class="col-sm-3">Server:</dt>
   <dd class="col-sm-9">{{ request.host }}</dd>
   <dt class="col-sm-3">Approving as:</dt>
-  <dd class="col-sm-9">{{ session.get('entity_email') or session.get('entity_name') }}</dd>
+  <dd class="col-sm-9">{{ approver_email or session.get('entity_email') or session.get('entity_name') }}</dd>
 </dl>
 
 {% if req.flow == 'device' %}
@@ -50,9 +50,22 @@
 <p>Only approve if you came here from this site.</p>
 {% endif %}
 
-<form method="post" action="{{ url_for('oauth.consent') }}" class="mt-2">
+{% if req.flow == 'device' and not projects %}
+<a href="{{ url_for('oauth.device_page', code=req.user_code, project=1) }}">Use a project instead</a>
+{% endif %}
+<form method="post" action="{{ url_for('oauth.project_consent' if projects else 'oauth.consent') }}" class="mt-2">
   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
   <input type="hidden" name="request_id" value="{{ req.uuid }}">
+  {% if projects %}
+  <label class="form-label" for="approval-project">Project billed for this key</label>
+  <select class="form-select" name="project" id="approval-project" required>
+    {% for p in projects %}<option value="{{ p.uuid }}">{{ p.name }}</option>{% endfor %}
+  </select>
+  <div class="form-check mt-2">
+    <input class="form-check-input" type="checkbox" id="replace-device-key" name="overwrite">
+    <label class="form-check-label" for="replace-device-key">Replace my existing device key named {{ req.requested_name }} in this project</label>
+  </div>
+  {% endif %}
 
   {% if existing_key %}
   <h2 class="h5 mt-4">Existing key</h2>
@@ -74,6 +87,7 @@
   <h2 class="h5 mt-4">Key expiry</h2>
   {% with ttl_select_id = 'consent-key-ttl', ttl_select_name = 'ttl' %}{% include '_key_ttl_select.html' %}{% endwith %}
 
+  {% if not projects %}
   <h2 class="h5 mt-4">Models</h2>
   <p>This key can use the following models:</p>
   <div class="table-responsive mb-3">
@@ -115,6 +129,7 @@
     </table>
   </div>
 
+  {% endif %}
   <div id="consent-status" role="status" aria-live="polite" class="mt-3">
     {% if error %}<div class="text-danger fw-semibold">{{ error }}</div>{% endif %}
   </div>

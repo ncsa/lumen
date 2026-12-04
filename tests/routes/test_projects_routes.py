@@ -671,12 +671,13 @@ def test_add_manager_succeeds(app, admin_client, service_project, test_user):
         assert assoc.role == "user"  # role defaults to user
 
 
-def test_add_manager_unknown_email_returns_404(admin_client, service_project):
+def test_unknown_email_creates_pending_invitation(admin_client, service_project):
     resp = admin_client.post(
         f"/projects/{service_project['uuid']}/users",
         json={"email": "nobody@example.com"},
     )
-    assert resp.status_code == HTTPStatus.NOT_FOUND
+    assert resp.status_code == HTTPStatus.CREATED
+    assert resp.json["invitation_id"] and "user_id" not in resp.json
 
 
 def test_add_manager_duplicate_returns_409(admin_client, managed_project, test_user):

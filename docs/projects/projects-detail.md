@@ -131,3 +131,15 @@ Click **Edit expiry** to give a key a new lifetime, counted from now. Like **Rot
 This table shows which models this project can use and how much it has consumed on each. Models awaiting acknowledgment remain visible; models blocked for the project and disabled, expired, or deleted models are omitted without exposing their metadata. The columns and access badges are the same as on the [Profile page](../guides/profile.md#model-access).
 
 If a model shows **Needs consent**, the owner or a manager (or an admin) can click it to grant acknowledgment on behalf of the project, making the model available to all API keys associated with this project. Users see **Needs consent: ask a project manager** instead, and need a manager or the owner to acknowledge the model.
+## Project device access
+
+**Add User** accepts the full email address of someone
+who has never signed in. Invite them with the **User** role. A manager can
+withdraw the pending invitation from the members list. The email must match
+the identity provider's verified email exactly.
+
+Start the usual CLI authorization and open its device link. Choose **Approve a
+project API key instead**, authenticate with your institution, compare the device
+code, then select the project and approve. The CLI uses the project's model
+permissions and budget. This approval does not sign the browser in to web chat.
+Removing the member revokes their device-issued keys in that project.

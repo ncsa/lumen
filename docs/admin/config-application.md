@@ -284,3 +284,15 @@ All of the following environment variables take precedence over the correspondin
 - **`app.secret_key`** is used for Flask session signing. If leaked, an attacker can forge user sessions. In production, inject a randomly generated value of at least 32 characters via `LUMEN_SECRET_KEY`.
 - **`app.encryption_key`** is used to hash API keys and encrypt upstream endpoint credentials stored in the database. Rotating this value invalidates **all** existing user API keys and makes existing encrypted credentials unreadable. Inject a separate randomly generated value of at least 32 characters via `LUMEN_ENCRYPTION_KEY`.
 - Never commit `config.yaml` with real secrets to a shared repository. Use `config.yaml.example` as a template and keep your live config file in a private location or inject secrets via environment variables.
+## Project-only device approval
+
+Project approval uses the existing OIDC client, callback and provider parameters,
+including the institution picker settings. There is no feature switch. The
+provider must authenticate the user and verify their email; a project invitation
+cannot override a provider denial. Project membership grants access to the
+selected project's API, not to web chat. Ordinary web login policy is unchanged.
+
+Run the database upgrade and update all application workers together before
+serving device requests. Do not serve project approvals with mixed versions.
+Downgrading the migration discards project approvals and revokes project device
+keys; manual project keys and personal keys are unaffected.
