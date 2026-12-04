@@ -1,10 +1,24 @@
 from typing import Literal, Optional
+from uuid import UUID, uuid4
 
 from sqlalchemy import select
 from sqlalchemy.orm import Mapped, aliased, mapped_column, relationship
 
 from ..extensions import db
 from .entity import Entity
+
+
+class ProjectInvitation(db.Model):
+    __tablename__ = "project_invitations"
+    __table_args__ = (
+        db.UniqueConstraint("email", "project_id", name="uq_project_invitation"),
+        {"comment": "Pending user-role memberships claimed by verified email"},
+    )
+
+    id: Mapped[int] = mapped_column(db.Integer, primary_key=True, comment="Primary key")
+    uuid: Mapped[UUID] = mapped_column(db.Uuid, unique=True, default=uuid4, comment="Opaque identifier for external use only")
+    project_id: Mapped[int] = mapped_column(db.Integer, db.ForeignKey("entities.id", ondelete="CASCADE"), comment="Inviting project")
+    email: Mapped[str] = mapped_column(db.String(256), comment="Exact email the provider must verify")
 
 
 class EntityManager(db.Model):

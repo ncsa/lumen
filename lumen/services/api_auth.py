@@ -10,6 +10,7 @@ from datetime import timedelta
 from http import HTTPStatus
 
 from sqlalchemy import or_, select, update
+from sqlalchemy.orm import aliased
 
 from lumen.decorators import is_admin_eligible
 from lumen.extensions import db
@@ -47,9 +48,14 @@ def resolve_api_key(token: str) -> tuple[APIKey, Entity] | KeyRejected:
 
     The caller still has to check that ``key_type`` may use its route.
     """
+    # Member removal revokes these keys transactionally. A disabled or erased
+    # creator also loses access, without a membership lookup on model calls.
+    creator = aliased(Entity)
+    active_creator = select(creator.id).where(creator.id == APIKey.created_by_entity_id, creator.active).exists()
     row = db.session.execute(
         select(APIKey, Entity).join(Entity, Entity.id == APIKey.entity_id)
-        .where(APIKey.key_hash == hash_api_key(token))
+        .where(APIKey.key_hash == hash_api_key(token),
+               or_(Entity.entity_type != "project", APIKey.client_id.is_(None), active_creator))
     ).one_or_none()
     if not row or row.APIKey.revoked_at is not None or revoke_if_expired(row.APIKey):
         return INVALID_KEY

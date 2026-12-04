@@ -206,6 +206,13 @@
       {% else %}
       <tr><td colspan="{{ 4 if can_add_members else 3 }}" class="text-muted text-center">No members.</td></tr>
       {% endfor %}
+      {% for invitation in invitations %}
+      <tr><td>Pending invitation</td><td>{{ invitation.email }}</td><td>User</td><td>
+        <button class="btn btn-sm btn-outline-danger"
+                onclick='removeMember({{ invitation.uuid|string|tojson }}, {{ invitation.email|tojson }}, "invitations")'
+                aria-label="Withdraw invitation for {{ invitation.email }}">Withdraw</button>
+      </td></tr>
+      {% endfor %}
     </tbody>
   </table>
 </div>
@@ -343,7 +350,7 @@
 {% if can_add_members %}
 <!-- Add Member Modal -->
 {% call user_search_modal('addMemberModal', 'Add User', 'add-member-email', 'member-suggestions', 'add-member-btn', 'Add User',
-   'Search for a user by name or email address.') %}
+   'Search for a user or invite a new user by exact email address.') %}
 <div class="mt-3">
   <label for="add-member-role" class="form-label">Role</label>
   <select id="add-member-role" class="form-select">
@@ -770,9 +777,9 @@ async function addMember() {
 document.getElementById("add-member-btn").addEventListener("click", addMember);
 
 // Remove member
-async function removeMember(uid, name) {
+async function removeMember(uid, name, collection = "users") {
   if (!await appConfirm(`Remove ${name} from this project?`, { title: "Remove Member", okLabel: "Remove", okClass: "btn-danger" })) return;
-  const resp = await fetch("/projects/" + PROJECT_ID + "/users/" + uid, { method: "DELETE", headers: { "X-CSRFToken": csrfToken } });
+  const resp = await fetch("/projects/" + PROJECT_ID + "/" + collection + "/" + uid, { method: "DELETE", headers: { "X-CSRFToken": csrfToken } });
   if (resp.ok) { location.reload(); return; }
   const d = await resp.json().catch(() => ({}));
   appAlert(d.error || "Failed to remove member.");

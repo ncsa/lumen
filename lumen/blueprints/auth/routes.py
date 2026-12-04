@@ -1,16 +1,19 @@
 import hashlib
 import logging
 from http import HTTPStatus
+from uuid import UUID
 
-from flask import Blueprint, abort, current_app, g, jsonify, redirect, render_template, session, url_for
+from flask import Blueprint, abort, current_app, g, jsonify, redirect, render_template, request, session, url_for
 from flask_wtf.csrf import generate_csrf
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from lumen.decorators import login_session
 from lumen.extensions import db, oauth
+from lumen.models.auth_request import AuthRequest
 from lumen.models.entity import Entity
 from lumen.models.entity_balance import EntityBalance
+from lumen.models.entity_manager import EntityManager, ProjectInvitation, get_managed_projects
 from lumen.models.group import Group
 from lumen.models.group_member import GroupMember
 from lumen.services.llm import get_pool_limit
@@ -207,10 +210,29 @@ def callback():
     if email_unverified and not current_app.config.get("OAUTH2_ALLOW_UNVERIFIED_EMAIL", False):
         return "Your identity provider reports this email address as unverified.", HTTPStatus.FORBIDDEN
 
+    # Authlib validated the returned state above. Only the project device view
+    # issues states in this namespace; never infer the flow from a return URL.
+    state = request.args.get("state", "")
+    verified = ev is True or (isinstance(ev, str) and ev.lower() == "true")
+    device = None
+    if state.startswith("project:"):
+        if not verified:
+            abort(HTTPStatus.FORBIDDEN)
+        device = db.session.scalar(select(AuthRequest).where(
+            AuthRequest.uuid == UUID(state.split(":")[1]), AuthRequest.flow == "device",
+            AuthRequest.status == "pending", AuthRequest.expires_at > utcnow(),
+        ))
+        if device is None:
+            abort(HTTPStatus.BAD_REQUEST)
+
+    invitations = db.session.scalars(select(ProjectInvitation).filter_by(email=email).with_for_update()).all() if verified else []
+
     name = userinfo.get("name") or userinfo.get("given_name") or email.split("@")[0]
 
     entity = db.session.execute(select(Entity).filter_by(email=email, entity_type="user")).scalar_one_or_none()
     if not entity:
+        if device and not invitations:
+            abort(HTTPStatus.FORBIDDEN)
         entity = Entity(
             entity_type="user",
             email=email,
@@ -226,6 +248,20 @@ def callback():
     else:
         entity.name = name
         entity.initials = make_initials(name)
+
+    for invite in invitations:
+        if not db.session.scalar(select(EntityManager.id).filter_by(user_entity_id=entity.id, project_entity_id=invite.project_id)):
+            db.session.add(EntityManager(user_entity_id=entity.id, project_entity_id=invite.project_id, role="user"))
+        db.session.delete(invite)
+    if device:
+        if not any(p.active for p in get_managed_projects(entity.id)):
+            abort(HTTPStatus.FORBIDDEN)
+        db.session.commit()
+        session.pop("project_consent_request_id", None)
+        session.pop("device_project_code", None)
+        session.pop("oauth_return_to", None)
+        session["project_approval"] = [str(device.uuid), str(entity.uuid)]
+        return redirect(url_for("oauth.device_page", code=device.user_code, project="1"))
 
     sync_auto_memberships(entity, userinfo=userinfo)
     db.session.commit()

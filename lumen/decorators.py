@@ -44,7 +44,8 @@ def login_session(entity):
     consent page is rendered again after login, which binds it afresh;
     ``oauth_return_to`` stays so the login round trip still lands there.
     """
-    for key in ("entity_id", "oauth_consent_request_id", "oauth_consent_state"):
+    for key in ("entity_id", "oauth_consent_request_id", "oauth_consent_state",
+                "project_approval", "project_consent_request_id", "device_project_code"):
         session.pop(key, None)
     session["entity_uuid"] = str(entity.uuid)
     session["entity_name"] = entity.name

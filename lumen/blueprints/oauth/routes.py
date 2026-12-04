@@ -22,16 +22,17 @@ from http import HTTPStatus
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID
 
-from flask import Blueprint, g, jsonify, make_response, redirect, render_template, request, session, url_for
+from flask import Blueprint, abort, current_app, g, jsonify, make_response, redirect, render_template, request, session, url_for
 from sqlalchemy import case, delete, select, update
 from sqlalchemy.exc import IntegrityError
 
 from lumen.blueprints.profile.routes import key_secret_fields, set_key_secret
 from lumen.decorators import login_required
-from lumen.extensions import _chat_entity_id, _chat_limit, db, limiter
+from lumen.extensions import _chat_entity_id, _chat_limit, db, limiter, oauth
 from lumen.models.api_key import KEY_TYPE_NORMAL, APIKey
 from lumen.models.auth_request import AuthRequest
 from lumen.models.entity import Entity
+from lumen.models.entity_manager import EntityManager, get_managed_projects
 from lumen.models.entity_model_consent import EntityModelConsent
 from lumen.models.model_config import ModelConfig
 from lumen.services.key_expiry import key_expires_at, key_ttl_choices, resolve_key_ttl
@@ -218,18 +219,18 @@ def device_authorization():
 @oauth_bp.route("/device")
 @limiter.limit(_chat_limit, key_func=_chat_entity_id)
 def device_page():
-    if not g.get("entity_id"):
+    code = request.args.get("code")
+    if not code:
+        return render_template("device_code_entry.html", hide_nav=True)
+    project_flow = request.args.get("project") == "1"
+    if not g.get("entity_id") and not project_flow:
         # Stash where we came from so the login round trip lands back here;
         # auth.callback / auth.devlogin / landing honour the fixed destination.
-        code = request.args.get("code")
-        session["oauth_return_to"] = (
-            url_for("oauth.device_page", code=code) if code else url_for("oauth.device_page")
-        )
+        session["device_project_code"] = _normalize_user_code(code)
+        session["oauth_return_to"] = url_for("oauth.device_page", code=code)
         return redirect(url_for("auth.landing"))
-    if not request.args.get("code"):
-        return render_template("device_code_entry.html", hide_nav=True)
 
-    code = _normalize_user_code(request.args.get("code", ""))
+    code = _normalize_user_code(code)
     req = db.session.execute(
         select(AuthRequest).where(
             AuthRequest.user_code == code,
@@ -240,6 +241,17 @@ def device_page():
     ).scalar_one_or_none() if code else None
     if req is None:
         return redirect(url_for("oauth.error_page", reason="unknown_code"))
+    if project_flow:
+        binding = session.get("project_approval")
+        if binding and binding[0] == str(req.uuid):
+            return _render_project_consent(req, _project_approver(req))
+        # Binding the request to Authlib's validated OAuth state prevents
+        # another tab or a return URL from changing the callback's purpose.
+        params = dict(current_app.config.get("OAUTH2_PARAMS", {}))
+        params["state"] = f"project:{req.uuid}:{secrets.token_urlsafe(24)}"
+        return oauth.provider.authorize_redirect(
+            redirect_uri=url_for("auth.callback", _external=True), **params,
+        )
     return _render_consent(req)
 
 
@@ -310,14 +322,40 @@ def authorize():
 @limiter.limit(_chat_limit, key_func=_chat_entity_id)
 @login_required
 def consent():
-    entity_id = g.entity_id
+    return _consent()
+
+
+@oauth_bp.post("/oauth/project-consent")
+@limiter.limit(_chat_limit, key_func=_chat_entity_id)
+def project_consent():
+    return _consent(project_flow=True)
+
+
+def _project_approver(req):
+    binding = session.get("project_approval")
+    if not binding or binding[0] != str(req.uuid) or req.flow != "device" or req.expires_at <= utcnow():
+        abort(HTTPStatus.FORBIDDEN)
+    return db.first_or_404(select(Entity).filter_by(uuid=UUID(binding[1]), entity_type="user", active=True))
+
+
+def _render_project_consent(req, user, error=None):
+    projects = [p for p in get_managed_projects(user.id) if p.active]
+    if not projects:
+        abort(HTTPStatus.FORBIDDEN)
+    session["project_consent_request_id"] = str(req.uuid)
+    return render_template("oauth_consent.html", hide_nav=True, req=req, error=error, projects=projects,
+                           approver_email=user.email, key_ttl_choices=key_ttl_choices(req.ttl))
+
+
+def _consent(project_flow=False):
     try:
         request_uuid = UUID(request.form.get("request_id", ""))
     except ValueError:
         request_uuid = None
     # Approve/deny only a request whose consent page was rendered to *this*
     # session — ids cannot be burned blind by a forged form.
-    if request_uuid is None or str(request_uuid) != session.get("oauth_consent_request_id"):
+    binding_key = "project_consent_request_id" if project_flow else "oauth_consent_request_id"
+    if request_uuid is None or str(request_uuid) != session.get(binding_key):
         return _error_page("Unknown request", "This key request was not shown to your session.")
     action = request.form.get("action")
 
@@ -328,9 +366,17 @@ def consent():
         return _result_page("Already handled",
                             "This request was already approved, denied, or has expired.")
 
+    user = _project_approver(req) if project_flow else g.entity
+    entity_id = user.id
+    project = None
     if action == "approve":
         overwrite = request.form.get("overwrite") == "on"
-        existing = db.session.execute(
+        if project_flow:
+            project = next((p for p in get_managed_projects(user.id)
+                            if p.active and str(p.uuid) == request.form.get("project")), None)
+            if project is None:
+                abort(HTTPStatus.FORBIDDEN)
+        existing = not project_flow and db.session.execute(
             select(APIKey).where(APIKey.entity_id == entity_id, APIKey.name == req.requested_name,
                                  APIKey.key_type == KEY_TYPE_NORMAL, APIKey.revoked_at.is_(None))
         ).scalars().all()
@@ -342,6 +388,8 @@ def consent():
             ttl = _parse_ttl(request.form.get("ttl"))
             ttl = resolve_key_ttl(req.ttl if ttl is None else ttl)
         except ValueError as e:
+            if project_flow:
+                return _render_project_consent(req, user, error=f"Invalid expiry: {e}.")
             return _render_consent(req, error=f"Invalid expiry: {e}.")
 
         now = utcnow()
@@ -359,6 +407,7 @@ def consent():
             .values(
                 status="approved",
                 entity_id=entity_id,
+                project_id=project.id if project else None,
                 overwrite=overwrite,
                 ttl=ttl,
                 approved_at=now,
@@ -385,9 +434,11 @@ def consent():
             return _append_query_redirect(req.redirect_uri, query)
 
         db.session.commit()
+        if project_flow:
+            session.pop("project_approval", None)
         return _result_page(
             "Key approved",
-            f"Key approved for {session.get('entity_email', 'your account')}. "
+            f"Key approved for {project.name if project else user.email}. "
             "Return to your terminal to finish.",
         )
 
@@ -531,11 +582,27 @@ def _mint(req: AuthRequest):
 
     # Only normal keys can be overwritten: OAuth never touches an admin or
     # monitoring key, even one with the requested name.
-    existing = db.session.execute(
-        select(APIKey).where(APIKey.entity_id == req.entity_id, APIKey.name == req.requested_name,
-                             APIKey.key_type == KEY_TYPE_NORMAL, APIKey.revoked_at.is_(None))
-        .order_by(APIKey.created_at.desc(), APIKey.id.desc())
-    ).scalars().all()
+    keys = select(APIKey).where(APIKey.entity_id == (req.project_id or req.entity_id),
+                                APIKey.revoked_at.is_(None))
+    if req.project_id is not None:
+        # Serialize with project key creation and member removal on the same row.
+        role = db.session.scalar(select(EntityManager.role).filter_by(
+            user_entity_id=req.entity_id, project_entity_id=req.project_id,
+        ).with_for_update())
+        if (not role
+                or not db.session.scalar(select(Entity.active).filter_by(id=req.entity_id))
+                or not db.session.scalar(select(Entity.active).filter_by(id=req.project_id))):
+            db.session.rollback()
+            return _oauth_error("access_denied", "Project membership is no longer active")
+        keys = keys.where(APIKey.created_by_entity_id == req.entity_id)
+        if role == "user" and db.session.scalar(keys.where(
+            (APIKey.name != req.requested_name) | APIKey.client_id.is_(None)
+        ).limit(1)):
+            db.session.rollback()
+            return _oauth_error("access_denied", "Project members can have only one active key")
+        keys = keys.where(APIKey.client_id.is_not(None))
+    existing = db.session.scalars(keys.where(APIKey.name == req.requested_name, APIKey.key_type == KEY_TYPE_NORMAL)
+                                  .order_by(APIKey.created_at.desc(), APIKey.id.desc())).all()
     if existing and not req.overwrite:
         db.session.rollback()
         return _oauth_error("invalid_grant", "key name now in use, run again")
@@ -553,7 +620,7 @@ def _mint(req: AuthRequest):
         req.api_key_id = target.id
     else:
         api_key = APIKey(
-            entity_id=req.entity_id,
+            entity_id=req.project_id or req.entity_id,
             created_by_entity_id=req.entity_id,
             name=req.requested_name,
             **key_secret_fields(key),
