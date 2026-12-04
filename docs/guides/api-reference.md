@@ -44,6 +44,8 @@ Admin keys **cannot chat**: they are for monitoring and the [admin API](#admin-a
 | `POST` | `/v1/embeddings` | Turn text or token ids into embedding vectors |
 | `POST` | `/v1/messages` | Anthropic Messages API, see [Anthropic API](anthropic.md) |
 | `POST` | `/v1/messages/count_tokens` | Estimate the prompt tokens of a Messages request |
+| `POST` | `/v1/tokenize` | Count tokens for a prompt or chat messages |
+| `POST` | `/v1/detokenize` | Convert token ids back to text |
 | `GET` | `/v1/organization/users` | Admin API: list users (admin key only) |
 | `GET` | `/v1/organization/users/<user_id>` | Admin API: one user's details (admin key only) |
 
@@ -426,6 +428,26 @@ print(len(result.data), len(result.data[0].embedding))
 ### Billing
 
 Embeddings are billed **per input token** at the model's input price: cost = `prompt_tokens × input_cost_per_million / 1,000,000`. There are no output tokens, so the output price never applies. Requests show up in usage and `/v1/usage` as input tokens, and share the per-key rate limit with the other `/v1` model calls. If the backend reports no usage, the request succeeds at zero cost and a warning is logged.
+
+---
+
+## Tokenize and Detokenize
+
+`POST /v1/tokenize` counts the tokens a prompt or chat conversation would use and `POST /v1/detokenize` turns token ids back into text, both through the backend's vLLM tokenizer. Neither generates anything, so neither charges coins. They are available on models whose backend serves vLLM's `/tokenize` and `/detokenize` routes; on any other model Lumen answers `404` saying the model does not support tokenization.
+
+`tokenize` takes `model` plus `prompt` (a raw string) or `messages` (a chat conversation, optionally with `add_generation_prompt`, `add_special_tokens`, `continue_final_message`, `return_token_strs`, `chat_template_kwargs` or `tools`), and returns the backend's JSON with `count` and `tokens`:
+
+```bash
+curl https://lumen.example.com/v1/tokenize -H "Authorization: Bearer sk_your_api_key_here" \
+  -H "Content-Type: application/json" -d '{"model": "gpt-4o", "prompt": "hello world"}'
+```
+
+`detokenize` takes `model` and `tokens` and returns the decoded `prompt`:
+
+```bash
+curl https://lumen.example.com/v1/detokenize -H "Authorization: Bearer sk_your_api_key_here" \
+  -H "Content-Type: application/json" -d '{"model": "gpt-4o", "tokens": [1, 2, 3]}'
+```
 
 ---
 

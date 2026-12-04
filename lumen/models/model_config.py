@@ -28,8 +28,8 @@ def is_embedding_model(config) -> bool:
     ``output_modalities`` attribute. POST ``/v1/chat/completions``,
     ``/v1/completions``, ``/v1/messages``, ``/v1/audio/transcriptions`` and
     ``/v1/audio/translations`` refuse an embedding model with a 400; the web
-    chat hides it and the OpenCode config leaves it out. ``/v1/embeddings``
-    and ``/v1/messages/count_tokens`` do not check the marker.
+    chat hides it and the OpenCode config leaves it out. ``/v1/embeddings``,
+    ``/v1/messages/count_tokens``, ``/v1/tokenize`` and ``/v1/detokenize`` do not check the marker.
     """
     value = getattr(config, "output_modalities", None)
     # Only the list (DB) and tuple (snapshot) shapes can hold the marker; a

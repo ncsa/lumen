@@ -112,6 +112,15 @@ _FORWARD_EXTRA_BODY = frozenset({
     "top_k", "min_p", "repetition_penalty", "min_tokens", "stop_token_ids",
     "ignore_eos", "skip_special_tokens", "chat_template_kwargs", "structural_tag",
 })
+# vLLM's /tokenize and /detokenize fields, per endpoint. Same default-deny rule
+# as the chat allowlist above: anything a client sends beyond these is dropped.
+_TOKENIZE_FIELDS = {
+    "tokenize": frozenset({
+        "prompt", "messages", "add_special_tokens", "add_generation_prompt",
+        "continue_final_message", "return_token_strs", "chat_template_kwargs", "tools",
+    }),
+    "detokenize": frozenset({"tokens"}),
+}
 
 
 def _forward_params(data: dict, entity_id: int) -> dict:
@@ -582,7 +591,7 @@ def _purpose_refusal(model_name: str, model_config, purpose: str):
     embedding model; ``"audio"`` (transcriptions, translations) also refuses a
     model whose ``input_modalities`` does not include ``"audio"``, unset
     included. The embedding message wins for an embedding model.
-    ``"embeddings"`` checks nothing.
+    ``"embeddings"`` and ``"tokenize"`` check nothing.
     """
     if purpose in ("generate", "audio") and is_embedding_model(model_config):
         return _err(
@@ -604,7 +613,7 @@ def _preflight(model_name: str, purpose: str = "generate"):
     so neither is read from the database here.
 
     ``purpose`` names the route family: ``"generate"`` (chat, completions,
-    messages), ``"audio"`` (transcriptions, translations) or ``"embeddings"``.
+    messages), ``"audio"`` (transcriptions, translations), ``"embeddings"`` or ``"tokenize"``.
     A model that cannot serve it (an embedding model on a generation or audio
     route, a model without the ``"audio"`` input marker on an audio route)
     gets a 400 (see _purpose_refusal). That check
@@ -760,6 +769,42 @@ def _merge_leading_system_messages(messages):
         merged.append(messages[i]["content"])
         i += 1
     return [{"role": "system", "content": "\n\n".join(merged)}] + messages[i:]
+
+
+def _do_tokenize(kind: str):
+    """Forward a tokenize or detokenize call to the endpoint's vLLM, unchanged."""
+    data = request.get_json(silent=True)
+    if not data:
+        return _err("Invalid request body")
+    model_name = data.get("model")
+    if not model_name:
+        return _err("model is required")
+
+    model_config, endpoint, _effective, err = _preflight(model_name, purpose="tokenize")
+    if err:
+        return err
+
+    remote_model = endpoint.model_name or model_config.model_name
+    ep_api_key = endpoint.api_key
+    ep_url = endpoint.url
+    # vLLM serves /tokenize and /detokenize at the server root, not under the
+    # endpoint's /v1, so the client's base_url is the root.
+    root = ep_url.rstrip("/").removesuffix("/v1")
+    body = {k: data[k] for k in _TOKENIZE_FIELDS[kind] if k in data} | {"model": remote_model}
+    timeout, max_retries = upstream_call_bounds(streaming=False)
+    db.session.remove()  # return connection to pool before the upstream call
+    try:
+        with openai.OpenAI(api_key=ep_api_key, base_url=root,
+                           timeout=timeout, max_retries=max_retries) as client:
+            response = client.post(f"/{kind}", cast_to=dict, body=body)
+    except Exception as exc:
+        if isinstance(exc, openai.APIStatusError) and exc.status_code in (
+                HTTPStatus.NOT_FOUND, HTTPStatus.METHOD_NOT_ALLOWED, HTTPStatus.NOT_IMPLEMENTED):
+            return _err(f"Model '{model_name}' does not support tokenization",
+                        status=HTTPStatus(exc.status_code))
+        return _err(*_classify_upstream_error(
+            exc, f"upstream {kind} error (endpoint={endpoint.id} {ep_url} model={remote_model})"))
+    return jsonify(response)
 
 
 def _do_chat(model_name: str, messages: list, stream: bool, **kwargs):
@@ -1320,3 +1365,17 @@ def completions():
             "usage": usage_payload,
         }
     )
+
+
+@api_bp.route("/tokenize", methods=["POST"])
+@api_key_required
+@limiter.limit(_api_limit, key_func=_api_key_id)
+def tokenize():
+    return _do_tokenize("tokenize")
+
+
+@api_bp.route("/detokenize", methods=["POST"])
+@api_key_required
+@limiter.limit(_api_limit, key_func=_api_key_id)
+def detokenize():
+    return _do_tokenize("detokenize")

@@ -75,7 +75,7 @@ An API key can only use a model after the key's user or project has acknowledged
 |---------|----------|
 | `GET /v1/models` | The model is not listed |
 | `GET /v1/models/<id>` | `404 Not Found` |
-| `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations` | `403 Forbidden` (`No access to this model`) |
+| `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations`, `POST /v1/tokenize`, `POST /v1/detokenize` | `403 Forbidden` (`No access to this model`) |
 
 Acknowledgment is recorded through the Lumen web pages, not through the API:
 
