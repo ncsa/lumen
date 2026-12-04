@@ -111,6 +111,7 @@ _FORWARD_NATIVE = frozenset({
 _FORWARD_EXTRA_BODY = frozenset({
     "top_k", "min_p", "repetition_penalty", "min_tokens", "stop_token_ids",
     "ignore_eos", "skip_special_tokens", "chat_template_kwargs", "structural_tag",
+    "structured_outputs",
 })
 
 
