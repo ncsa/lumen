@@ -104,6 +104,22 @@ def test_connect_flags_embedding_models(app, auth_client, test_model):
     assert rows[test_model["model_name"]]["embedding"] is False
 
 
+def test_connect_flags_decision_models(app, auth_client, test_model):
+    """Decision models carry a decision flag so the OpenCode config leaves them out."""
+    with app.app_context():
+        from lumen.extensions import db
+        from lumen.models.model_config import ModelConfig
+        db.session.add(ModelConfig(
+            model_name="decide-model", input_cost_per_million=0.1, output_cost_per_million=0.1,
+            input_modalities=["text"], output_modalities=["decision"],
+        ))
+        db.session.commit()
+
+    rows = {r["id"]: r for r in _connect_data(auth_client.get("/connect").data)["models"]}
+    assert rows["decide-model"]["decision"] is True
+    assert rows[test_model["model_name"]]["decision"] is False
+
+
 def test_connect_tolerates_a_scalar_output_modalities(app, auth_client, test_model):
     """A truthy scalar stored by an older config is not the marker and breaks nothing."""
     with app.app_context():

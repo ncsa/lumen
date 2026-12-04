@@ -17,7 +17,7 @@ from lumen.models.conversation import Conversation
 from lumen.models.entity import Entity
 from lumen.models.entity_stat import EntityStat
 from lumen.models.message import Message
-from lumen.models.model_config import ModelConfig, is_embedding_model
+from lumen.models.model_config import ModelConfig, is_decision_model, is_embedding_model
 from lumen.models.model_endpoint import ModelEndpoint
 from lumen.services import model_cache
 from lumen.services.live_state import get_live_state
@@ -111,8 +111,8 @@ def chat_page():
     for m in all_models:
         if healthy_counts.get(m.id, 0) == 0:
             continue
-        # Embedding models cannot chat; they are called through /v1/embeddings.
-        if is_embedding_model(m):
+        # Embedding and decision models cannot chat; they have their own /v1 routes.
+        if is_embedding_model(m) or is_decision_model(m):
             continue
         status = access_statuses.get(m.id, "allowed")
         if status == "blocked":
@@ -248,6 +248,9 @@ def chat_stream():
     if is_embedding_model(model_config):
         return jsonify({"error": f"{model} is an embedding model and cannot be used for chat; "
                                  "call it through /v1/embeddings"}), HTTPStatus.BAD_REQUEST
+    if is_decision_model(model_config):
+        return jsonify({"error": f"{model} is a decision model and cannot be used for chat; "
+                                 "call it through /v1/systemone or /v1/decisions"}), HTTPStatus.BAD_REQUEST
 
     # Picked here, not in the generator, so the stream needs no DB phase of its
     # own and a missing endpoint is a 503 before streaming, as on /v1.

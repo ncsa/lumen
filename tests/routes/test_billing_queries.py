@@ -21,7 +21,7 @@ only ``request_logs``, ``api_keys`` and ``entity_balances``, with the
 ``request_logs`` row marked ``stats_deferred``.
 """
 from http import HTTPStatus
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlalchemy import event
@@ -296,6 +296,30 @@ def test_embeddings_bills_hot_locks_last(
     assert _marker(app) is (True if cutover else None)
     assert _logged_key(app) == key_id
 
+
+def test_systemone_bills_hot_locks_last(
+    app, client, monkeypatch, test_user, test_model, test_model_endpoint, api_key, fresh_rate_limit, cutover,
+):
+    token, key_id = api_key
+    _own_limit(app, test_user["id"])
+
+    def _post(path, **kwargs):
+        log.append(UPSTREAM)
+        return {"answers": {}, "usage": {"input_tokens": 3, "output_tokens": 1}}
+
+    fake = MagicMock()
+    fake.__enter__.return_value.post = _post
+    monkeypatch.setattr(routes.openai, "OpenAI", MagicMock(return_value=fake))
+    with _writes(app) as log:
+        resp = client.post(
+            "/v1/systemone",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"model": test_model["model_name"], "state": "s", "questions": {}},
+        )
+        assert resp.status_code == HTTPStatus.OK
+    assert _billing(log) == (CUTOVER_API_BILLING if cutover else API_BILLING)
+    assert _marker(app) is (True if cutover else None)
+    assert _logged_key(app) == key_id
 
 def test_chat_stream_bills_hot_locks_last(app, auth_client, test_user, test_model, test_model_endpoint, cutover):
     """Billing commits before the conversation is written, in its own transaction.

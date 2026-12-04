@@ -18,7 +18,7 @@ from lumen.extensions import db, limiter
 from lumen.models.api_key import KEY_TYPE_NORMAL
 from lumen.models.entity_balance import EntityBalance
 from lumen.models.entity_model_consent import EntityModelConsent
-from lumen.models.model_config import accepts_audio_input, is_embedding_model
+from lumen.models.model_config import accepts_audio_input, is_decision_model, is_embedding_model
 from lumen.services import model_cache, request_rates
 from lumen.services.api_auth import KeyRejected, resolve_api_key
 from lumen.services.cost import calculate_audio_cost, calculate_cost, usage_tokens
@@ -581,12 +581,17 @@ def _purpose_refusal(model_name: str, model_config, purpose: str):
     ``"generate"`` (chat, completions, messages) and ``"audio"`` refuse an
     embedding model; ``"audio"`` (transcriptions, translations) also refuses a
     model whose ``input_modalities`` does not include ``"audio"``, unset
-    included. The embedding message wins for an embedding model.
-    ``"embeddings"`` checks nothing.
+    included. The embedding message wins for an embedding model. Both also
+    refuse a decision model. ``"embeddings"`` and ``"decisions"`` check nothing.
     """
     if purpose in ("generate", "audio") and is_embedding_model(model_config):
         return _err(
             f"Model '{model_name}' is an embedding model; call it through /v1/embeddings",
+            status=HTTPStatus.BAD_REQUEST, err_code="model_not_supported",
+        )
+    if purpose in ("generate", "audio") and is_decision_model(model_config):
+        return _err(
+            f"Model '{model_name}' is a decision model; call it through /v1/systemone or /v1/decisions",
             status=HTTPStatus.BAD_REQUEST, err_code="model_not_supported",
         )
     if purpose == "audio" and not accepts_audio_input(model_config):
@@ -604,8 +609,8 @@ def _preflight(model_name: str, purpose: str = "generate"):
     so neither is read from the database here.
 
     ``purpose`` names the route family: ``"generate"`` (chat, completions,
-    messages), ``"audio"`` (transcriptions, translations) or ``"embeddings"``.
-    A model that cannot serve it (an embedding model on a generation or audio
+    messages), ``"audio"`` (transcriptions, translations), ``"embeddings"`` or ``"decisions"``.
+    A model that cannot serve it (an embedding or decision model on a generation or audio
     route, a model without the ``"audio"`` input marker on an audio route)
     gets a 400 (see _purpose_refusal). That check
     runs only after the access and budget check, so an entity without access
@@ -742,6 +747,83 @@ def _complete_and_bill(model_name: str, messages: list, **kwargs):
         # Report the requested name (which may be an alias), not the backend's.
         response.model = model_name
         return response, None
+    finally:
+        live_state.release(ticket)
+
+
+def _structured_decision(path: str, fields: tuple[str, ...]):
+    """Proxy a non-streaming structured decisions request at ``path`` and bill it."""
+    data = request.get_json(silent=True)
+    if not data:
+        return _err("Invalid request body")
+
+    model_name = data.get("model")
+    if not model_name:
+        return _err("model is required")
+
+    model_config, endpoint, effective, err = _preflight(model_name, purpose="decisions")
+    if err:
+        return err
+
+    entity_id = g.entity.id
+    ak_id = g.api_key.id
+    # Forward the endpoint's override name, else the canonical model name, never
+    # the alias a client may have requested.
+    remote_model = endpoint.model_name or model_config.model_name
+    ep_api_key = endpoint.api_key
+    ep_url = endpoint.url
+    ep_id = endpoint.id
+    mc_id = model_config.id
+    mc_in_cost = float(model_config.input_cost_per_million)
+    mc_out_cost = float(model_config.output_cost_per_million)
+    timeout, max_retries = upstream_call_bounds(streaming=False)
+    client_salt = data.get("cache_salt")
+    salt = client_salt if isinstance(client_salt, str) and client_salt else cache_salt_for_entity(entity_id)
+    body = {k: data[k] for k in fields if k in data}
+    body["model"] = remote_model
+    body["cache_salt"] = salt
+    timing = capture_request_timing()
+    db.session.remove()  # return connection to pool before the LLM call
+    # Admitted only now, like _complete_and_bill: _preflight owns every rejection.
+    live_state = get_live_state()
+    ticket = live_state.admit(model_config.model_name, entity_id)
+
+    try:
+        try:
+            t0 = _time.monotonic()
+            with openai.OpenAI(api_key=ep_api_key, base_url=ep_url,
+                               timeout=timeout, max_retries=max_retries) as client:
+                response = client.post(path, cast_to=dict, body=body)
+            duration = _time.monotonic() - t0
+        except Exception as exc:
+            context = f"upstream {path} error (endpoint={ep_id} {ep_url} model={remote_model})"
+            # A backend without the route (404/405) or without a read strategy for
+            # the model (501) is a capability gap, not a failure: answer with the
+            # upstream status and a Lumen message, not the generic 500 the shared
+            # classifier gives a 501.
+            if isinstance(exc, openai.APIStatusError) and exc.status_code in (
+                HTTPStatus.NOT_FOUND, HTTPStatus.METHOD_NOT_ALLOWED, HTTPStatus.NOT_IMPLEMENTED,
+            ):
+                logger.warning("%s (unsupported, upstream %s)", context, exc.status_code)
+                return _err("This model does not support structured decisions.",
+                            status=HTTPStatus(exc.status_code))
+            return _err(*_classify_upstream_error(exc, context))
+
+        usage = response.get("usage") or {}
+        input_tokens = int(usage.get("input_tokens") or 0)
+        output_tokens = int(usage.get("output_tokens") or 0)
+        if not usage:
+            logger.warning("Upstream did not return usage data (model=%s, entity_id=%s)", model_name, entity_id)
+
+        cost = calculate_cost(input_tokens, output_tokens, mc_in_cost, mc_out_cost)
+        bill_request(entity_id, mc_id, "api", input_tokens, output_tokens, cost,
+                     effective=effective, api_key_id=ak_id,
+                     endpoint_id=ep_id, duration=duration,
+                     timing=timing, upstream_t0=t0,
+                     # Non-streaming: the whole body arrives in one piece, so the
+                     # first chunk is the response and both marks are the duration.
+                     ttft=duration, ttft_visible=duration, outcome="ok")
+        return jsonify(response)
     finally:
         live_state.release(ticket)
 
@@ -1240,6 +1322,21 @@ def embeddings():
         return jsonify(payload)
     finally:
         live_state.release(ticket)
+@api_bp.route("/systemone", methods=["POST"])
+@api_key_required
+@api_generation_limit
+def systemone():
+    return _structured_decision("/systemone", (
+        "state", "questions", "instructions", "chat_template_kwargs",
+        "joint", "images", "audio", "videos",
+    ))
+
+
+@api_bp.route("/decisions", methods=["POST"])
+@api_key_required
+@api_generation_limit
+def decisions():
+    return _structured_decision("/decisions", ("input", "questions", "safety_identifier", "joint"))
 
 
 @api_bp.route("/chat/completions", methods=["POST"])
