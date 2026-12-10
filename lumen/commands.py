@@ -212,6 +212,13 @@ def _apply_model_fields(config, model_def):
     config.notice = model_def.get("notice") or None
     config.ack_message = model_def.get("ack_message") or None
     config.end_date = _normalize_end_date(model_def.get("end_date"), model_def.get("name"))
+    # Validated by sync_models_from_yaml before any write; a key left out clears the column.
+    sched = model_def.get("scheduling") or {}
+    config.sched_max_inflight = sched.get("max_inflight")
+    config.sched_max_queue = sched.get("max_queue")
+    config.sched_max_wait = sched.get("max_wait")
+    config.sched_affinity_ttl = sched.get("affinity_ttl")
+    config.sched_affinity_grace = sched.get("affinity_grace")
     # An embedding model has no output tokens, so its output price is always 0.
     if is_embedding_model(config):
         if config.output_cost_per_million:
@@ -254,6 +261,7 @@ def _reconcile_endpoints(config, model_def):
                 url=ep_def["url"],
                 api_key=ep_def["api_key"],
                 model_name=ep_def.get("model") or None,
+                max_inflight=ep_def.get("max_inflight"),
                 active=True,
                 healthy=False,
             ))
@@ -264,6 +272,7 @@ def _reconcile_endpoints(config, model_def):
             existing_ep.active = True
             existing_ep.api_key = ep_def["api_key"]
             existing_ep.model_name = ep_def.get("model") or None
+            existing_ep.max_inflight = ep_def.get("max_inflight")
 
     for remaining in existing_by_url.values():
         for ep in remaining:

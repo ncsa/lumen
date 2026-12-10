@@ -39,4 +39,5 @@ class ModelEndpoint(db.Model):
     healthy: Mapped[bool] = mapped_column(db.Boolean, default=False, comment="Last known health status, updated by the health-check background task")
     # Null if the endpoint has never been health-checked
     last_checked_at: Mapped[Optional[datetime]] = mapped_column(db.DateTime, comment="UTC timestamp of the most recent health check; null if never checked")
+    max_inflight: Mapped[Optional[int]] = mapped_column(db.Integer, comment="Scheduling: requests running at once on this endpoint; NULL = use the model or global default")
     created_at: Mapped[Optional[datetime]] = mapped_column(db.DateTime, default=utcnow, comment="UTC creation timestamp")
