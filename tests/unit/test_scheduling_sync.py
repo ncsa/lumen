@@ -38,10 +38,11 @@ def test_model_overrides_set_change_and_clear(app):
         assert _overrides() == dict.fromkeys(_SCHED)
 
         sync_models_from_yaml({"models": [_model({
-            "max_inflight": 8, "max_queue": 0, "max_wait": 30.5, "affinity_ttl": 0, "affinity_grace": 1.5,
+            "max_inflight": 8, "max_queue": 0, "max_wait": 30.5, "affinity_ttl": 0, "affinity_grace": 0,
         })]})
+        # 0 is a real setting for these three keys, so it must be stored as 0, never NULL.
         assert _overrides() == {"max_inflight": 8, "max_queue": 0, "max_wait": 30.5,
-                                "affinity_ttl": 0, "affinity_grace": 1.5}
+                                "affinity_ttl": 0, "affinity_grace": 0}
 
         sync_models_from_yaml({"models": [_model({"max_inflight": 4, "max_wait": 60})]})
         assert _overrides() == {"max_inflight": 4, "max_queue": None, "max_wait": 60,
