@@ -914,4 +914,9 @@ def create_app():
         from lumen.services.metrics_snapshot import start_snapshot_refresher
         start_snapshot_refresher(app, primed=primed)
 
+        # Per process for the same reason: lumen_scheduling_store_up is this
+        # process's view of the store.
+        from lumen.services.scheduling_store import start_health_thread
+        start_health_thread(app)
+
     return app

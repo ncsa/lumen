@@ -201,3 +201,53 @@ def test_background_worker_false_does_not_start_stats_fold(tmp_path):
     assert "FOLD=0" in result.stdout, (
         f"stdout: {result.stdout}\nstderr: {result.stderr[-2000:]}"
     )
+
+
+_SCHED_PROBE = textwrap.dedent("""
+    import click
+    import lumen.services.scheduling_store as scheduling_store
+
+    started = []
+    scheduling_store.start_health_thread = lambda app: started.append(app)
+
+    from lumen import create_app
+
+    @click.command("probe")
+    def probe():
+        click.echo(f"SCHED={len(started)}")
+
+    app = create_app()
+    app.cli.add_command(probe)
+    if __name__ == "__main__":
+        print(f"SCHED={len(started)}")
+""")
+
+
+def _run_sched_probe(tmp_path, args, **extra_env):
+    (tmp_path / "sched_probe.py").write_text(_SCHED_PROBE)
+    env = {
+        "PATH": __import__("os").environ["PATH"],
+        "HOME": __import__("os").environ.get("HOME", ""),
+        "CONFIG_YAML": str(REPO_ROOT / "tests" / "fixtures" / "test_config.yaml"),
+        "PYTHONPATH": f"{tmp_path}{__import__('os').pathsep}{REPO_ROOT}",
+        **extra_env,
+    }
+    return subprocess.run(
+        [sys.executable, *args], capture_output=True, text=True, timeout=120, cwd=tmp_path, env=env,
+    )
+
+
+def test_cli_invocation_does_not_start_scheduling_health_thread(tmp_path):
+    result = _run_sched_probe(tmp_path, ["-m", "flask", "--app", "sched_probe", "probe"])
+    assert "SCHED=0" in result.stdout, (
+        f"a flask CLI command started the scheduling store health thread.\n"
+        f"stdout: {result.stdout}\nstderr: {result.stderr[-2000:]}"
+    )
+
+
+def test_serving_process_starts_scheduling_health_thread_even_without_background_workers(tmp_path):
+    """Per process, like the metrics snapshot: BACKGROUND_WORKER=false must not hide the gauge."""
+    result = _run_sched_probe(tmp_path, ["sched_probe.py"], BACKGROUND_WORKER="false")
+    assert "SCHED=1" in result.stdout, (
+        f"stdout: {result.stdout}\nstderr: {result.stderr[-2000:]}"
+    )
