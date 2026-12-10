@@ -9,7 +9,7 @@ import yaml
 from markupsafe import Markup
 
 from lumen.commands import model_alias_config_errors, sync_models_from_yaml
-from lumen.services import model_cache
+from lumen.services import model_cache, scheduling_store
 from lumen.services.key_expiry import parse_key_ttl
 from lumen.services.scheduling_config import SchedulingConfig, parse_scheduling, scheduling_config_errors
 from lumen.services.stats_fold import DEFAULT_FOLD_INTERVAL, DEFAULT_FOLD_LAG
@@ -363,6 +363,7 @@ def apply_hot_config(app, yaml_data: dict):
     except ValueError as e:
         logger.error("config.yaml: invalid scheduling block, scheduling is off: %s", e)
         app.config["SCHEDULING"] = SchedulingConfig(enabled=False)
+    scheduling_store.set_enabled(app.config["SCHEDULING"].enabled)
 
     # api_key_required refuses non-ASCII bearer tokens, so such a monitor token
     # can never match. Never log the value: it is a credential.
