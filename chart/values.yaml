@@ -173,6 +173,44 @@ config:
       # duration such as "12h", "30d" or "8w". Applies to keys created afterwards;
       # an expired key is revoked.
       ttl: "0"
+  # -- Request scheduling: per-endpoint in-flight limits, per-model queues and
+  # priority, kept in a Redis-compatible store shared by every pod. Rendered as
+  # the `scheduling:` block of config.yaml (docs/admin/config-scheduling.md).
+  # With Redis present (redis.enabled or redis.url) the app connects to it, but
+  # queuing and limits take effect only in a later release. With no Redis at all,
+  # each pod logs one ERROR line; set enabled: false to silence it.
+  # Valkey and Dragonfly work as drop-in replacements for Redis. Redis 7.4+ is
+  # licensed RSALv2/SSPLv1 (Redis 8 adds AGPLv3).
+  scheduling:
+    # -- Turn scheduling on or off. Reloads without a restart.
+    enabled: true
+    store:
+      # -- redis:// or rediss:// URL of the scheduling store. Empty reuses the
+      # bundled or external redis (rate_limiting.storage_url). Changing it needs
+      # a pod restart.
+      url: ""
+    # -- Fleet-wide limits; each one can be overridden per model under
+    # models[].scheduling, and maxInflight per endpoint.
+    defaults:
+      # -- Requests running at once on one endpoint (integer ≥ 1)
+      maxInflight: 16
+      # -- Requests waiting per model (integer ≥ 0; 0 = no queue)
+      maxQueue: 200
+      # -- Seconds a request may wait in the queue before a 429 (> 0)
+      maxWait: 120
+      # -- Seconds a session keeps preferring its last endpoint (≥ 0; 0 = off)
+      affinityTtl: 300
+      # -- Seconds to wait for the preferred endpoint (≥ 0; 0 = never wait)
+      affinityGrace: 2
+    priority:
+      # -- Priority of a request with no other priority
+      default: 0
+      # -- Clamp on the effective priority, in seconds (≥ 0; 0 = strict FIFO)
+      maxAdvantage: 60
+      # -- Seconds for a key's recent usage to decay by half (> 0)
+      usageHalfLife: 1800
+      # -- How strongly recent usage lowers priority (≥ 0; 0 = no penalty)
+      usageWeight: 5
   # -- Raw YAML appended verbatim to config.yaml (for settings not covered by chart values)
   extraConfig: ""
 
