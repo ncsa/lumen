@@ -1023,12 +1023,42 @@ def test_create_key_duplicate_returns_409(managed_auth_client, managed_project):
     assert resp.status_code == HTTPStatus.CONFLICT
 
 
-def test_create_key_admin_succeeds(app, admin_client, service_project):
-    resp = admin_client.post(
-        f"/projects/{service_project['uuid']}/keys",
-        json={"name": "admin-key", "key": "sk_admi000000000000000000nkey123456"},
-    )
-    assert resp.status_code == HTTPStatus.CREATED
+def _project_key_count(app, sid):
+    from lumen.extensions import db
+    from lumen.models.api_key import APIKey
+    with app.app_context():
+        return db.session.scalar(select(func.count()).select_from(APIKey).filter_by(entity_id=sid))
+
+
+def test_create_key_forbidden_for_non_member_admin_until_they_join(app, admin_client, service_project):
+    """Admins get no exception: a non-member admin is refused, and can create a key once they join."""
+    url = f"/projects/{service_project['uuid']}/keys"
+    body = {"name": "admin-key", "key": "sk_admi000000000000000000nkey123456"}
+
+    resp = admin_client.post(url, json=body)
+    assert resp.status_code == HTTPStatus.FORBIDDEN
+    assert resp.get_json() == {"error": "join the project to create a key in it"}
+    assert _project_key_count(app, service_project["id"]) == 0
+
+    joined = admin_client.post(f"/projects/{service_project['uuid']}/users",
+                               json={"email": "admin@example.com", "role": "manager"})
+    assert joined.status_code == HTTPStatus.CREATED
+    assert admin_client.post(url, json=body).status_code == HTTPStatus.CREATED
+    assert _project_key_count(app, service_project["id"]) == 1
+
+
+def test_admin_joined_as_user_is_held_to_one_key(app, admin_client, service_project):
+    """The 'user'-role one-key limit applies to an admin who joined as a user."""
+    joined = admin_client.post(f"/projects/{service_project['uuid']}/users",
+                               json={"email": "admin@example.com", "role": "user"})
+    assert joined.status_code == HTTPStatus.CREATED
+    url = f"/projects/{service_project['uuid']}/keys"
+    first = admin_client.post(url, json={"name": "one", "key": "sk_adus000000000000000000erkey00001"})
+    assert first.status_code == HTTPStatus.CREATED
+    second = admin_client.post(url, json={"name": "two", "key": "sk_adus000000000000000000erkey00002"})
+    assert second.status_code == HTTPStatus.CONFLICT
+    assert second.get_json() == {"error": "Users can have only one API key"}
+    assert _project_key_count(app, service_project["id"]) == 1
 
 
 def test_create_key_records_manager_as_creator(app, managed_auth_client, managed_project, test_user):
@@ -1044,8 +1074,9 @@ def test_create_key_records_manager_as_creator(app, managed_auth_client, managed
         assert key.created_by_entity_id == test_user["id"]
 
 
-def test_create_key_records_non_manager_admin(app, admin_client, service_project, admin_user):
-    """A global admin who is not a manager of the project is still the creator."""
+def test_create_key_records_member_admin(app, admin_client, service_project, admin_user):
+    """A global admin who joined the project is recorded as the key's creator."""
+    _add_manager(app, service_project["id"], admin_user["id"])
     resp = admin_client.post(
         f"/projects/{service_project['uuid']}/keys",
         json={"name": "ops", "key": "sk_admi00000000000000000ncreator123"},
@@ -2574,3 +2605,78 @@ def test_owner_row_remove_cell_per_role(client, admin_client, mixed_members, sec
     assert "Make another manager owner first" not in page
     soup = _members_page(manager, sid)
     assert _owner_row(soup).find("button") is None
+
+
+# ---------------------------------------------------------------------------
+# Admins must join a project to create keys; other admin key actions unchanged
+# ---------------------------------------------------------------------------
+
+def test_non_member_admin_can_revoke_project_key(app, admin_client, service_project, test_user, admin_user,
+                                                 make_created_key):
+    kid = make_created_key(service_project["id"], test_user["id"], "sk_adrv00000000000000000oke1234567")
+    resp = admin_client.post(f"/projects/{service_project['uuid']}/keys/{key_uuid(app, kid)}/revoke")
+    assert resp.status_code == HTTPStatus.NO_CONTENT
+    with app.app_context():
+        from lumen.extensions import db
+        from lumen.models.api_key import APIKey
+        key = db.session.get(APIKey, kid)
+        assert key.revoked_at is not None
+        assert key.revoked_by_entity_id == admin_user["id"]
+
+
+@pytest.mark.parametrize("member", [False, True], ids=["non-member", "member"])
+def test_admin_cannot_rotate_or_edit_ttl_of_others_key(app, admin_client, service_project, test_user, admin_user,
+                                                       make_created_key, member):
+    """Rotation and the TTL edit stay creator-only, whether or not the admin joined."""
+    if member:
+        _add_manager(app, service_project["id"], admin_user["id"])
+    kid = make_created_key(service_project["id"], test_user["id"], "sk_adrt00000000000000000ttl1234567")
+    base = f"/projects/{service_project['uuid']}/keys/{key_uuid(app, kid)}"
+    assert admin_client.post(f"{base}/rotate", json={"key": "sk_adrt00000000000000000ttlnew12345"}).status_code \
+        == HTTPStatus.FORBIDDEN
+    assert admin_client.post(f"{base}/ttl", json={"ttl": 86400}).status_code == HTTPStatus.FORBIDDEN
+
+
+def _new_key_button(soup):
+    return soup.find("button", string=lambda t: t and "New API Key" in t)
+
+
+def test_detail_non_member_admin_sees_join_note_instead_of_key_form(admin_client, service_project):
+    soup = _members_page(admin_client, service_project["uuid"])
+    assert _new_key_button(soup) is None
+    assert soup.find(id="apiKeyModal") is None
+    assert soup.find(id="save-key-btn") is None
+    assert soup.find(id="key-limit-note") is None
+    assert "Join this project to create a key" in soup.find(id="key-join-note").get_text()
+    # The rest of the keys tab is still there, so the admin can revoke keys.
+    assert soup.find(id="key-table") is not None
+
+
+def test_detail_member_admin_sees_key_form(app, admin_client, service_project, admin_user):
+    _add_manager(app, service_project["id"], admin_user["id"])
+    soup = _members_page(admin_client, service_project["uuid"])
+    btn = _new_key_button(soup)
+    assert btn is not None and not btn.has_attr("disabled")
+    assert soup.find(id="apiKeyModal") is not None
+    assert soup.find(id="key-join-note") is None
+
+
+def test_detail_members_see_key_form_without_join_note(managed_auth_client, managed_project):
+    soup = _members_page(managed_auth_client, managed_project["uuid"])
+    assert _new_key_button(soup) is not None
+    assert soup.find(id="apiKeyModal") is not None
+    assert soup.find(id="key-join-note") is None
+
+
+def test_detail_admin_joined_as_user_sees_key_limit(app, admin_client, service_project, test_user, admin_user,
+                                                    make_created_key):
+    """Only the admin's own active key counts toward their 'user'-role limit."""
+    _add_member(app, service_project["id"], admin_user["id"], "user")
+    make_created_key(service_project["id"], test_user["id"], "sk_adlm00000000000000000ther1234567")
+    assert not _new_key_button(_members_page(admin_client, service_project["uuid"])).has_attr("disabled")
+
+    admin_client.post(f"/projects/{service_project['uuid']}/keys",
+                      json={"name": "mine", "key": "sk_adlm00000000000000000mine1234567"})
+    soup = _members_page(admin_client, service_project["uuid"])
+    assert _new_key_button(soup).has_attr("disabled")
+    assert soup.find(id="key-limit-note") is not None

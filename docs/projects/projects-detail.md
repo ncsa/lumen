@@ -63,7 +63,7 @@ Click **Make Owner** on a manager's row and confirm. The button appears only on 
 |--------|------|---------|-------|-------|
 | View the project, its usage and model access | ✓ | ✓ | ✓ | ✓ |
 | Grant model consent for this project | — | ✓ | ✓ | ✓ |
-| Create API keys | One at a time | ✓ | ✓ | ✓ |
+| Create API keys | One at a time | ✓ | ✓ | Join first (see below) |
 | See and revoke API keys | Own keys only | All | All | All |
 | Rotate API keys or edit their expiry: creator only | ✓ | ✓ | ✓ | ✓ |
 | Add / remove users | — | ✓ | ✓ | ✓ |
@@ -71,6 +71,8 @@ Click **Make Owner** on a manager's row and confirm. The button appears only on 
 | Transfer ownership | — | — | ✓ | ✓ |
 | Activate / deactivate or rename the project | — | — | ✓ | ✓ |
 | Change the coin pool (Max Coins / Refill Rate) | — | — | — | ✓ |
+
+Admin rights do not cover creating keys: only members of a project can create keys in it, through this page or an [OAuth key request](../guides/oauth-clients.md). An admin who is not a member sees **Join this project to create a key** instead of **+ New API Key**. To create a key, the admin adds themselves to the project first, and the role they join with then decides, as for anyone else: an admin who joins as a **user** can hold one active key at a time. Every other admin action, including revoking keys, works without joining.
 
 ## API Keys
 
@@ -87,6 +89,8 @@ Managers, the owner and admins see every key in the project. A **user** sees onl
 5. Click **Save Key**.
 
 If you are a **user** and already have an active key, **+ New API Key** is disabled and the page explains why. Revoke your key to create a new one.
+
+Only members can create keys. Admins who are not members of the project see **Join this project to create a key** instead of the button; see [What Each Role Can Do](#what-each-role-can-do).
 
 Keys follow the same `sk_...` format as personal API keys. Use them exactly the same way in code:
 
