@@ -82,7 +82,7 @@ def _parse_ttl(raw: str | None) -> int | None:
     """A key TTL in seconds from a request or form value; None when absent.
 
     Raises ValueError when it is not a whole number of seconds or not allowed
-    under the api.keys.ttl cap (resolve_key_ttl).
+    under the api.keys.max_ttl cap (resolve_key_ttl).
     """
     raw = (raw or "").strip()
     if not raw:

@@ -18,6 +18,7 @@ All notable changes to Lumen will be documented in this file.
 - Profile lists admin and monitoring keys in their own table with purpose, created, last used, expiry and use count; each use of these keys is now counted. (#759)
 - Embedding models always have an output price of 0: the config editor locks the field, and the models page and the model detail page show `—`. (#741)
 - Deprecated api.keys.ttl: use api.keys.max_ttl; ttl still works as its fallback and is removed in 2.7. (#758)
+- Lowering a key type's maximum TTL now also shortens existing keys, including Never keys, to at most that maximum from then; the config editor confirms with the number of affected keys. (#758)
 
 ## [2.5.0] - 2026-11-21
 

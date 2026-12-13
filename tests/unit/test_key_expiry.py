@@ -603,3 +603,130 @@ def test_key_ttl_choices_normal_unchanged(app, restore_config, cap):
     app.config["KEY_TTL"] = cap
     with app.app_context():
         assert key_ttl_choices(key_type=KEY_TYPE_NORMAL) == key_ttl_choices()
+
+
+# --- clamp_key_expiry: lowering a maximum shortens existing keys -------------
+
+def _add_typed_key(name, entity_id, key_type, expires_at=None, revoked_at=None):
+    key = _add_key(name, entity_id, expires_at=expires_at, revoked_at=revoked_at)
+    key.key_type = key_type
+    return key
+
+
+def _clamp_logs(caplog):
+    return [r for r in caplog.records if r.name == "lumen.services.key_expiry"]
+
+
+def _expires(name):
+    return db.session.execute(select(APIKey.expires_at).where(APIKey.name == name)).scalar_one()
+
+
+def _seed_per_type(uid, key_type, cap, now):
+    """A Never key, a key past the cap, one inside it and a revoked Never key of ``key_type``."""
+    t = key_type
+    _add_typed_key(f"{t}_never", uid, t)
+    _add_typed_key(f"{t}_long", uid, t, expires_at=now + timedelta(seconds=cap) + timedelta(days=1))
+    _add_typed_key(f"{t}_short", uid, t, expires_at=now + timedelta(seconds=cap) - timedelta(hours=1))
+    _add_typed_key(f"{t}_revoked", uid, t, revoked_at=now - timedelta(days=1))
+
+
+@pytest.mark.parametrize("key_type, limits", [
+    (KEY_TYPE_NORMAL, {"max_ttl": 30 * DAY}),
+    (KEY_TYPE_ADMIN, {"max_admin": DAY}),
+    (KEY_TYPE_MONITORING, {"max_monitor": 30 * DAY}),
+])
+def test_clamp_key_expiry_per_type(app, restore_config, test_user, monkeypatch, caplog, key_type, limits):
+    now = utcnow()
+    monkeypatch.setattr("lumen.services.key_expiry.utcnow", lambda: now)
+    _limits(app, **{"max_admin": 0, **limits})
+    cap = next(iter(limits.values()))
+    with app.app_context():
+        _seed_per_type(test_user["id"], key_type, cap, now)
+        db.session.commit()
+        short = _expires(f"{key_type}_short")
+
+        with caplog.at_level(logging.WARNING, logger="lumen.services.key_expiry"):
+            assert key_expiry.clamp_key_expiry() == {key_type: 2}
+        limit = now + timedelta(seconds=cap)
+        assert _expires(f"{key_type}_never") == limit
+        assert _expires(f"{key_type}_long") == limit
+        assert _expires(f"{key_type}_short") == short
+        assert _expires(f"{key_type}_revoked") is None
+        (record,) = _clamp_logs(caplog)
+        assert record.levelno == logging.WARNING
+        assert record.getMessage() == f"Shortened API keys to their type's maximum TTL: {key_type} 2"
+
+        # Idempotent: a second run, even a minute later, changes nothing and logs nothing.
+        caplog.clear()
+        monkeypatch.setattr("lumen.services.key_expiry.utcnow", lambda: now + timedelta(minutes=1))
+        with caplog.at_level(logging.WARNING, logger="lumen.services.key_expiry"):
+            assert key_expiry.clamp_key_expiry() == {}
+        assert _expires(f"{key_type}_never") == limit
+        assert _clamp_logs(caplog) == []
+
+
+def test_clamp_key_expiry_cap_zero_changes_nothing(app, restore_config, test_user, caplog):
+    _limits(app, max_ttl=0, max_admin=0, max_monitor=0)
+    now = utcnow()
+    with app.app_context():
+        for t in (KEY_TYPE_NORMAL, KEY_TYPE_ADMIN, KEY_TYPE_MONITORING):
+            _seed_per_type(test_user["id"], t, 30 * DAY, now)
+        db.session.commit()
+        with caplog.at_level(logging.WARNING, logger="lumen.services.key_expiry"):
+            assert key_expiry.clamp_key_expiry() == {}
+        assert _expires(f"{KEY_TYPE_NORMAL}_never") is None
+        assert _clamp_logs(caplog) == []
+
+
+def test_clamp_key_expiry_unlimited_to_30d_logs_counts_per_type(app, restore_config, test_user, caplog):
+    # Going from unlimited to 30d: every live normal key, Never included, ends within 30 days.
+    _limits(app, max_ttl=30 * DAY, max_admin=DAY)
+    now = utcnow()
+    with app.app_context():
+        uid = test_user["id"]
+        for i in range(3):
+            _add_typed_key(f"normal_never_{i}", uid, KEY_TYPE_NORMAL)
+        _add_typed_key("normal_year", uid, KEY_TYPE_NORMAL, expires_at=now + timedelta(days=365))
+        _add_typed_key("normal_week", uid, KEY_TYPE_NORMAL, expires_at=now + timedelta(days=7))
+        _add_typed_key("admin_week", uid, KEY_TYPE_ADMIN, expires_at=now + timedelta(days=7))
+        _add_typed_key("monitor_never", uid, KEY_TYPE_MONITORING)
+        db.session.commit()
+
+        with caplog.at_level(logging.WARNING, logger="lumen.services.key_expiry"):
+            assert key_expiry.clamp_key_expiry() == {KEY_TYPE_NORMAL: 4, KEY_TYPE_ADMIN: 1}
+        live = db.session.execute(
+            select(APIKey.expires_at).where(APIKey.key_type == KEY_TYPE_NORMAL, APIKey.revoked_at.is_(None))
+        ).scalars().all()
+        assert len(live) == 5
+        assert all(e is not None and e <= utcnow() + timedelta(days=30) for e in live)
+        assert _expires("normal_week") <= now + timedelta(days=7)
+        assert _expires("monitor_never") is None
+    (record,) = _clamp_logs(caplog)
+    assert record.levelno == logging.WARNING
+    assert record.getMessage() == "Shortened API keys to their type's maximum TTL: normal 4, admin 1"
+
+
+def test_count_keys_over_cap_matches_the_clamp(app, restore_config, test_user):
+    _limits(app, max_ttl=30 * DAY, max_admin=DAY, max_monitor=0)
+    now = utcnow()
+    with app.app_context():
+        for t in (KEY_TYPE_NORMAL, KEY_TYPE_ADMIN, KEY_TYPE_MONITORING):
+            _seed_per_type(test_user["id"], t, 30 * DAY, now)
+        db.session.commit()
+        caps = key_expiry.key_type_caps()
+        counts = key_expiry.count_keys_over_cap(caps)
+        assert counts == {KEY_TYPE_NORMAL: 2, KEY_TYPE_ADMIN: 3, KEY_TYPE_MONITORING: 0}
+        assert key_expiry.clamp_key_expiry() == {t: n for t, n in counts.items() if n}
+        assert key_expiry.count_keys_over_cap(caps) == dict.fromkeys(counts, 0)
+
+
+def test_start_key_expirer_clamps_keys_each_tick(app, restore_config, test_user, monkeypatch):
+    _limits(app, max_ttl=DAY)
+    with app.app_context():
+        _add_key("never", test_user["id"])
+        db.session.commit()
+
+    _run_expirer(app, monkeypatch, ticks=1)
+
+    with app.app_context():
+        assert _expires("never") is not None
