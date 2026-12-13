@@ -1,8 +1,10 @@
 """Unit tests for ``resolve_api_key``: every outcome, and the last_used_at limit."""
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from http import HTTPStatus
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy.exc import IntegrityError
 
 from lumen.extensions import db
@@ -44,6 +46,24 @@ def _set(model, pk, **fields):
     for name, value in fields.items():
         setattr(row, name, value)
     db.session.commit()
+
+
+@contextmanager
+def _api_key_updates(app):
+    """Record every ``UPDATE api_keys`` statement sent to the database."""
+    updates = []
+
+    def _record(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("UPDATE API_KEYS"):
+            updates.append(statement)
+
+    with app.app_context():
+        engine = db.engine
+    event.listen(engine, "before_cursor_execute", _record)
+    try:
+        yield updates
+    finally:
+        event.remove(engine, "before_cursor_execute", _record)
 
 
 def test_unknown_token(ctx, admin_user):
@@ -128,6 +148,22 @@ def test_last_used_at_is_written_at_most_once_a_minute(ctx, admin_user, clock, k
     clock["t"] = NOW + timedelta(minutes=3)
     resolve_api_key(token)
     assert db.session.get(APIKey, key_id).last_used_at == NOW + timedelta(minutes=3)
+
+
+@pytest.mark.parametrize("key_type", PRIVILEGED)
+def test_last_used_at_is_not_rewritten_within_the_interval(app, ctx, admin_user, clock, key_type):
+    recent = NOW - timedelta(seconds=30)
+    token, key_id = _key(admin_user["id"], key_type, last_used_at=recent)
+    with _api_key_updates(app) as updates:
+        resolve_api_key(token)
+    assert updates == []
+    assert db.session.get(APIKey, key_id).last_used_at == recent
+
+    _set(APIKey, key_id, last_used_at=NOW - timedelta(minutes=2))
+    with _api_key_updates(app) as updates:
+        resolve_api_key(token)
+    assert len(updates) == 1
+    assert db.session.get(APIKey, key_id).last_used_at == NOW
 
 
 def test_last_used_at_is_not_written_for_a_refused_owner(ctx, test_user, clock):
