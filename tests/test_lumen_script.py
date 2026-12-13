@@ -2102,7 +2102,7 @@ def test_failed_second_rename_refuses_reuse_until_a_new_login(home, lumen_server
     # The swap happened: keys.json holds the project key, the record is old.
     assert json.loads(keys_json(home).read_text()) == {host_key(port): TEST_KEY}
     assert json.loads(key_projects(home).read_text()) == {}
-    assert (lumen_dir / ".keys.pending").exists()
+    assert (lumen_dir / ".keys.pending" / host_key(port)).exists()
     assert not (lumen_dir / ".keys.lock").exists()
     assert not list(lumen_dir.glob(".keys.tmp.*"))
     # Recovery: a plain run refuses the half-saved key and logs in again.
@@ -2113,7 +2113,7 @@ def test_failed_second_rename_refuses_reuse_until_a_new_login(home, lumen_server
     assert lumen_server.hits["/oauth/device_authorization"] == 2
     assert "project" not in lumen_server.auth_forms[1]
     assert bearers(lumen_server) == ["sk_personal_new_00"]
-    assert not (lumen_dir / ".keys.pending").exists()
+    assert not (lumen_dir / ".keys.pending" / host_key(port)).exists()
     assert json.loads(key_projects(home).read_text()) == {host_key(port): ""}
     # The repaired pair is reused as usual.
     r = run_script(home, port)
@@ -2128,7 +2128,8 @@ def test_held_lock_message_is_safe_to_follow(home, lumen_server):
     store_test_key(home, port)
     lumen_dir = home / ".config" / "lumen"
     (lumen_dir / ".keys.lock").mkdir()
-    (lumen_dir / ".keys.pending").write_text("")
+    (lumen_dir / ".keys.pending").mkdir()
+    (lumen_dir / ".keys.pending" / host_key(port)).write_text("")
     r = run_script(home, port)
     assert r.returncode != 0
     assert b"wait for it to finish" in r.stderr
@@ -2183,3 +2184,94 @@ def test_json_with_rejects_anything_but_one_object(tmp_path):
         assert (r.returncode == 0) == ok, (content, r.stderr)
         if ok:
             assert json.loads((tmp_path / "out").read_text())["h"] == "v"
+
+
+def fail_key_projects_mv(tmp_path):
+    """PATH whose mv fails only the rename onto key_projects.json."""
+    real_mv = shutil.which("mv")
+    bindir = tmp_path / "mvbin"
+    bindir.mkdir(exist_ok=True)
+    (bindir / "mv").write_text(
+        '#!/bin/sh\nfor last; do :; done\n'
+        'case "$last" in *key_projects.json) exit 1 ;; esac\n'
+        f'exec {real_mv} "$@"\n')
+    (bindir / "mv").chmod(0o755)
+    return {"PATH": f"{bindir}:{NO_SLEEP_BIN}:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin"}
+
+
+def second_server():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeLumen)
+    server.hits, server.auth_forms, server.auth_extra, server.auths = {}, [], {}, []
+    server.prefix, server.token_queue, server.models_status = "", [], 200
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_save_on_other_host_keeps_damaged_host_pending(home, lumen_server, tmp_path):
+    """A -> B -> A: a half-saved project key on A stays refused after a
+    normal login on B clears only B's state; A then logs in afresh, sends
+    only the new personal key, and B's pair stays valid."""
+    port_a = lumen_server.server_address[1]
+    server_b = second_server()
+    try:
+        port_b = server_b.server_address[1]
+        store_test_key(home, port_a)
+        key_projects(home).write_text("{}")
+        pending = home / ".config" / "lumen" / ".keys.pending"
+        # A: project login whose second rename fails.
+        lumen_server.token_queue = [grant()]
+        r = run_script(home, port_a, args=["--project", "mine"], env_extra=fail_key_projects_mv(tmp_path))
+        assert r.returncode != 0
+        assert json.loads(keys_json(home).read_text())[host_key(port_a)] == TEST_KEY
+        assert (pending / host_key(port_a)).exists()
+        # B: a normal login saves B's pair and leaves A's mark alone.
+        server_b.token_queue = [grant("sk_host_b_key_00000")]
+        r = run_script(home, port_b, args=["--no-opencode"])
+        assert r.returncode == 0, r.stderr
+        assert (pending / host_key(port_a)).exists()
+        assert not (pending / host_key(port_b)).exists()
+        # A again, personal: a fresh login, and only its key is sent.
+        # (--opencode: B's --no-opencode was remembered in config.ini.)
+        lumen_server.token_queue = [grant("sk_personal_new_00")]
+        r = run_script(home, port_a, args=["--opencode"])
+        assert r.returncode == 0, r.stderr
+        assert lumen_server.hits["/oauth/device_authorization"] == 2
+        assert "project" not in lumen_server.auth_forms[1]
+        assert bearers(lumen_server) == ["sk_personal_new_00"]
+        assert not (pending / host_key(port_a)).exists()
+        assert json.loads(keys_json(home).read_text()) == {
+            host_key(port_a): "sk_personal_new_00", host_key(port_b): "sk_host_b_key_00000"}
+        assert json.loads(key_projects(home).read_text()) == {host_key(port_a): "", host_key(port_b): ""}
+        # B's pair is still valid: reused with no further login.
+        r = run_script(home, port_b, args=["--opencode", "-s", f"http://127.0.0.1:{port_b}"])
+        assert r.returncode == 0, r.stderr
+        assert server_b.hits["/oauth/device_authorization"] == 1
+        assert [a.removeprefix("Bearer ") for a in server_b.auths] == ["sk_host_b_key_00000"]
+    finally:
+        server_b.shutdown()
+        server_b.server_close()
+
+
+def test_several_hosts_can_be_pending_at_once(home, lumen_server, tmp_path):
+    port_a = lumen_server.server_address[1]
+    server_b = second_server()
+    try:
+        port_b = server_b.server_address[1]
+        key_projects(home).parent.mkdir(parents=True)
+        key_projects(home).write_text("{}")
+        env = fail_key_projects_mv(tmp_path)
+        lumen_server.token_queue = [grant()]
+        server_b.token_queue = [grant("sk_host_b_key_00000")]
+        assert run_script(home, port_a, args=["--no-opencode", "--project", "p"], env_extra=env).returncode != 0
+        assert run_script(home, port_b, args=["--no-opencode", "--project", "p"], env_extra=env).returncode != 0
+        pending = home / ".config" / "lumen" / ".keys.pending"
+        assert sorted(f.name for f in pending.iterdir()) == sorted([host_key(port_a), host_key(port_b)])
+        # Repairing A clears only A.
+        lumen_server.token_queue = [grant("sk_repaired_a_0000")]
+        r = run_script(home, port_a, args=["--no-opencode", "--project", "p"])
+        assert r.returncode == 0, r.stderr
+        assert lumen_server.hits["/oauth/device_authorization"] == 2
+        assert [f.name for f in pending.iterdir()] == [host_key(port_b)]
+    finally:
+        server_b.shutdown()
+        server_b.server_close()

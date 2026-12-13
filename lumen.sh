@@ -252,17 +252,20 @@ derive_server_vars() {
   LDIR="${LUMEN_CONFIG_DIR:-"$HOME/.config/lumen"}"
   KEYS_JSON="$LDIR/keys.json"
   KEY_PROJECTS_JSON="$LDIR/key_projects.json"
-  KEYS_PENDING="$LDIR/.keys.pending"
+  # One mark per host: a host name (host[:port], see SERVER_RE) holds no /.
+  KEYS_PENDING="$LDIR/.keys.pending/$HOST"
 }
 
 # keys.json and key_projects.json are a pair: the project recorded for a
 # host belongs to the key saved for that host. Both are read and written
 # under one lock (a directory, so taking it is atomic), so no run sees one
-# file updated without the other. A commit marks itself pending before it
-# replaces either file and clears the mark once both are in place; while
-# the mark is there no saved key is reused, so a commit that stopped
-# halfway (a failed rename, a killed run) only costs a new login, which
-# writes a fresh pair and clears the mark.
+# file updated without the other. A commit marks its host pending before it
+# replaces either file and clears that host's mark once both are in place;
+# while a host's mark is there no key is reused for that host, so a commit
+# that stopped halfway (a failed rename, a killed run) only costs a new
+# login on that host, which writes a fresh pair and clears its mark. The
+# marks are per host, so a save for another host never clears one, and
+# several hosts can be pending at once.
 KEYS_LOCK_HELD=0
 lock_keys() {
   local i
@@ -317,7 +320,7 @@ read_key_records() {
   fi
   if [[ -e "$KEYS_PENDING" ]]; then
     RECORD=pending
-    echo "An earlier run did not finish saving its key; no stored key is reused until a new login saves one." >&2
+    echo "An earlier run did not finish saving the key for $HOST; no stored key is reused for it until a new login saves one." >&2
   fi
   unlock_keys
 }
@@ -385,7 +388,7 @@ store_key() {
   if ! json_with "$KEYS_JSON" "$HOST" "$1" > "$kt" 2>/dev/null \
       || ! json_with "$KEY_PROJECTS_JSON" "$HOST" "$PROJECT" > "$pt" 2>/dev/null \
       || ! one_object "$kt" || ! one_object "$pt" \
-      || ! (umask 077 && : > "$KEYS_PENDING"); then
+      || ! (umask 077 && mkdir -p "${KEYS_PENDING%/*}" && : > "$KEYS_PENDING"); then
     rm -f "$kt" "$pt"
     die_unlocked "cannot update $KEYS_JSON and $KEY_PROJECTS_JSON, so the new key was not saved; fix them and run lumen.sh --relogin"
   fi
