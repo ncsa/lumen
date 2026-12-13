@@ -12,6 +12,7 @@ All notable changes to Lumen will be documented in this file.
 - OpenAPI spec for the `/v1/` API, served at `GET /v1/openapi.yaml` and in the docs, listing which key types may call each endpoint. (#762)
 - OAuth key requests accept `project` (UUID or name) to mint a project key; non-members, admins included, get 403, and `user`-role members are limited to one key. Project keys only use approved models, and only keys of project owners and managers can acknowledge models through the API. Admins must join a project before creating keys in it. `lumen.sh` adds `--project`. (#760)
 - API key lifetimes per type: api.keys.default_ttl (default for all keys, lowered to each type's maximum), api.keys.max_ttl, api.keys.max_admin_ttl (default 7d) and api.keys.max_monitor_ttl (default no limit). (#758)
+- `rate_limiting.chat`, `rate_limiting.embedding` and `rate_limiting.audio` give chat, `/v1/embeddings` and `/v1/audio/*` separate per-key buckets; unset `embedding`/`audio` use the `chat` value. `rate_limiting.limit` is deprecated (removed in 2.7.0). The Helm chart rejects unknown keys under `config.rateLimiting`. (#756)
 
 ### Changed
 

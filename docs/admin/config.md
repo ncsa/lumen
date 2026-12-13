@@ -90,7 +90,7 @@ When running, Lumen watches `config.yaml` for changes and automatically reloads 
 | `admins` | Update the list of administrator email addresses |
 | `chat.remove` | Change conversation soft-delete vs hard-delete mode |
 | `chat.upload` | Adjust upload file size limits and allowed file types |
-| `rate_limiting.limit` | Change request rate limits |
+| `rate_limiting.chat` / `embedding` / `audio` (and the deprecated `limit`) | Change request rate limits |
 | `stats.fold_interval` / `stats.fold_lag` | Change how often usage totals are folded and how far behind now they end (next fold pass) |
 | `api.keys.max_ttl` / `max_admin_ttl` / `max_monitor_ttl` / `default_ttl` | Change the maximum API key lifetime per key type and the default lifetime (lowering a maximum also shortens existing live keys of that type within a minute, to at most the new maximum from then; raising it does not lengthen them; the editor asks for confirmation with the number of keys) |
 | `app.llmhub_url` | Show, change or hide the LLMHub link on the Models page |
