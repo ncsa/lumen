@@ -416,8 +416,10 @@ def lookup_api_key() -> tuple[APIKey, Entity] | APIKeyAuthFailure:
 
     Returns the key and its owner from ``resolve_api_key``, or an
     ``APIKeyAuthFailure``. The key may be of any ``key_type``: the caller
-    decides whether that type may use its route. Bumps no usage counters and
-    sets nothing on ``g``.
+    decides whether that type may use its route. Sets nothing on ``g``. A
+    normal key's usage counters are left alone; an admin or monitoring key
+    that ``resolve_api_key`` accepts has its use counted (``requests`` and
+    ``last_used_at``) there, even if the caller then refuses it.
     """
     auth_header = request.headers.get("Authorization", "")
     if not auth_header.startswith("Bearer "):
