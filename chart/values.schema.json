@@ -6,7 +6,7 @@
     "rateLimit": {
       "description": "A flask-limiter rate such as \"30 per minute\" or \"10/second; 500/hour\" (the grammar of limits.parse_many), or empty",
       "type": "string",
-      "pattern": "^(?i:\\s*[0-9]+\\s*(?:/|per)\\s*[0-9]*\\s*(?:second|minute|hour|day|month|year)s?\\s*(?:[,;|]\\s*[0-9]+\\s*(?:/|per)\\s*[0-9]*\\s*(?:second|minute|hour|day|month|year)s?\\s*)*)?$"
+      "pattern": "^(?:\\s*[0-9]+\\s*(?:/|[pP][eE][rR])\\s*[0-9]*\\s*(?:[sS][eE][cC][oO][nN][dD]|[mM][iI][nN][uU][tT][eE]|[hH][oO][uU][rR]|[dD][aA][yY]|[mM][oO][nN][tT][hH]|[yY][eE][aA][rR])[sS]?\\s*(?:[,;|]\\s*[0-9]+\\s*(?:/|[pP][eE][rR])\\s*[0-9]*\\s*(?:[sS][eE][cC][oO][nN][dD]|[mM][iI][nN][uU][tT][eE]|[hH][oO][uU][rR]|[dD][aA][yY]|[mM][oO][nN][tT][hH]|[yY][eE][aA][rR])[sS]?\\s*)*)?$"
     }
   },
   "properties": {

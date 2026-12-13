@@ -688,12 +688,16 @@ function renderRateLimiting() {
 }
 // Same grammar as limits.parse_many, which the server checks with
 // (is_valid_rate_limit); flask-limiter silently drops a limit it cannot parse.
-// The server stays authoritative.
-const RATE_LIMIT_ITEM = String.raw`\s*[0-9]+\s*(?:\/|per)\s*[0-9]*\s*(?:second|minute|hour|day|month|year)s?\s*`;
-const RATE_LIMIT_RE = new RegExp(String.raw`^${RATE_LIMIT_ITEM}(?:[,;|]${RATE_LIMIT_ITEM})*$`, 'i');
+// The server stays authoritative. Each rate is matched on its own after a
+// split on the separators: one regex over the whole list backtracks
+// exponentially on long malformed input, and this runs on every keystroke.
+const RATE_LIMIT_ITEM_RE = /^\s*[0-9]+\s*(?:\/|per)\s*[0-9]*\s*(?:second|minute|hour|day|month|year)s?\s*$/i;
 // [input id, rate_limiting key, label]
 const RATE_LIMIT_FIELDS = [['rl-chat', 'chat', 'Chat'], ['rl-embed', 'embedding', 'Embedding'], ['rl-audio', 'audio', 'Audio']];
-function rateLimitValid(v) { return v === undefined || v === null || v === '' || (typeof v === 'string' && RATE_LIMIT_RE.test(v)); }
+function rateLimitValid(v) {
+  return v === undefined || v === null || v === '' ||
+    (typeof v === 'string' && v.split(/[,;|]/).every(p => RATE_LIMIT_ITEM_RE.test(p)));
+}
 function rli(id, v, ph) {
   return `<input type="text" class="form-control form-control-sm" id="${esc(id)}" value="${esc(String(v ?? ''))}" placeholder="${esc(ph)}" aria-describedby="${esc(id)}-err">
     <div id="${esc(id)}-err" class="invalid-feedback" role="alert"></div>`;
@@ -707,7 +711,8 @@ function checkRateLimit(id) {
   $(`${id}-err`).textContent = ok ? '' : 'Enter a rate such as 30 per minute, 500/hour or 10 per second.';
 }
 // The first rate limit in `rl` that flask-limiter cannot parse, as [input id, label], or null.
-// Checks the deprecated `limit` too, in case it was not folded into `chat`.
+// Also checks the deprecated `limit`: normalizeLegacyConfig folds it into `chat`
+// on load, so this only guards a future path that skips that step.
 function invalidRateLimit(rl) {
   if (!rl || typeof rl !== 'object') return null;
   for (const [id, key, label] of RATE_LIMIT_FIELDS) {

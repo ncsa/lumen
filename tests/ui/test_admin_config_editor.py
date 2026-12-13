@@ -766,3 +766,29 @@ def test_server_rejects_malformed_chat_limit_the_editor_lets_through(editor):
     assert "rate_limiting.chat" in page.text_content("#cfg-toast")
     assert posted[-1]["rate_limiting"]["chat"] == "30 per minuet"
     assert cfg.read_text() == RATE_CONFIG
+
+
+_RATE_LIMIT_PROBES = [
+    "30 per minute", "30/minute", "1/second; 5/minute", "30 per 2 minutes", "120 PER Minute",
+    "5 per hour|20 per day", "  5 / hour  ", "30perminute", "10/second, 500/hour",
+    "30 per minuet", "10 per s", "30 per minute,", "20", "abc", "1 per week", "1.5 per minute", ";",
+]
+
+
+def test_editor_rate_limit_grammar_matches_the_server(editor):
+    """The editor's check gives the server's answer (is_valid_rate_limit), and stays fast."""
+    from lumen.extensions import is_valid_rate_limit
+
+    page, _, _ = editor
+    _open_rate_section(page)
+    got = page.evaluate("probes => probes.map(rateLimitValid)", _RATE_LIMIT_PROBES)
+    assert dict(zip(_RATE_LIMIT_PROBES, got)) == {p: is_valid_rate_limit(p) for p in _RATE_LIMIT_PROBES}
+
+    # A long malformed list is rejected in linear time, not by exponential backtracking.
+    elapsed = page.evaluate("""() => {
+        const v = '1 per minute,'.repeat(5000) + 'x';
+        const t = performance.now();
+        const ok = rateLimitValid(v);
+        return ok ? -1 : performance.now() - t;
+    }""")
+    assert 0 <= elapsed < 1000
