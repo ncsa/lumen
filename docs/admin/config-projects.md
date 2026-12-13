@@ -19,7 +19,7 @@ Projects live entirely in the database and are managed through the web interface
 
 - **Create** a project at `/projects` (admin only). Creating requires an owner: search by name or email in the create dialog — the Create button stays disabled until one is picked. A new project has no coin pool of its own and falls back to the global `defaults.tokens` pool (see [Admin Configuration](config.md)) or a group pool if the project is a group member.
 - **Edit** a project from its detail page (`/projects/<id>`) via the **Edit** button above the stats: the project owner or an admin can change the name and active flag; only admins can set the coin pool (**Max Coins** and **Refill Rate**). Clearing Max Coins removes the project's own pool so it falls back to the inherited group/default pool.
-- **Add members** (managers and users) and create API keys from the detail page tabs.
+- **Add members** (managers and users) and create API keys from the detail page tabs. Only members create keys, admins included: to create a key in a project, an admin first adds themselves as a member, and the role they join with applies (a **user** holds one active key at a time). An admin can revoke any project key without joining. Keys an admin created before joining was required keep working.
 
 ### Coin Pool
 
