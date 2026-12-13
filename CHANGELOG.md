@@ -6,6 +6,7 @@ All notable changes to Lumen will be documented in this file.
 
 ### Added
 
+- `/v1/systemone` and `/v1/decisions` proxy structured decisions models (vLLM's System One and OpenAI's Decisions API), with the same access, coin, cache-salt and logging rules as chat completions; a model marked `output_modalities: ["decision"]` is served only there, refused on the chat, completions, messages and audio routes, and left out of the web chat and the OpenCode config.
 - `lumen.sh` adds `--aliases` and remembers the `--aliases`/`--no-aliases` choice in `config.ini` as `aliases = true/false`. (#734)
 - Add admin (sk_admin_, max 1-week TTL) and monitoring (sk_monitor_) API key types for admins; api.monitoring.token is deprecated (#737)
 - Read-only admin API with admin keys: GET /v1/organization/users and /v1/organization/users/{user_id} (#736)

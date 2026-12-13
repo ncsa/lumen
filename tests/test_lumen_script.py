@@ -1351,6 +1351,25 @@ def test_sync_skips_embedding_models(home, lumen_server, monkeypatch):
     assert set(models) == {"gpt-demo", "gpt-alias", "scalar-chat"}
 
 
+def test_sync_skips_decision_models(home, lumen_server, monkeypatch):
+    """Decision models (output_modalities ["decision"]) cannot chat, so they are
+    not written to the OpenCode config."""
+    port = lumen_server.server_address[1]
+    keys = home / ".config" / "lumen" / "keys.json"
+    keys.parent.mkdir(parents=True)
+    keys.write_text(json.dumps({host_key(port): "sk_stored_key_000"}))
+    monkeypatch.setitem(MODELS, "data", MODELS["data"] + [
+        {"id": "decide-demo", "max_model_len": 8192,
+         "input_cost_per_million": 0.1, "output_cost_per_million": 0.1,
+         "input_modalities": ["text"], "output_modalities": ["decision"]},
+    ])
+    r = run_script(home, port)
+    assert r.returncode == 0, r.stderr
+    cfg_path = home / ".config" / "opencode" / "opencode.json"
+    models = json.loads(cfg_path.read_text())["provider"]["lumen"]["models"]
+    assert set(models) == {"gpt-demo", "gpt-alias"}
+
+
 # --- hostile server values ----------------------------------------------------
 
 def fake_bin(tmp_path, start=1_000_000, step=0):

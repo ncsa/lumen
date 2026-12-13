@@ -30,6 +30,7 @@ from tests.routes.test_api_auth import (
 __all__ = ["api_key", "fresh_rate_limit"]
 
 EMBEDDING_MESSAGE = "Model '{}' is an embedding model; call it through /v1/embeddings"
+DECISION_MESSAGE = "Model '{}' is a decision model; call it through /v1/systemone or /v1/decisions"
 AUDIO_MESSAGE = "Model '{}' does not accept audio input"
 ANTHROPIC_HEADERS = {"anthropic-version": "2023-06-01"}
 
@@ -129,6 +130,25 @@ def test_embedding_model_refused(
     assert state.admits == 0
     with app.app_context():
         assert _balances() == before
+        assert _usage_rows() == 0
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_decision_model_refused(
+    app, client, monkeypatch, test_user, test_model, test_model_endpoint, api_key, case,
+):
+    token, _ = api_key
+    with app.app_context():
+        _grant_finite_pool(app, test_user["id"])
+    _mark(app, test_model, output_modalities=["decision"])
+    calls = _upstream(monkeypatch)
+
+    resp = CASES[case](client, token, test_model["model_name"])
+
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    assert resp.get_json()["error"]["message"] == DECISION_MESSAGE.format(test_model["model_name"])
+    assert calls == []
+    with app.app_context():
         assert _usage_rows() == 0
 
 
