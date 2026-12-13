@@ -22,6 +22,7 @@ All notable changes to Lumen will be documented in this file.
 - Lowering a key type's maximum TTL now also shortens existing keys, including Never keys, to at most that maximum from then; the config editor confirms with the number of affected keys. (#758)
 - Chat and `/v1` log one warning line naming the endpoint and the cause when an upstream endpoint is unreachable, instead of the full connection traceback; chat users see "The model's endpoint is not reachable right now". (#806)
 - Shorten the key-reuse rules in step 2 of the `lumen.sh` guide. (#827)
+- Editing the expiry of an admin or monitoring key now needs admin mode, like creating and rotating one. (#828)
 
 ## [2.5.0] - 2026-11-21
 

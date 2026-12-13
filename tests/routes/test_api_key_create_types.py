@@ -266,6 +266,26 @@ def test_edit_monitoring_key_ttl_over_its_max_returns_400(app, admin_client, adm
     assert "ttl" in resp.get_json()["error"]
 
 
+@pytest.mark.parametrize("client_fixture", ["auth_client", "admin_client_no_mode"])
+@pytest.mark.parametrize("key_type", [KEY_TYPE_ADMIN, KEY_TYPE_MONITORING])
+def test_edit_ttl_non_normal_requires_admin_mode(app, request, client_fixture, key_type, test_user, admin_user):
+    client = request.getfixturevalue(client_fixture)
+    owner = test_user if client_fixture == "auth_client" else admin_user
+    expires_at = utcnow() + timedelta(days=1)
+    kid = _seed(app, owner["id"], key_type, _raw(key_type), expires_at=expires_at)
+    resp = client.post(f"/profile/keys/{kid}/ttl", json={"ttl": DAY * 2})
+    assert resp.status_code == HTTPStatus.FORBIDDEN
+    assert resp.get_json()["error"] == "Only admins in admin mode can change this key type"
+    assert abs(_key(app, kid).expires_at - expires_at) < timedelta(seconds=1)
+
+
+def test_edit_ttl_normal_key_needs_no_admin_mode(app, admin_client_no_mode, admin_user):
+    kid = _seed(app, admin_user["id"], KEY_TYPE_NORMAL, _raw(KEY_TYPE_NORMAL))
+    resp = admin_client_no_mode.post(f"/profile/keys/{kid}/ttl", json={"ttl": DAY})
+    assert resp.status_code == HTTPStatus.OK
+    assert _close_to(_key(app, kid).expires_at, DAY)
+
+
 # --- rotate ----------------------------------------------------------------
 
 @pytest.mark.parametrize("key_type, hint", [
