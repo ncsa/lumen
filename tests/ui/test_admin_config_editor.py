@@ -226,36 +226,41 @@ def test_editor_marks_a_model_as_embedding(editor):
     assert yaml.safe_load(cfg.read_text())["models"][0]["output_modalities"] == ["embedding"]
 
 
-def test_editor_locks_output_cost_for_embedding(editor):
-    """Ticking embedding sets Output Cost to 0 and makes it read-only, with a hint;
-    unticking makes it editable again; saving writes an output price of 0."""
+@pytest.mark.parametrize("modality", ["embedding", "decision"])
+def test_editor_locks_output_cost_for_input_only_models(editor, modality):
+    """Ticking embedding or decision sets Output Cost to 0 and makes it read-only,
+    with a hint; unticking makes it editable again; saving writes an output price
+    of 0 and the marker."""
     page, cfg, posted = editor
     cfg.write_text(MODELS_CONFIG)
+    box = f"#mdl-out-{modality}"
 
     page.goto(f"{ORIGIN}/admin/config")
     page.click("#nav-models")
-    page.wait_for_selector("#mdl-out-embedding")
+    page.wait_for_selector(box)
     assert page.input_value("#mdl-out-cost") == "2"
     assert page.is_editable("#mdl-out-cost")
     assert not page.is_visible("#mdl-out-cost-hint")
 
-    page.check("#mdl-out-embedding")
+    page.check(box)
     assert page.input_value("#mdl-out-cost") == "0"
     assert not page.is_editable("#mdl-out-cost")
     assert page.is_visible("#mdl-out-cost-hint")
-    assert page.text_content("#mdl-out-cost-hint").strip() == "embedding models have no output tokens"
+    assert page.text_content("#mdl-out-cost-hint").strip() == "embedding and decision models have no output tokens"
     assert page.get_attribute("#mdl-out-cost", "aria-describedby") == "mdl-out-cost-hint"
 
-    page.uncheck("#mdl-out-embedding")
+    page.uncheck(box)
     assert page.is_editable("#mdl-out-cost")
     assert not page.is_visible("#mdl-out-cost-hint")
     assert page.get_attribute("#mdl-out-cost", "aria-describedby") is None
 
-    page.check("#mdl-out-embedding")
+    page.check(box)
     page.click("#btn-save")
     page.wait_for_selector("#cfg-toast >> text=Saved successfully")
     assert posted[0]["models"][0]["output_cost_per_million"] == 0
-    assert yaml.safe_load(cfg.read_text())["models"][0]["output_cost_per_million"] == 0
+    saved = yaml.safe_load(cfg.read_text())["models"][0]
+    assert saved["output_cost_per_million"] == 0
+    assert modality in saved["output_modalities"]
 
 
 def test_editor_locks_output_cost_of_a_loaded_embedding_model(editor):

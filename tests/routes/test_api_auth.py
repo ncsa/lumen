@@ -2229,6 +2229,9 @@ def _capturing_openai(monkeypatch, routes, create):
         def embeddings(self):
             return type("E", (), {"create": staticmethod(create)})()
 
+        def post(self, path, *, cast_to, body=None):
+            return create(path=path, body=body)
+
     def _factory(*a, **kw):
         calls.append(kw)
         return _FakeClient()
