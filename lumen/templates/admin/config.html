@@ -591,7 +591,7 @@ function renderApi() {
       ${field('prom-dir','Multiproc Dir',ti('prom-dir',p.multiproc_dir,'/tmp/prometheus_multiproc'),'required for multi-worker')}
     `) +
     card('Monitoring', `
-      ${field('mon-tok', 'Bearer Token', ti('mon-tok', m.token), 'for GET /v1/models health checks')}
+      ${field('mon-tok', 'Bearer Token', ti('mon-tok', m.token), 'deprecated, removed in 2.7: use a monitoring key')}
     `) +
     card('API Keys', KEY_TTL_FIELDS.map(f => keyTtlField(f, f.key === 'max_ttl' && !Object.hasOwn(k, 'max_ttl') ? k.ttl : k[f.key])).join(''));
   KEY_TTL_FIELDS.forEach(f => checkKeyTtl(f.id));
