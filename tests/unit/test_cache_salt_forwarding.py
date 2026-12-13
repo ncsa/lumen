@@ -31,6 +31,7 @@ def test_forward_passes_allowlisted_native_and_extension_params(app):
         "model": "x", "messages": [], "stream": True,
         "temperature": 0.2, "reasoning_effort": "high",   # native
         "top_k": 40, "chat_template_kwargs": {"enable_thinking": True},  # extension
+        "structured_outputs": {"choice": ["yes", "no"]},  # extension
     }
     with app.app_context():
         out = _forward_params(data, 7)
@@ -38,6 +39,7 @@ def test_forward_passes_allowlisted_native_and_extension_params(app):
     assert out["reasoning_effort"] == "high"
     assert out["extra_body"]["top_k"] == 40
     assert out["extra_body"]["chat_template_kwargs"] == {"enable_thinking": True}
+    assert out["extra_body"]["structured_outputs"] == {"choice": ["yes", "no"]}
     # model / messages / stream are never forwarded through the allowlist
     assert "model" not in out and "messages" not in out and "stream" not in out
 
