@@ -685,6 +685,8 @@ function keyActions(k) {
 
 // Fill a key table body with rendered rows and wire their tooltips and action buttons.
 function fillKeyTable(tbody, empty, rows, rowHtml) {
+  // Dispose the outgoing rows' tooltips first, so an open hint does not linger after a re-render.
+  tbody.querySelectorAll('[data-bs-toggle="tooltip"]').forEach(el => bootstrap.Tooltip.getInstance(el)?.dispose());
   if (!rows.length) {
     tbody.innerHTML = '';
     empty.hidden = false;

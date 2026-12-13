@@ -521,6 +521,24 @@ def test_privileged_key_table_sort_filter_and_search(app, admin_open_page, admin
     assert _names(page, "key-tbody") == ["plain-key"]
 
 
+def test_key_tables_dispose_tooltips_on_render(app, admin_open_page, admin_user):
+    """A hint open when a table re-renders goes away with its row, empty result included."""
+    _seed_privileged_keys(app, admin_user["id"])
+    page, _ = admin_open_page("/profile")
+
+    for tbody, name, key_filter in (
+        ("key-tbody", "plain-key", ""),     # re-render with the same rows
+        ("priv-key-tbody", "mon-key", ""),
+        ("key-tbody", "plain-key", "zzz"),  # re-render to an empty table
+        ("priv-key-tbody", "mon-key", "zzz"),
+    ):
+        page.evaluate("keyFilter = ''; renderKeys()")
+        page.focus(f"#{tbody} tr:has-text('{name}') td:first-child span")
+        page.wait_for_selector(".tooltip.show")
+        page.evaluate("f => { keyFilter = f; renderKeys(); }", key_filter)
+        assert page.locator(".tooltip").count() == 0, (tbody, key_filter)
+
+
 def test_privileged_key_table_is_read_only_for_an_admin_viewer(app, admin_open_page, test_user):
     _seed_privileged_keys(app, test_user["id"])
     page, _ = admin_open_page(f"/admin/users/{test_user['uuid']}/profile")
