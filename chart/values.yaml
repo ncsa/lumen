@@ -176,8 +176,9 @@ config:
     foldLag: 300
   api:
     # API key lifetimes. Each takes "0" or a duration such as "12h", "30d" or
-    # "8w"; empty leaves the server default. They apply to keys created
-    # afterwards; an expired key is revoked.
+    # "8w"; empty leaves the server default. An expired key is revoked.
+    # Lowering a maximum also shortens existing keys of that type, including
+    # keys that never expire, to at most the new maximum from then.
     keys:
       # -- Maximum lifetime of normal keys; "0" means no limit (keys may never
       # expire). Empty falls back to the deprecated ttl, else "0".
