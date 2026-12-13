@@ -2076,3 +2076,110 @@ def test_held_lock_stops_run(home, lumen_server):
     assert r.returncode != 0
     assert b".keys.lock is held by another lumen.sh run" in r.stderr
     assert lumen_server.hits == {}
+
+
+def test_failed_second_rename_refuses_reuse_until_a_new_login(home, lumen_server, tmp_path):
+    """keys.json is replaced but key_projects.json is not: the half-saved
+    project key must never be sent as a personal key, and the next run logs
+    in again and saves a consistent pair."""
+    port = lumen_server.server_address[1]
+    store_test_key(home, port)
+    key_projects(home).write_text("{}")
+    real_mv = shutil.which("mv")
+    bindir = tmp_path / "mvbin"
+    bindir.mkdir()
+    (bindir / "mv").write_text(
+        '#!/bin/sh\nfor last; do :; done\n'
+        'case "$last" in *key_projects.json) exit 1 ;; esac\n'
+        f'exec {real_mv} "$@"\n')
+    (bindir / "mv").chmod(0o755)
+    lumen_server.token_queue = [grant()]
+    r = run_script(home, port, args=["--project", "mine"],
+                   env_extra={"PATH": f"{bindir}:{NO_SLEEP_BIN}:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin"})
+    assert r.returncode != 0
+    assert b"was not fully saved" in r.stderr
+    lumen_dir = home / ".config" / "lumen"
+    # The swap happened: keys.json holds the project key, the record is old.
+    assert json.loads(keys_json(home).read_text()) == {host_key(port): TEST_KEY}
+    assert json.loads(key_projects(home).read_text()) == {}
+    assert (lumen_dir / ".keys.pending").exists()
+    assert not (lumen_dir / ".keys.lock").exists()
+    assert not list(lumen_dir.glob(".keys.tmp.*"))
+    # Recovery: a plain run refuses the half-saved key and logs in again.
+    lumen_server.token_queue = [grant("sk_personal_new_00")]
+    r = run_script(home, port)
+    assert r.returncode == 0, r.stderr
+    assert b"did not finish saving" in r.stderr
+    assert lumen_server.hits["/oauth/device_authorization"] == 2
+    assert "project" not in lumen_server.auth_forms[1]
+    assert bearers(lumen_server) == ["sk_personal_new_00"]
+    assert not (lumen_dir / ".keys.pending").exists()
+    assert json.loads(key_projects(home).read_text()) == {host_key(port): ""}
+    # The repaired pair is reused as usual.
+    r = run_script(home, port)
+    assert r.returncode == 0, r.stderr
+    assert lumen_server.hits["/oauth/device_authorization"] == 2
+    assert bearers(lumen_server) == ["sk_personal_new_00", "sk_personal_new_00"]
+
+
+def test_held_lock_message_is_safe_to_follow(home, lumen_server):
+    """Removing a stale lock after a half-finished save still refuses reuse."""
+    port = lumen_server.server_address[1]
+    store_test_key(home, port)
+    lumen_dir = home / ".config" / "lumen"
+    (lumen_dir / ".keys.lock").mkdir()
+    (lumen_dir / ".keys.pending").write_text("")
+    r = run_script(home, port)
+    assert r.returncode != 0
+    assert b"wait for it to finish" in r.stderr
+    (lumen_dir / ".keys.lock").rmdir()
+    lumen_server.token_queue = [grant()]
+    r = run_script(home, port)
+    assert r.returncode == 0, r.stderr
+    assert bearers(lumen_server) == [TEST_KEY]
+
+
+@pytest.mark.parametrize("content", ["", "\n  \n"])
+def test_blank_keys_json_still_saves_the_key(home, lumen_server, content):
+    port = lumen_server.server_address[1]
+    keys = keys_json(home)
+    keys.parent.mkdir(parents=True)
+    keys.write_text(content)
+    lumen_server.token_queue = [grant()]
+    r = run_script(home, port, args=["--project", "mine"])
+    assert r.returncode == 0, r.stderr
+    assert json.loads(keys.read_text()) == {host_key(port): TEST_KEY}
+    assert json.loads(key_projects(home).read_text()) == {host_key(port): "mine"}
+    r = run_script(home, port, args=["--project", "mine"])
+    assert r.returncode == 0, r.stderr
+    assert lumen_server.hits["/oauth/device_authorization"] == 1
+    assert bearers(lumen_server) == [TEST_KEY, TEST_KEY]
+
+
+@pytest.mark.parametrize("content", ['{"a": ', "[]", '{} {}', '"x"'])
+def test_invalid_keys_json_stops_before_any_request(home, lumen_server, content):
+    port = lumen_server.server_address[1]
+    keys = keys_json(home)
+    keys.parent.mkdir(parents=True)
+    keys.write_text(content)
+    r = run_script(home, port, args=["--project", "mine"])
+    assert r.returncode != 0
+    assert b"cannot read" in r.stderr and b"keys.json" in r.stderr
+    assert lumen_server.hits == {}
+    assert keys.read_text() == content
+
+
+def test_json_with_rejects_anything_but_one_object(tmp_path):
+    """The staging helper never yields an empty or multi-document file."""
+    with open(SCRIPT) as f:
+        script = f.read()
+    end = script.index("one_object() {")
+    funcs = script[script.index("json_with() {"):script.index("\n", end) + 1]
+    for content, ok in [("", True), ("{}", True), ('{"a":"b"}', True), ("{} {}", False), ("[]", False), ("{", False)]:
+        f = tmp_path / "f.json"
+        f.write_text(content)
+        r = subprocess.run(["bash", "-c", funcs + 'json_with "$1" h v > "$2" && one_object "$2"', "_", str(f), str(tmp_path / "out")],
+                           capture_output=True)
+        assert (r.returncode == 0) == ok, (content, r.stderr)
+        if ok:
+            assert json.loads((tmp_path / "out").read_text())["h"] == "v"

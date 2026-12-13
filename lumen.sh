@@ -252,12 +252,17 @@ derive_server_vars() {
   LDIR="${LUMEN_CONFIG_DIR:-"$HOME/.config/lumen"}"
   KEYS_JSON="$LDIR/keys.json"
   KEY_PROJECTS_JSON="$LDIR/key_projects.json"
+  KEYS_PENDING="$LDIR/.keys.pending"
 }
 
 # keys.json and key_projects.json are a pair: the project recorded for a
 # host belongs to the key saved for that host. Both are read and written
 # under one lock (a directory, so taking it is atomic), so no run sees one
-# file updated without the other.
+# file updated without the other. A commit marks itself pending before it
+# replaces either file and clears the mark once both are in place; while
+# the mark is there no saved key is reused, so a commit that stopped
+# halfway (a failed rename, a killed run) only costs a new login, which
+# writes a fresh pair and clears the mark.
 KEYS_LOCK_HELD=0
 lock_keys() {
   local i
@@ -269,7 +274,7 @@ lock_keys() {
     fi
     sleep 0.1
   done
-  die "$LDIR/.keys.lock is held by another lumen.sh run; remove it if no other run is active"
+  die "$LDIR/.keys.lock is held by another lumen.sh run; wait for it to finish. If no lumen.sh is running, remove the lock: an unfinished save is detected and only means a new login"
 }
 unlock_keys() {
   [[ $KEYS_LOCK_HELD -eq 0 ]] || rmdir "$LDIR/.keys.lock" 2>/dev/null || true
@@ -281,17 +286,23 @@ die_unlocked() { unlock_keys; die "$@"; }
 
 # Snapshots the pair for HOST: SAVED_KEY (keys.json's entry, as stored) and
 # RECORD, which is "none" when key_projects.json has no entry for HOST (an
-# older install), "match" when the entry is exactly $PROJECT, else "other".
-# The comparison runs in jq on the raw strings. A key_projects.json that is
-# not an object of strings stops the run: guessing could send a project key
-# where a personal one is meant.
+# older install), "match" when the entry is exactly $PROJECT, "other" for
+# another project, and "pending" after an unfinished commit. The comparison
+# runs in jq on the raw strings. A keys.json that is not one JSON object (a
+# blank file holds no keys) or a key_projects.json that is not an object of
+# strings stops the run before a login is spent: guessing could send a
+# project key where a personal one is meant.
 read_key_records() {
   SAVED_KEY=""
   RECORD=none
   [[ -d "$LDIR" ]] || return 0
   lock_keys
   if [[ -f "$KEYS_JSON" ]]; then
-    SAVED_KEY=$(jq -r --arg h "$HOST" '.[$h] // empty' "$KEYS_JSON" 2>/dev/null || true)
+    SAVED_KEY=$(jq -r -s --arg h "$HOST" '
+      if length == 0 then empty
+      elif length == 1 and (.[0] | type) == "object" then .[0][$h] // empty
+      else error("invalid") end' "$KEYS_JSON" 2>/dev/null) \
+      || die_unlocked "cannot read $KEYS_JSON; fix it, or remove it together with $KEY_PROJECTS_JSON to log in again"
   fi
   if [[ -e "$KEY_PROJECTS_JSON" ]]; then
     RECORD=$(jq -r --arg h "$HOST" --arg p "$PROJECT" '
@@ -304,6 +315,10 @@ read_key_records() {
       *) die_unlocked "cannot read $KEY_PROJECTS_JSON; fix it, or remove it together with $KEYS_JSON to log in again" ;;
     esac
   fi
+  if [[ -e "$KEYS_PENDING" ]]; then
+    RECORD=pending
+    echo "An earlier run did not finish saving its key; no stored key is reused until a new login saves one." >&2
+  fi
   unlock_keys
 }
 
@@ -311,21 +326,28 @@ read_key_records() {
 # every key counts as personal. With one, it only describes the saved key:
 # an inherited or embedded key that differs from it is never reused.
 key_reusable() {
-  if [[ $RECORD == none ]]; then
+  if [[ $RECORD == pending ]]; then
+    return 1
+  elif [[ $RECORD == none ]]; then
     [[ -z "$PROJECT" ]]
   else
     [[ $RECORD == match && "$1" == "$SAVED_KEY" ]]
   fi
 }
 
-# Prints JSON object file $1 (or {} if missing) with key $2 set to string $3.
+# Prints JSON object file $1 with key $2 set to string $3. A missing or
+# blank file counts as {}; anything but one JSON object fails.
 json_with() {
-  if [[ -f "$1" ]]; then
-    jq --arg h "$2" --arg v "$3" 'if type == "object" then .[$h] = $v else error("not an object") end' "$1"
-  else
-    printf '{}\n' | jq --arg h "$2" --arg v "$3" '.[$h] = $v'
-  fi
+  local src="$1"
+  [[ -f "$src" ]] || src=/dev/null
+  jq -s --arg h "$2" --arg v "$3" '
+    if length == 0 then {}
+    elif length == 1 and (.[0] | type) == "object" then .[0]
+    else error("not one object") end
+    | .[$h] = $v' "$src"
 }
+# Succeeds only if file $1 holds exactly one JSON object.
+one_object() { jq -e -s 'length == 1 and (.[0] | type) == "object"' "$1" >/dev/null 2>&1; }
 
 # POSTs form-encoded fields; sets RESP_BODY (body) and RESP_CODE (http code).
 http_post() {
@@ -351,21 +373,27 @@ store_key() {
   chmod 700 "$LDIR"
   # The project the key was issued for ("" for a personal key) goes to
   # key_projects.json, so keys.json stays {host: key}. Both files are staged
-  # first and only replaced once both are ready; the two renames run under
-  # the lock with signals deferred, so the pair never goes out of step.
+  # and checked first; then the commit is marked pending, both are renamed
+  # into place with signals deferred, and the mark is cleared (see the
+  # comment above lock_keys).
   lock_keys
   local kt pt stopped=0
   kt=$(mktemp "$LDIR/.keys.tmp.XXXXXX")
   pt=$(mktemp "$LDIR/.keys.tmp.XXXXXX")
+  trap 'rm -f "$kt" "$pt"; unlock_keys; exit 1' INT TERM HUP
   chmod 600 "$kt" "$pt"
   if ! json_with "$KEYS_JSON" "$HOST" "$1" > "$kt" 2>/dev/null \
-      || ! json_with "$KEY_PROJECTS_JSON" "$HOST" "$PROJECT" > "$pt" 2>/dev/null; then
+      || ! json_with "$KEY_PROJECTS_JSON" "$HOST" "$PROJECT" > "$pt" 2>/dev/null \
+      || ! one_object "$kt" || ! one_object "$pt" \
+      || ! (umask 077 && : > "$KEYS_PENDING"); then
     rm -f "$kt" "$pt"
     die_unlocked "cannot update $KEYS_JSON and $KEY_PROJECTS_JSON, so the new key was not saved; fix them and run lumen.sh --relogin"
   fi
   trap 'stopped=1' INT TERM HUP
-  mv "$kt" "$KEYS_JSON"
-  mv "$pt" "$KEY_PROJECTS_JSON"
+  if ! mv "$kt" "$KEYS_JSON" || ! mv "$pt" "$KEY_PROJECTS_JSON" || ! rm -f "$KEYS_PENDING"; then
+    rm -f "$kt" "$pt"
+    die_unlocked "the new key was not fully saved to $KEYS_JSON and $KEY_PROJECTS_JSON; the next run will not reuse a stored key and logs in again"
+  fi
   unlock_keys
   [[ $stopped -eq 0 ]] || exit 1
   record_login "$1" "$SERVER"
