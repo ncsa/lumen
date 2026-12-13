@@ -244,7 +244,7 @@ The default is `default_ttl` lowered to the type's maximum when it is larger; **
 
 An expired key is revoked: a background job checks every minute, and an API request with an overdue key is rejected and revokes it on the spot. Rotating a key keeps its expiry.
 
-Changes take effect without a restart, for keys created afterwards; existing keys keep the expiry they were given. An invalid value is logged as a warning and the setting is treated as unset, and the config editor refuses to save it.
+Changes take effect without a restart. Lowering a maximum also shortens existing live keys of that type, **Never** keys included, within a minute: each gets at most the new maximum from then. Raising a maximum does not lengthen keys again. When a save in the Config editor lowers a maximum that would shorten keys, it first asks for confirmation, listing each change from the old value to the new one with the number of keys it shortens; **Cancel** saves nothing. An invalid value is logged as a warning and the setting is treated as unset, and the config editor refuses to save it.
 
 > **Deprecated:** `api.keys.ttl`, the single maximum and default from earlier releases, is replaced by `max_ttl` and is removed in 2.7. Until then it is used as `max_ttl` when `max_ttl` is not set, with a deprecation warning on every config load; when both are set, `max_ttl` wins and a warning says `ttl` is ignored. In the Helm chart, `config.api.keys.ttl` is likewise used as `maxTtl` when that is empty; the chart always writes `max_ttl`.
 

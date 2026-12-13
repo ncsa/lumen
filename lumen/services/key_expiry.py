@@ -17,6 +17,10 @@ and ``revoked_by_entity_id`` stays NULL (a system revocation), so every
 liveness check keeps testing ``revoked_at`` alone. The background expirer does
 this within a minute; ``revoke_if_expired`` closes that gap where a request
 must not see an overdue key as live.
+
+Lowering a type's maximum also shortens its existing live keys: the expirer
+lowers ``expires_at`` to now plus the maximum wherever it is later (or NULL,
+"never"). This only goes one way; raising a maximum again restores nothing.
 """
 
 import logging
@@ -27,7 +31,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 from flask import current_app
-from sqlalchemy import update
+from sqlalchemy import func, or_, select, update
 
 from lumen.extensions import db
 from lumen.models.api_key import KEY_TYPE_ADMIN, KEY_TYPE_MONITORING, KEY_TYPE_NORMAL, APIKey
@@ -73,14 +77,19 @@ def parse_key_ttl(value) -> int:
     return seconds
 
 
+def key_type_caps() -> dict[str, int]:
+    """The live maximum TTL in seconds per key type (0 = no limit)."""
+    return {
+        KEY_TYPE_NORMAL: current_app.config.get("KEY_TTL", 0),
+        KEY_TYPE_ADMIN: current_app.config.get("KEY_MAX_ADMIN_TTL", ADMIN_KEY_MAX_TTL),
+        KEY_TYPE_MONITORING: current_app.config.get("KEY_MAX_MONITOR_TTL", 0),
+    }
+
+
 def _key_ttl_limits(key_type: str) -> tuple[int, bool, int]:
     """``(longest, never_allowed, default)`` TTL in seconds for a key type (0 = never)."""
-    if key_type == KEY_TYPE_MONITORING:
-        cap = current_app.config.get("KEY_MAX_MONITOR_TTL", 0)
-    elif key_type == KEY_TYPE_ADMIN:
-        cap = current_app.config.get("KEY_MAX_ADMIN_TTL", ADMIN_KEY_MAX_TTL)
-    else:
-        cap = current_app.config.get("KEY_TTL", 0)
+    caps = key_type_caps()
+    cap = caps.get(key_type, caps[KEY_TYPE_NORMAL])
     default = current_app.config.get("KEY_DEFAULT_TTL")
     if default is None:
         default = cap
@@ -163,6 +172,57 @@ def expire_keys() -> int:
     return revoked
 
 
+def _over_cap(key_type: str, limit: datetime):
+    """Live keys of ``key_type`` that expire later than ``limit``, or never."""
+    return (
+        APIKey.key_type == key_type,
+        APIKey.revoked_at.is_(None),
+        or_(APIKey.expires_at.is_(None), APIKey.expires_at > limit),
+    )
+
+
+def count_keys_over_cap(caps: dict[str, int]) -> dict[str, int]:
+    """How many live keys per type ``clamp_key_expiry`` would shorten under ``caps``.
+
+    ``caps`` maps key types to a maximum TTL in seconds; a cap of 0 (no limit)
+    shortens nothing.
+    """
+    now = utcnow()
+    counts = {}
+    for key_type, cap in caps.items():
+        counts[key_type] = db.session.execute(
+            select(func.count()).select_from(APIKey).where(*_over_cap(key_type, now + timedelta(seconds=cap)))
+        ).scalar_one() if cap else 0
+    return counts
+
+
+def clamp_key_expiry() -> dict[str, int]:
+    """Lower every live key's expiry to at most now plus its type's maximum TTL.
+
+    Never keys count as later than any maximum. Guarded, so a second or a
+    concurrent run changes nothing more. Logs one warning when keys change;
+    always commits. Returns the number of keys shortened per type.
+    """
+    now = utcnow()
+    shortened = {}
+    for key_type, cap in key_type_caps().items():
+        if not cap:
+            continue
+        limit = now + timedelta(seconds=cap)
+        count = db.session.execute(
+            update(APIKey).where(*_over_cap(key_type, limit)).values(expires_at=limit)
+        ).rowcount
+        if count:
+            shortened[key_type] = count
+    db.session.commit()
+    if shortened:
+        logger.warning(
+            "Shortened API keys to their type's maximum TTL: %s",
+            ", ".join(f"{key_type} {count}" for key_type, count in shortened.items()),
+        )
+    return shortened
+
+
 def revoke_if_expired(api_key: APIKey) -> bool:
     """Revoke ``api_key`` now if it is live but past its expiry. Commits if it does.
 
@@ -185,13 +245,15 @@ def revoke_if_expired(api_key: APIKey) -> bool:
 
 
 def start_key_expirer(app):
-    """Background daemon that revokes expired keys at startup and then every 60 s."""
+    """Background daemon that revokes expired keys and shortens keys over their type's
+    maximum TTL, at startup and then every 60 s."""
 
     def run():
         while True:
             try:
                 with app.app_context():
                     expire_keys()
+                    clamp_key_expiry()
             except Exception:
                 logger.exception("key expirer error")
             time.sleep(EXPIRE_INTERVAL)

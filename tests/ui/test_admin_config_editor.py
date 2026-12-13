@@ -13,6 +13,7 @@ import pytest
 import yaml
 
 from tests.ui.test_accessibility import _run_all_checks
+from tests.ui.test_key_tables import BOOTSTRAP_JS, BOOTSTRAP_JS_URL
 
 ORIGIN = "http://lumen.test"
 
@@ -41,8 +42,13 @@ def editor(app, admin_client, browser, tmp_path):
 
     def handle(route, request):
         url = urlsplit(request.url)
+        if request.url == BOOTSTRAP_JS_URL:
+            # The save confirmations are Bootstrap modals; serve the pinned copy (with CORS, for its integrity check).
+            route.fulfill(status=200, content_type="application/javascript",
+                          headers={"Access-Control-Allow-Origin": "*"}, body=BOOTSTRAP_JS.read_bytes())
+            return
         if f"{url.scheme}://{url.netloc}" != ORIGIN:
-            route.abort()  # CDN assets: keep the test hermetic
+            route.abort()  # other CDN assets: keep the test hermetic
             return
         path = url.path + (f"?{url.query}" if url.query else "")
         if request.method == "POST":
@@ -129,6 +135,158 @@ def test_editor_key_ttl_placeholders(editor):
     _open_api_section(page)
     assert page.get_attribute("#keys-max-admin-ttl", "placeholder") == "7d"
     assert page.get_attribute("#keys-max-monitor-ttl", "placeholder") == "0"
+
+
+def _add_keys(app, entity_id, key_type, *expires_in_days):
+    """Live keys of ``key_type`` expiring in each given number of days (None = never)."""
+    from datetime import timedelta
+
+    from lumen.extensions import db
+    from lumen.models.api_key import APIKey
+    from lumen.timeutils import utcnow
+
+    with app.app_context():
+        for i, days in enumerate(expires_in_days):
+            name = f"{key_type}-{i}-{days}"
+            db.session.add(APIKey(entity_id=entity_id, name=name, key_hash=name.ljust(64, "0"), key_type=key_type,
+                                  expires_at=None if days is None else utcnow() + timedelta(days=days)))
+        db.session.commit()
+
+
+def _click_save_expecting_clamp_confirmation(page):
+    page.click("#btn-save")
+    page.wait_for_selector("#key-clamp-modal.show")
+    return page.inner_text("#key-clamp-list").splitlines()
+
+
+def test_editor_confirms_a_max_ttl_that_shortens_keys_then_saves(app, editor, admin_user):
+    page, cfg, posted = editor
+    _write_keys(cfg, {"max_ttl": "0", "max_monitor_ttl": "8w"})
+    _add_keys(app, admin_user["id"], "normal", None, None, 60, 3)
+    _add_keys(app, admin_user["id"], "admin", None, 6)
+    _add_keys(app, admin_user["id"], "monitoring", None)
+    _open_api_section(page)
+
+    page.fill("#keys-max-ttl", "30d")
+    page.fill("#keys-max-admin-ttl", "1d")
+    page.fill("#keys-max-monitor-ttl", "4w")
+    lines = _click_save_expecting_clamp_confirmation(page)
+    _run_all_checks(page.content().encode(), "/admin/config (key clamp confirmation)")
+    assert lines == [
+        "Max key TTL: no limit → 30d shortens 3 keys",
+        "Max admin key TTL: 7d → 1d shortens 2 keys",
+        "Max monitoring key TTL: 8w → 4w shortens 1 key",
+    ]
+    assert posted == []
+
+    page.click("#btn-confirm-key-clamp")
+    page.wait_for_selector("#cfg-toast >> text=Saved successfully")
+    expected = {"max_ttl": "30d", "max_admin_ttl": "1d", "max_monitor_ttl": "4w"}
+    assert [p["api"]["keys"] for p in posted] == [expected]
+    assert yaml.safe_load(cfg.read_text())["api"]["keys"] == expected
+
+
+def test_editor_cancel_on_clamp_confirmation_saves_nothing(app, editor, admin_user):
+    page, cfg, posted = editor
+    _write_keys(cfg, {"max_ttl": "90d"})
+    before = cfg.read_text()
+    _add_keys(app, admin_user["id"], "normal", None)
+    _open_api_section(page)
+
+    page.fill("#keys-max-ttl", "")
+    page.fill("#keys-max-ttl", "1w")
+    assert _click_save_expecting_clamp_confirmation(page) == ["Max key TTL: 90d → 1w shortens 1 key"]
+    page.click("#key-clamp-modal .modal-footer >> text=Cancel")
+    page.wait_for_selector("#key-clamp-modal", state="hidden")
+
+    assert posted == []
+    assert cfg.read_text() == before
+
+
+def test_editor_never_posts_an_edit_made_while_the_key_count_is_pending(app, editor, admin_client, admin_user):
+    """An edit made while the count for the clicked save is in flight is neither counted nor saved.
+
+    Save 90d (shortens nothing), then change the field to 1h and leave the section, which
+    collects the edit, before the count answers: the save must still write 90d, and 1h
+    must stay an unsaved change that its own save confirms.
+    """
+    page, cfg, posted = editor
+    _add_keys(app, admin_user["id"], "normal", 30)
+    _open_api_section(page)
+    held = []
+    page.route("**/admin/api/config/key-clamp-count*", lambda route, request: held.append((route, request)))
+
+    page.fill("#keys-max-ttl", "90d")
+    page.click("#btn-save")
+    for _ in range(200):
+        if held:
+            break
+        page.wait_for_timeout(50)
+    (route, request), = held
+    assert page.is_disabled("#btn-save")  # one save at a time
+    page.fill("#keys-max-ttl", "1h")
+    page.click("#nav-app")  # leaving the section collects the 1h edit into the editor's state
+
+    url = urlsplit(request.url)
+    with admin_client.get(f"{url.path}?{url.query}") as resp:
+        assert resp.get_json() == {"max_ttl": 0}
+        route.fulfill(status=resp.status_code, content_type=resp.content_type, body=resp.get_data())
+    page.wait_for_selector("#cfg-toast >> text=Saved successfully")
+    assert "show" not in page.get_attribute("#key-clamp-modal", "class")
+    assert [p["api"]["keys"] for p in posted] == [{"max_ttl": "90d"}]
+    assert yaml.safe_load(cfg.read_text())["api"]["keys"] == {"max_ttl": "90d"}
+
+    # The 1h edit is still pending, and saving it asks first, from the saved 90d.
+    page.unroute("**/admin/api/config/key-clamp-count*")
+    page.click("#nav-api")
+    assert page.input_value("#keys-max-ttl") == "1h"
+    assert _click_save_expecting_clamp_confirmation(page) == ["Max key TTL: 90d → 1h shortens 1 key"]
+    page.click("#key-clamp-modal .modal-footer >> text=Cancel")
+    page.wait_for_selector("#key-clamp-modal", state="hidden")
+    assert len(posted) == 1
+    assert not page.is_disabled("#btn-save")
+
+
+def test_editor_removed_fields_then_clamp_confirmation_saves_the_clicked_config(app, editor, admin_user):
+    """Both confirmations in a row act on the config as it was when Save was clicked."""
+    page, cfg, posted = editor
+    _add_keys(app, admin_user["id"], "normal", None)
+    _open_api_section(page)
+    # A top-level key the loaded config had and the edited one lost: the save lists it as removed.
+    page.evaluate("state.original.unknown_section = {x: 1}")
+
+    page.fill("#keys-max-ttl", "30d")
+    page.click("#btn-save")
+    page.wait_for_selector("#removed-fields-modal.show")
+    page.click("#btn-confirm-save")
+    page.wait_for_selector("#key-clamp-modal.show")
+    assert page.inner_text("#key-clamp-list") == "Max key TTL: no limit → 30d shortens 1 key"
+    page.click("#btn-confirm-key-clamp")
+    page.wait_for_selector("#cfg-toast >> text=Saved successfully")
+    assert len(posted) == 1
+    assert posted[0]["api"]["keys"] == {"max_ttl": "30d"}
+    assert "unknown_section" not in posted[0]
+    assert not page.is_disabled("#btn-save")
+
+
+@pytest.mark.parametrize("edits", [
+    {"#keys-max-ttl": "90d"},                              # lowered, but no key lives longer
+    {"#keys-default-ttl": "1d"},                           # not a maximum
+    {"#keys-max-ttl": "0", "#keys-max-admin-ttl": "0"},    # raised to no limit
+])
+def test_editor_saves_without_confirmation_when_no_key_shortens(app, editor, admin_user, edits):
+    page, cfg, posted = editor
+    _write_keys(cfg, {"max_ttl": "52w"})
+    _add_keys(app, admin_user["id"], "normal", 30)
+    _add_keys(app, admin_user["id"], "admin", 3)
+    _open_api_section(page)
+
+    for sel, value in edits.items():
+        page.fill(sel, value)
+    _save(page)
+
+    assert len(posted) == 1
+    assert "show" not in page.get_attribute("#key-clamp-modal", "class")
 
 
 @pytest.mark.parametrize("edit", [None, "12h"])
