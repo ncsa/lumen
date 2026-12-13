@@ -103,6 +103,13 @@ def test_redact_url_strips_credentials_and_query_values():
     assert redact_url(url) == "https://llm.example.org:8443/v1?api-key=***&x=***"
 
 
+def test_redact_url_keeps_query_names_on_one_line():
+    redacted = redact_url("http://host/v1?x%0Ay=secret&a%20b=1")
+    assert redacted == "http://host/v1?x%0Ay=***&a%20b=***"
+    assert "\n" not in redacted
+    assert "secret" not in redacted
+
+
 def test_redact_url_keeps_a_plain_url():
     assert redact_url("http://localhost:9999/v1") == "http://localhost:9999/v1"
 

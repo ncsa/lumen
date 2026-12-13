@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from http import HTTPStatus
 from typing import NamedTuple, Optional
-from urllib.parse import parse_qsl, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
 
 import openai
 from flask import current_app, has_request_context, request
@@ -181,7 +181,11 @@ def redact_url(url: str) -> str:
     if ":" in host:
         host = f"[{host}]"
     netloc = f"{host}:{port}" if port is not None else host
-    query = "&".join(f"{key}=***" for key, _ in parse_qsl(parts.query, keep_blank_values=True))
+    # parse_qsl decodes the names; quote them again so a %0A in a name cannot
+    # break the one-line log record.
+    query = "&".join(
+        f"{quote(key, safe='')}=***" for key, _ in parse_qsl(parts.query, keep_blank_values=True)
+    )
     return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
 
 
