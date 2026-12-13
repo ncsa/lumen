@@ -50,6 +50,7 @@ def caller(app, client, test_user, audio_model, test_model_endpoint, api_key, mo
                    upstream.audio.transcriptions.create, upstream.audio.translations.create,
                    upstream.embeddings.create):
         create.return_value = _Response()
+    upstream.post.return_value = {"answers": {}, "usage": {"input_tokens": 1, "output_tokens": 0}}
     monkeypatch.setattr(routes.openai, "OpenAI", MagicMock(return_value=upstream))
     monkeypatch.setitem(app.config, "YAML_DATA",
                         {**app.config.get("YAML_DATA", {}), "rate_limiting": {"limit": "2 per minute"}})
@@ -68,6 +69,9 @@ def _call(client, token, route):
     if route == "embeddings":
         return client.post("/v1/embeddings", headers={"Authorization": f"Bearer {token}"},
                            json={"model": model, "input": "hi"})
+    if route == "systemone":
+        return client.post("/v1/systemone", headers={"Authorization": f"Bearer {token}"},
+                           json={"model": model, "state": "hi", "questions": {"q": {"type": "noul"}}})
     if route in ("transcriptions", "translations"):
         return client.post(f"/v1/audio/{route}", headers={"Authorization": f"Bearer {token}"},
                            data={"model": model, "file": (BytesIO(b"audio"), "a.flac")},
@@ -84,6 +88,8 @@ def _call(client, token, route):
     ("chat", "translations", "transcriptions"),
     ("embeddings", "chat", "embeddings"),
     ("messages", "embeddings", "completions"),
+    ("systemone", "chat", "systemone"),
+    ("embeddings", "systemone", "messages"),
 ])
 def test_generating_routes_share_one_budget(client, caller, first, second, third):
     assert _call(client, caller, first).status_code == HTTPStatus.OK

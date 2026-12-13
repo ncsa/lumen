@@ -548,11 +548,19 @@ def sync_model(model_def: dict) -> dict:
         else:
             updates.pop("supports_reasoning", None)
 
+    # Update cannot recognize a decision model: SGLang serves one in embedding
+    # mode, and models.dev does not tell them apart. A hand-set decision marker
+    # is kept, along with the modalities the server flags would overwrite.
+    current_out = model_def.get("output_modalities")
+    decision = isinstance(current_out, (list, tuple)) and "decision" in current_out
+    if decision:
+        updates.pop("output_modalities", None)
+
     # SGLang /get_server_info capability flags are authoritative over models.dev
     # when set explicitly — they reflect what the operator configured on the
     # serving backend. A null enable_multimodal (auto-detect) leaves the
     # operator's or models.dev's modalities as they are.
-    if ep_model and ep_model.get("backend") == "sglang":
+    if ep_model and ep_model.get("backend") == "sglang" and not decision:
         srv_in, srv_out = _server_modalities(
             ep_model,
             updates.get("input_modalities"),
@@ -569,12 +577,12 @@ def sync_model(model_def: dict) -> dict:
             elif "output_modalities" in updates:
                 del updates["output_modalities"]
 
-    # An embedding model's output price is always 0 (the config sync forces it),
-    # so never propose another one. This mirrors lumen.models.model_config's
-    # is_embedding_model inline: scripts/monitor loads this file by path without
-    # the lumen package, so it must not import from lumen.
+    # An embedding or decision model's output price is always 0 (the config sync
+    # forces it), so never propose another one. This mirrors
+    # lumen.models.model_config's bills_input_only inline: scripts/monitor loads
+    # this file by path without the lumen package, so it must not import from lumen.
     out_modalities = updates.get("output_modalities", model_def.get("output_modalities"))
-    if isinstance(out_modalities, (list, tuple)) and "embedding" in out_modalities:
+    if isinstance(out_modalities, (list, tuple)) and ("embedding" in out_modalities or "decision" in out_modalities):
         updates.pop("output_cost_per_million", None)
         if modelsdev_price is not None:
             modelsdev_price["output"] = 0

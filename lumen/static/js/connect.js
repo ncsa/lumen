@@ -1,7 +1,7 @@
 // Builds OpenCode / Copilot CLI / curl / Python connection snippets for the /connect page.
 // Reads server data from #connect-data; the OpenCode and Copilot CLI configs cover every
-// accessible model (OpenCode leaves out embedding models), while the curl/Python
-// examples follow the model selector and
+// accessible model (OpenCode leaves out embedding models, and both leave out decision
+// models), while the curl/Python examples follow the model selector and
 // adapt to the selected model's modalities (image / audio).
 (function () {
   const dataEl = document.getElementById("connect-data");
@@ -115,9 +115,9 @@
   // ── OpenCode (every accessible chat model) ────────────────────────────────
   function openCodeConfig() {
     const models = {};
-    // OpenCode chats, so embedding models (callable only through
-    // /v1/embeddings) are left out.
-    const chatModels = data.models.filter((m) => !m.embedding);
+    // OpenCode chats, so embedding and decision models (callable only through
+    // /v1/embeddings and /v1/systemone) are left out.
+    const chatModels = data.models.filter((m) => !m.embedding && !m.decision);
     if (chatModels.length) {
       chatModels.forEach((m) => {
         const entry = { name: m.name + " via " + data.provider_name };
@@ -247,11 +247,11 @@
   }
 
   function copilotConfig() {
-    // Skip models without text input (audio-only speech models), as lumen.sh
-    // does for OpenCode; unknown modalities are kept.
-    const usable = data.models.filter((m) =>
-      !(m.input_modalities && m.input_modalities.length) || m.input_modalities.includes("text"));
-    const models = data.models.length
+    // Skip models without text input (audio-only speech models) and decision
+    // models, as lumen.sh does for OpenCode; unknown modalities are kept.
+    const usable = data.models.filter((m) => !m.decision &&
+      (!(m.input_modalities && m.input_modalities.length) || m.input_modalities.includes("text")));
+    const models = usable.length
       ? usable.map(copilotModel)
       : [{ id: PLACEHOLDER, provider: COPILOT_PROVIDER, name: PLACEHOLDER + " via Lumen" }];
     return {
@@ -337,6 +337,19 @@
       "  -F file=@audio.mp3 \\\n" +
       "  -F model=" + id;
   }
+  function curlDecision(id) {
+    return "curl " + BASE + "/systemone \\\n" +
+      '  -H "Authorization: Bearer $LUMEN_API_KEY" \\\n' +
+      '  -H "Content-Type: application/json" \\\n' +
+      "  -d '{\n" +
+      '    "model": "' + id + '",\n' +
+      '    "state": "My order arrived broken and I want a refund today.",\n' +
+      '    "questions": {\n' +
+      '      "refund": {"type": "noul", "instructions": "Is the customer asking for a refund?"},\n' +
+      '      "team": {"type": "choice", "instructions": "Which team should handle this?",\n' +
+      '               "criteria": {"billing": "Payments and refunds", "shipping": "Delivery problems"}}\n' +
+      "    }\n  }'";
+  }
 
   // ── Python ─────────────────────────────────────────────────────────────────
   const PY_SETUP =
@@ -383,6 +396,26 @@
       '        model="' + id + '", file=f,\n' +
       "    )\n" +
       "print(result.text)";
+  }
+  // /v1/systemone is not an OpenAI API, so this example uses plain HTTP.
+  function pyDecision(id) {
+    return "import os\nimport requests\n\n" +
+      "resp = requests.post(\n" +
+      '    "' + BASE + '/systemone",\n' +
+      '    headers={"Authorization": "Bearer " + os.environ["LUMEN_API_KEY"]},\n' +
+      "    json={\n" +
+      '        "model": "' + id + '",\n' +
+      '        "state": "My order arrived broken and I want a refund today.",\n' +
+      '        "questions": {\n' +
+      '            "refund": {"type": "noul", "instructions": "Is the customer asking for a refund?"},\n' +
+      '            "team": {"type": "choice", "instructions": "Which team should handle this?",\n' +
+      '                     "criteria": {"billing": "Payments and refunds", "shipping": "Delivery problems"}},\n' +
+      "        },\n" +
+      "    },\n" +
+      "    timeout=60,\n" +
+      ")\n" +
+      "resp.raise_for_status()\n" +
+      'print(resp.json()["answers"])';
   }
 
   // ── R (ellmer) ───────────────────────────────────────────────────────────
@@ -431,6 +464,17 @@
     curl.innerHTML = "";
     py.innerHTML = "";
     r.innerHTML = "";
+
+    // A decision model answers only /v1/systemone, which ellmer does not cover.
+    if (model && model.decision) {
+      curl.appendChild(block("Decision", curlDecision(id)));
+      py.appendChild(block("Decision", pyDecision(id)));
+      const note = document.createElement("p");
+      note.className = "text-muted small mb-0";
+      note.textContent = "Decision models aren't covered by the R examples. Use the curl or Python tab.";
+      r.appendChild(note);
+      return;
+    }
 
     if (generic || hasText) {
       curl.appendChild(block("Chat completion", curlText(id)));

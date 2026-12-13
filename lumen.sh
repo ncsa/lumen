@@ -654,6 +654,8 @@ sync_models() {
      # Embedding models (output_modalities ["embedding"]) cannot chat; they are called through /v1/embeddings.
      # Only an array can hold the marker; any other value (a stored scalar) is not one.
      | select(((.output_modalities | type) != "array") or ((.output_modalities | index("embedding")) == null))
+     # Decision models (output_modalities ["decision"]) cannot chat either; they are called through /v1/systemone.
+     | select(((.output_modalities | type) != "array") or ((.output_modalities | index("decision")) == null))
      | {
        key: .id,
        value: (
@@ -777,6 +779,8 @@ sync_copilot() {
      | select(($skip_aliases | not) or (.parent == null))
      # Copilot chats in text: skip models without text input (as for OpenCode).
      | select(((.input_modalities // []) | length) == 0 or ((.input_modalities | index("text")) != null))
+     # Decision models cannot chat; they are called through /v1/systemone.
+     | select(((.output_modalities | type) != "array") or ((.output_modalities | index("decision")) == null))
      | ((.max_model_len // 0) > 0) as $ctx
      | ((.max_output_tokens // 0) > 0) as $out
      | {id: .id, provider: "lumen",

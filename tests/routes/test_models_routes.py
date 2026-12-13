@@ -509,21 +509,27 @@ def _pricing_output_cell(html_bytes):
     return table.find("th", string="Output").parent.find("td")
 
 
-def _add_embedding_and_text_models(app):
+@pytest.fixture(params=["embedding", "decision"])
+def input_only_kind(request):
+    """The two output markers of a model with no output tokens."""
+    return request.param
+
+
+def _add_embedding_and_text_models(app, kind="embedding"):
     with app.app_context():
         from lumen.extensions import db
         from lumen.models.model_config import ModelConfig
         db.session.add_all([
             ModelConfig(model_name="embed-model", input_cost_per_million=1.0, output_cost_per_million=0,
-                        output_modalities=["embedding"]),
+                        output_modalities=[kind]),
             ModelConfig(model_name="a-text-model", input_cost_per_million=1.0, output_cost_per_million=2.0,
                         output_modalities=["text"]),
         ])
         db.session.commit()
 
 
-def test_models_embedding_model_shows_dash_for_output_price(app, auth_client):
-    _add_embedding_and_text_models(app)
+def test_models_embedding_model_shows_dash_for_output_price(app, auth_client, input_only_kind):
+    _add_embedding_and_text_models(app, input_only_kind)
     resp = auth_client.get("/models")
     assert resp.status_code == HTTPStatus.OK
 
@@ -542,8 +548,8 @@ def test_models_embedding_model_shows_dash_for_output_price(app, auth_client):
     assert text.find("dl", class_="model-pricing").find_all("dd")[1].get_text(strip=True) == "2.00"
 
 
-def test_model_detail_embedding_model_shows_dash_for_output_price(app, auth_client):
-    _add_embedding_and_text_models(app)
+def test_model_detail_embedding_model_shows_dash_for_output_price(app, auth_client, input_only_kind):
+    _add_embedding_and_text_models(app, input_only_kind)
 
     td = _pricing_output_cell(auth_client.get("/models/embed-model").data)
     assert _visible_text(td) == "—"
@@ -553,8 +559,8 @@ def test_model_detail_embedding_model_shows_dash_for_output_price(app, auth_clie
     assert _pricing_output_cell(auth_client.get("/models/a-text-model").data).get_text(strip=True) == "2.00 / 1M"
 
 
-def test_models_price_sort_puts_embedding_model_first_at_equal_input_price(app, auth_client):
-    _add_embedding_and_text_models(app)
+def test_models_price_sort_puts_embedding_model_first_at_equal_input_price(app, auth_client, input_only_kind):
+    _add_embedding_and_text_models(app, input_only_kind)
     soup = BeautifulSoup(auth_client.get("/models?sort=price&dir=asc").data, "html.parser")
     order = [r["data-model"] for r in soup.find_all("li", class_="model-row")]
     # By name a-text-model comes first, so only the output price (0 < 2) puts the embedding model ahead.

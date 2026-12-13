@@ -1328,10 +1328,10 @@ def test_sync_skips_models_without_text_input(home, lumen_server, monkeypatch):
 
 
 def test_sync_skips_embedding_models(home, lumen_server, monkeypatch):
-    """Embedding models (output_modalities ["embedding"]) cannot chat, so they
-    are not written to the OpenCode config; chat models are, including one whose
-    output_modalities is a stored scalar, which is not the marker and must not
-    break the refresh."""
+    """Embedding and decision models (output_modalities ["embedding"] or
+    ["decision"]) cannot chat, so they are not written to the OpenCode config;
+    chat models are, including one whose output_modalities is a stored scalar,
+    which is not the marker and must not break the refresh."""
     port = lumen_server.server_address[1]
     keys = home / ".config" / "lumen" / "keys.json"
     keys.parent.mkdir(parents=True)
@@ -1340,6 +1340,9 @@ def test_sync_skips_embedding_models(home, lumen_server, monkeypatch):
         {"id": "embed-demo", "max_model_len": 8192,
          "input_cost_per_million": 0.1, "output_cost_per_million": 0.0,
          "input_modalities": ["text"], "output_modalities": ["embedding"]},
+        {"id": "judge-demo", "max_model_len": 16384,
+         "input_cost_per_million": 0.1, "output_cost_per_million": 0.0,
+         "input_modalities": ["text", "image"], "output_modalities": ["decision"]},
         {"id": "scalar-chat", "max_model_len": 4000,
          "input_cost_per_million": 1.0, "output_cost_per_million": 2.0,
          "input_modalities": ["text"], "output_modalities": 1},
@@ -1597,6 +1600,21 @@ def test_copilot_creates_file_with_snippet_shape(home, lumen_server):
     assert set(json.loads((home / ".config" / "opencode" / "opencode.json").read_text())
                ["provider"]["lumen"]["models"]) == {"gpt-demo", "gpt-alias"}
     assert lumen_server.hits["/v1/models"] == 1
+
+
+def test_copilot_skips_decision_models(home, lumen_server, monkeypatch):
+    """Decision models cannot chat, so they stay out of providers.json too."""
+    port = lumen_server.server_address[1]
+    store_test_key(home, port)
+    monkeypatch.setitem(MODELS, "data", MODELS["data"] + [
+        {"id": "judge-demo", "max_model_len": 16384,
+         "input_cost_per_million": 0.1, "output_cost_per_million": 0.0,
+         "input_modalities": ["text", "image"], "output_modalities": ["decision"]},
+    ])
+    r = run_script(home, port, args=["--copilot"])
+    assert r.returncode == 0, r.stderr
+    models = json.loads(copilot_file(home).read_text())["models"]
+    assert [m["id"] for m in models] == ["gpt-demo", "gpt-alias"]
 
 
 def test_copilot_honours_copilot_home(home, lumen_server, tmp_path):

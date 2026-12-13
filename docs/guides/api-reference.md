@@ -20,7 +20,7 @@ Admins can also create admin (`sk_admin_…`) and monitoring (`sk_monitor_…`) 
 
 | Action | Admin key | Normal key | Monitoring key | `api.monitoring.token` (deprecated) |
 |--------|-----------|------------|----------------|--------------------------------------|
-| Chat, completions, embeddings, audio, Anthropic `/v1/messages` | 403 | ✅ (billed) | 403 | 403 |
+| Chat, completions, embeddings, decisions, audio, Anthropic `/v1/messages` | 403 | ✅ (billed) | 403 | 403 |
 | `POST /v1/models/<id>/acknowledge` (acknowledging a model) | 403 | ✅ (not billed) | 403 | 403 |
 | `GET /v1/usage` (own key usage) | 403 | ✅ | 403 | 403 |
 | `GET /v1/models`, `GET /v1/models/<id>` | ✅ every active model | ✅ only models you can use | ✅ every active model | ✅ every active model |
@@ -42,6 +42,7 @@ Admin keys **cannot chat**: they are for monitoring and the [admin API](#admin-a
 | `POST` | `/v1/audio/transcriptions` | Transcribe audio to text (speech-to-text) |
 | `POST` | `/v1/audio/translations` | Translate audio into English text |
 | `POST` | `/v1/embeddings` | Turn text or token ids into embedding vectors |
+| `POST` | `/v1/systemone` | Ask a model typed questions about a state and get probabilities back |
 | `POST` | `/v1/messages` | Anthropic Messages API, see [Anthropic API](anthropic.md) |
 | `POST` | `/v1/messages/count_tokens` | Estimate the prompt tokens of a Messages request |
 | `GET` | `/v1/organization/users` | Admin API: list users (admin key only) |
@@ -429,6 +430,71 @@ Embeddings are billed **per input token** at the model's input price: cost = `pr
 
 ---
 
+## Decisions (System One)
+
+`POST /v1/systemone` asks a model typed questions about a **state** and returns a probability for every allowed answer instead of generated text. It uses the [System One](https://docs.typesafe.ai/api) request format, so System One clients work by pointing their base URL at Lumen. Decision models (`output_modalities: ["decision"]`) answer only here; other non-embedding models can answer too when their backend supports decisions.
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `model` | yes | A Lumen model name (or alias) |
+| `state` | no | What the questions are about: a string, or any JSON value |
+| `questions` | yes | A non-empty map of question id to `{type, instructions, criteria}`; `type` is `noul` (yes/no), `choice` or `score` |
+| `instructions`, `chat_template_kwargs`, `joint` | no | Passed to the backend; support depends on the model |
+| `images`, `audio`, `videos` | no | Lists of `http://`, `https://` or `data:` URLs, as strings or `{"url": ...}` objects, for models that take them |
+| `cache_salt` | no | Prefix-cache salt; Lumen sets a per-user one when you leave it out, as for chat |
+
+Any other field is ignored. The backend checks the questions and answers `400` or `422` for one it cannot read. A backend that cannot answer decisions for the model gives `400` with `code: "model_not_supported"`. The response is the backend's `{"answers": {...}, "usage": {...}}` with `model` set to the name you requested.
+
+| Question `type` | `criteria` | Answer fields |
+|-----------------|------------|---------------|
+| `noul` | Optional `{"true": ..., "false": ...}` descriptions | `noul`: probability of yes |
+| `choice` | Map of option name to description | `choice`, `probabilities` per option, `confidence` |
+| `score` | List of levels, lowest first | `score` (expected level index), `probabilities` per level, `confidence` |
+
+### curl
+
+```bash
+curl https://lumen.example.com/v1/systemone \
+  -H "Authorization: Bearer sk_your_api_key_here" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "clef-flash",
+    "state": "My order arrived broken and I want a refund today.",
+    "questions": {
+      "refund": {"type": "noul", "instructions": "Is the customer asking for a refund?"},
+      "team": {"type": "choice", "instructions": "Which team should handle this?",
+               "criteria": {"billing": "Payments and refunds", "shipping": "Delivery problems"}}
+    }
+  }'
+```
+
+### Python
+
+`/v1/systemone` is not part of the OpenAI API, so call it over HTTP:
+
+```python
+import requests
+
+resp = requests.post(
+    "https://lumen.example.com/v1/systemone",
+    headers={"Authorization": "Bearer sk_your_api_key_here"},
+    json={
+        "model": "clef-flash",
+        "state": "My order arrived broken and I want a refund today.",
+        "questions": {"refund": {"type": "noul", "instructions": "Is the customer asking for a refund?"}},
+    },
+    timeout=60,
+)
+resp.raise_for_status()
+print(resp.json()["answers"]["refund"]["noul"])
+```
+
+### Billing
+
+Decisions are billed from the `usage` the backend reports, at the model's prices, like chat. A decision model's output price is always 0, so it is billed per input token only. Requests share the per-key rate limit with the other `/v1` model calls. If the backend reports no usage, the request succeeds at zero cost and a warning is logged.
+
+---
+
 ## Using Lumen in Third-Party Chat Tools
 
 Many desktop and web chat applications support custom OpenAI-compatible endpoints. Look for a setting labelled **API Base URL**, **Custom endpoint**, or **OpenAI-compatible server** and enter:
@@ -468,7 +534,7 @@ If you send too many requests too quickly, the API returns:
 HTTP 429 Too Many Requests
 ```
 
-Wait a moment and retry. The Usage page shows your recent request volume so you can gauge how close you are to the limit. The limit is per API key, and chat, completions, messages and audio share one budget: two chat requests and two Anthropic `/v1/messages` requests count as four against it. `POST /v1/messages/count_tokens` and `POST /v1/models/{id}/acknowledge` each have their own budget of the same size. Listing models (`GET /v1/models` and `GET /v1/models/{id}`) and `GET /v1/usage` are not counted, so a client that lists models before every completion is not penalised for it.
+Wait a moment and retry. The Usage page shows your recent request volume so you can gauge how close you are to the limit. The limit is per API key, and chat, completions, messages, audio, embeddings and decisions share one budget: two chat requests and two Anthropic `/v1/messages` requests count as four against it. `POST /v1/messages/count_tokens` and `POST /v1/models/{id}/acknowledge` each have their own budget of the same size. Listing models (`GET /v1/models` and `GET /v1/models/{id}`) and `GET /v1/usage` are not counted, so a client that lists models before every completion is not penalised for it.
 
 A `429` is also returned when your coin budget is exhausted, which needs the opposite
 reaction — retrying shortly will not help until the budget refills. The two are told
