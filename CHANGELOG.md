@@ -19,6 +19,7 @@ All notable changes to Lumen will be documented in this file.
 - Embedding models always have an output price of 0: the config editor locks the field, and the models page and the model detail page show `—`. (#741)
 - Deprecated api.keys.ttl: use api.keys.max_ttl; ttl still works as its fallback and is removed in 2.7. (#758)
 - Lowering a key type's maximum TTL now also shortens existing keys, including Never keys, to at most that maximum from then; the config editor confirms with the number of affected keys. (#758)
+- Chat and `/v1` log one warning line naming the endpoint and the cause when an upstream endpoint is unreachable, instead of the full connection traceback; chat users see "The model's endpoint is not reachable right now". (#806)
 
 ## [2.5.0] - 2026-11-21
 
