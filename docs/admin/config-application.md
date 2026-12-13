@@ -181,10 +181,10 @@ rate_limiting:
 | Field | Description |
 |-------|-------------|
 | `storage_url` | Omit for in-memory (dev only); set to a Redis URL for multi-instance deployments |
-| `chat` | Limit for chat, completions, Anthropic messages and the chat UI, in the format `"N per timeframe"` (e.g. `"30 per minute"`, `"1000 per hour"`). Default `"30 per minute"` |
+| `chat` | Limit for chat, completions, Anthropic messages and the chat UI, in the format `"N per timeframe"` (e.g. `"30 per minute"`, `"1000 per hour"`). Default `"30 per minute"`. A value that is not a valid rate limit is rejected on save and reload, and the app does not start |
 | `embedding` | Limit for `/v1/embeddings`, in its own per-key bucket. Unset: a bucket of its own sized at the `chat` value. An invalid value logs a warning and uses the `chat` value |
 | `audio` | Limit for `/v1/audio/transcriptions` and `/v1/audio/translations`, which share one per-key bucket. Unset or invalid: as for `embedding` |
-| `limit` | **Deprecated** name of `chat`, removed in 2.7.0. Still read when `chat` is absent, with a warning. Setting both `chat` and `limit` is an error: the config is rejected on save and reload, and the app does not start |
+| `limit` | **Deprecated** name of `chat`, removed in 2.7.0. Still read when `chat` is absent, with a warning. Setting both `chat` and `limit`, or an invalid `limit`, is an error: the config is rejected on save and reload, and the app does not start |
 
 > **Restart required:** Changing `storage_url` requires a restart because the Redis client is initialized at startup.
 

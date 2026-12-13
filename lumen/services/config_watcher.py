@@ -9,6 +9,7 @@ import yaml
 from markupsafe import Markup
 
 from lumen.commands import model_alias_config_errors, sync_models_from_yaml
+from lumen.extensions import is_valid_rate_limit
 from lumen.services import model_cache
 from lumen.services.key_expiry import ADMIN_KEY_MAX_TTL, parse_key_ttl
 from lumen.services.stats_fold import DEFAULT_FOLD_INTERVAL, DEFAULT_FOLD_LAG
@@ -98,11 +99,23 @@ RATE_LIMIT_CHAT_AND_LIMIT_ERROR = (
 
 
 def rate_limiting_config_errors(data) -> list[str]:
-    """Errors in the ``rate_limiting`` section; both ``chat`` and ``limit`` is one."""
+    """Errors in the ``rate_limiting`` section.
+
+    Both ``chat`` and ``limit`` is one. So is a ``chat`` or ``limit`` value that
+    flask-limiter cannot parse: it would silently drop it and leave every
+    generating route uncapped.
+    """
     rl_cfg = data.get("rate_limiting") if isinstance(data, dict) else None
-    if isinstance(rl_cfg, dict) and "chat" in rl_cfg and "limit" in rl_cfg:
+    if not isinstance(rl_cfg, dict):
+        return []
+    if "chat" in rl_cfg and "limit" in rl_cfg:
         return [RATE_LIMIT_CHAT_AND_LIMIT_ERROR]
-    return []
+    return [
+        f"rate_limiting.{key}: {rl_cfg[key]!r} is not a valid rate limit "
+        "(expected e.g. '30 per minute')"
+        for key in ("chat", "limit")
+        if key in rl_cfg and not is_valid_rate_limit(rl_cfg[key])
+    ]
 
 
 def validate_config_structure(data) -> list:

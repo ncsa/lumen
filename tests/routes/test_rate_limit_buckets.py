@@ -251,3 +251,30 @@ def test_malformed_chat_bounds_categories_by_the_default(app, client, caller, mo
         _spend(client, caller, route, times=30)
     assert any("rate_limiting.chat" in r.getMessage() and "30 per minute" in r.getMessage()
                for r in caplog.records)
+
+
+@pytest.mark.parametrize("key", ["chat", "limit"])
+@pytest.mark.parametrize("route", ["chat", "messages"])
+def test_malformed_chat_bounds_generation_by_the_default(app, client, caller, monkeypatch, caplog,
+                                                        key, route):
+    """A malformed chat (or legacy limit) value must not leave generation uncapped.
+
+    flask-limiter drops a limit string it cannot parse, so the chat limit resolves
+    to the 30-per-minute default with one warning, never unlimited and never a 500.
+    """
+    _set_limits(app, monkeypatch, **{key: "lots per minute"})
+    with caplog.at_level(logging.WARNING):
+        _spend(client, caller, route, times=30)
+    warnings = [r for r in caplog.records if f"rate_limiting.{key} value" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "30 per minute" in warnings[0].getMessage()
+
+
+@pytest.mark.parametrize("bad", ["lots per minute", "", 30, None])
+def test_malformed_chat_gives_the_chat_ui_the_default(app, monkeypatch, caplog, bad):
+    monkeypatch.setattr(extensions, "_rate_limit_warned", set())
+    with app.app_context(), caplog.at_level(logging.WARNING):
+        _set_limits(app, monkeypatch, chat=bad)
+        assert extensions._chat_limit() == "30 per minute"
+        assert extensions._chat_limit() == "30 per minute"
+    assert len([r for r in caplog.records if "rate_limiting.chat value" in r.getMessage()]) == 1

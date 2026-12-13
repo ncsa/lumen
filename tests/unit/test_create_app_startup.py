@@ -96,6 +96,21 @@ def test_config_with_both_chat_and_limit_exits(tmp_path, monkeypatch, capsys):
     assert "App cannot start" in err
 
 
+@pytest.mark.parametrize("key", ["chat", "limit"])
+def test_config_with_unparseable_chat_limit_exits(tmp_path, monkeypatch, capsys, key):
+    data = _base_config()
+    data["rate_limiting"] = {
+        k: v for k, v in (data.get("rate_limiting") or {}).items() if k not in ("chat", "limit")
+    }
+    data["rate_limiting"][key] = "lots per minute"
+    with pytest.raises(SystemExit) as exc:
+        _build(tmp_path, monkeypatch, data)
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert f"rate_limiting.{key}: 'lots per minute' is not a valid rate limit" in err
+    assert "App cannot start" in err
+
+
 def test_prometheus_without_token_is_disabled(tmp_path, monkeypatch, caplog):
     data = _base_config()
     data["api"] = {"prometheus": {"enabled": True}}

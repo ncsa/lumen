@@ -10,7 +10,6 @@ from urllib.parse import quote
 
 import openai
 from flask import Blueprint, Response, current_app, g, jsonify, request
-from limits import parse_many
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
@@ -18,10 +17,10 @@ from lumen.blueprints.help.routes import DOCS_DIR, _substitute_actual_host
 from lumen.blueprints.metrics.middleware import observe_stream_abort
 from lumen.commands import RESERVED_MODEL_ID_SUFFIX
 from lumen.extensions import (
-    DEFAULT_RATE_LIMIT,
     _rate_limiting_cfg,
     _warn_rate_limit_once,
     db,
+    is_valid_rate_limit,
     limiter,
     resolve_chat_limit,
 )
@@ -159,49 +158,24 @@ def _api_limit():
     return resolve_chat_limit()
 
 
-def _valid_limit(value) -> bool:
-    """Whether flask-limiter can enforce ``value`` (it silently drops one it cannot parse)."""
-    try:
-        return isinstance(value, str) and bool(parse_many(value))
-    except ValueError:
-        return False
-
-
-def _category_fallback_limit() -> str:
-    """The chat limit if it is enforceable, else the default.
-
-    flask-limiter discards a limit string it cannot parse, so passing a malformed
-    chat value through would leave the category unlimited.
-    """
-    chat = resolve_chat_limit()
-    if _valid_limit(chat):
-        return chat
-    _warn_rate_limit_once(
-        ("invalid", "chat", repr(chat)),
-        "rate_limiting.chat value %r is not a valid rate limit; embeddings and audio use %r.",
-        chat, DEFAULT_RATE_LIMIT,
-    )
-    return DEFAULT_RATE_LIMIT
-
-
 def _category_limit(category: str) -> str:
     """The rate limit for ``category``: its own key, else the chat limit.
 
     An unset key gives the category its own bucket of the chat size, not a share
     of the chat bucket. An unparseable value warns once per value and falls back
-    to the chat limit too. When the chat limit is itself unparseable the default
-    is used instead, so the category is always bounded by an enforceable limit.
+    to the chat limit too. The chat limit is itself always enforceable (an
+    unparseable one resolves to the default), so the category is always bounded.
     """
     value = _rate_limiting_cfg().get(category)
     if value is None:
-        return _category_fallback_limit()
-    if not _valid_limit(value):
+        return resolve_chat_limit()
+    if not is_valid_rate_limit(value):
         _warn_rate_limit_once(
             ("invalid", category, repr(value)),
             "rate_limiting.%s value %r is not a valid rate limit; using the chat limit.",
             category, value,
         )
-        return _category_fallback_limit()
+        return resolve_chat_limit()
     return value
 
 
