@@ -109,7 +109,7 @@ Admin and monitoring keys are never billed, but each request they make counts as
 - When there is no maximum, every choice is offered, including **Never**.
 - The default lifetime (`api.keys.default_ttl`) is selected, lowered to the maximum when it is longer. Without a default lifetime, the maximum is selected, or **Never** when there is no maximum.
 
-The expiry is fixed when the key is created or its expiry is edited (see [Changing a Key's Expiry](#changing-a-keys-expiry)); a later change to the maximum does not affect it. When a key expires it is revoked automatically and stops working, like a key you revoke yourself. An expired key cannot be edited; create a new key to replace it.
+The expiry is fixed when the key is created or its expiry is edited (see [Changing a Key's Expiry](#changing-a-keys-expiry)); if your administrator lowers the maximum, the key is shortened to it. When a key expires it is revoked automatically and stops working, like a key you revoke yourself. An expired key cannot be edited; create a new key to replace it.
 
 ### Viewing Your Keys
 
