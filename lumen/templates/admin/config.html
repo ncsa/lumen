@@ -272,6 +272,12 @@ async function saveConfig() {
     if (state.currentSection === 'api') $(badTtl.id).focus();
     return;
   }
+  const badRate = invalidRateLimit(state.data.rate_limiting);
+  if (badRate) {
+    showToast(`Rate Limiting: the ${badRate[1]} limit must be a rate such as 30 per minute.`, 'danger');
+    if (state.currentSection === 'rate_limiting') $(badRate[0]).focus();
+    return;
+  }
   const snapshot = clone(orderedData());
   beginSave(snapshot);
   const removed = findRemovedPaths(state.original, snapshot);
@@ -661,10 +667,10 @@ function collectChat() {
 function renderRateLimiting() {
   const r = state.data.rate_limiting || {};
   $('cfg-body').innerHTML = card('Rate Limiting', `
-    ${field('rl-chat','Chat Limit',ti('rl-chat',r.chat,'30 per minute'),'Flask-limiter format; chat, completions and messages')}
+    ${field('rl-chat','Chat Limit',rli('rl-chat',r.chat,'30 per minute'),'Flask-limiter format; chat, completions and messages')}
     ${row2(
-      field('rl-embed','Embedding Limit',ti('rl-embed',r.embedding,''),'blank = chat limit, own bucket'),
-      field('rl-audio','Audio Limit',ti('rl-audio',r.audio,''),'blank = chat limit, own bucket'))}
+      field('rl-embed','Embedding Limit',rli('rl-embed',r.embedding,''),'blank = chat limit, own bucket'),
+      field('rl-audio','Audio Limit',rli('rl-audio',r.audio,''),'blank = chat limit, own bucket'))}
     ${field('rl-store','Redis Storage URL',ti('rl-store',r.storage_url,'redis://localhost:6379/0'),'blank = in-memory (dev only)')}
   `);
   // Blank embedding/audio use the chat limit: show the effective value.
@@ -675,15 +681,48 @@ function renderRateLimiting() {
   };
   $('rl-chat').addEventListener('input', syncPlaceholders);
   syncPlaceholders();
+  RATE_LIMIT_FIELDS.forEach(([id]) => {
+    $(id).addEventListener('input', () => checkRateLimit(id));
+    checkRateLimit(id);
+  });
+}
+// Same grammar as limits.parse_many, which the server checks with
+// (is_valid_rate_limit); flask-limiter silently drops a limit it cannot parse.
+// The server stays authoritative.
+const RATE_LIMIT_ITEM = String.raw`\s*[0-9]+\s*(?:\/|per)\s*[0-9]*\s*(?:second|minute|hour|day|month|year)s?\s*`;
+const RATE_LIMIT_RE = new RegExp(String.raw`^${RATE_LIMIT_ITEM}(?:[,;|]${RATE_LIMIT_ITEM})*$`, 'i');
+// [input id, rate_limiting key, label]
+const RATE_LIMIT_FIELDS = [['rl-chat', 'chat', 'Chat'], ['rl-embed', 'embedding', 'Embedding'], ['rl-audio', 'audio', 'Audio']];
+function rateLimitValid(v) { return v === undefined || v === null || v === '' || (typeof v === 'string' && RATE_LIMIT_RE.test(v)); }
+function rli(id, v, ph) {
+  return `<input type="text" class="form-control form-control-sm" id="${esc(id)}" value="${esc(String(v ?? ''))}" placeholder="${esc(ph)}" aria-describedby="${esc(id)}-err">
+    <div id="${esc(id)}-err" class="invalid-feedback" role="alert"></div>`;
+}
+function checkRateLimit(id) {
+  const input = $(id);
+  if (!input) return;
+  const ok = rateLimitValid(input.value.trim());
+  input.classList.toggle('is-invalid', !ok);
+  input.setAttribute('aria-invalid', ok ? 'false' : 'true');
+  $(`${id}-err`).textContent = ok ? '' : 'Enter a rate such as 30 per minute, 500/hour or 10 per second.';
+}
+// The first rate limit in `rl` that flask-limiter cannot parse, as [input id, label], or null.
+// Checks the deprecated `limit` too, in case it was not folded into `chat`.
+function invalidRateLimit(rl) {
+  if (!rl || typeof rl !== 'object') return null;
+  for (const [id, key, label] of RATE_LIMIT_FIELDS) {
+    if (!rateLimitValid(rl[key])) return [id, label];
+  }
+  return rateLimitValid(rl.limit) ? null : ['rl-chat', 'Chat'];
 }
 function collectRateLimiting() {
   // Keep rate_limiting.* keys this section has no field for.
   const prev = state.data.rate_limiting && typeof state.data.rate_limiting === 'object' ? state.data.rate_limiting : {};
   state.data.rate_limiting = {
     ...prev,
-    chat: val('rl-chat') || undefined,
-    embedding: val('rl-embed') || undefined,
-    audio: val('rl-audio') || undefined,
+    chat: val('rl-chat').trim() || undefined,
+    embedding: val('rl-embed').trim() || undefined,
+    audio: val('rl-audio').trim() || undefined,
     storage_url: val('rl-store') || undefined,
   };
 }

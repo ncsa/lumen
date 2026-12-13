@@ -2,6 +2,13 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
   "additionalProperties": false,
+  "definitions": {
+    "rateLimit": {
+      "description": "A flask-limiter rate such as \"30 per minute\" or \"10/second; 500/hour\" (the grammar of limits.parse_many), or empty",
+      "type": "string",
+      "pattern": "^(?i:\\s*[0-9]+\\s*(?:/|per)\\s*[0-9]*\\s*(?:second|minute|hour|day|month|year)s?\\s*(?:[,;|]\\s*[0-9]+\\s*(?:/|per)\\s*[0-9]*\\s*(?:second|minute|hour|day|month|year)s?\\s*)*)?$"
+    }
+  },
   "properties": {
     "replicaCount": {
       "type": "integer",
@@ -128,10 +135,10 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "chat": { "type": "string" },
-            "limit": { "type": "string" },
-            "embedding": { "type": "string" },
-            "audio": { "type": "string" }
+            "chat": { "$ref": "#/definitions/rateLimit" },
+            "limit": { "$ref": "#/definitions/rateLimit" },
+            "embedding": { "$ref": "#/definitions/rateLimit" },
+            "audio": { "$ref": "#/definitions/rateLimit" }
           }
         },
         "llm": {

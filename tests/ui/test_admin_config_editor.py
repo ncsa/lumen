@@ -712,3 +712,57 @@ def test_editor_saves_legacy_limit_as_chat(editor, section):
 
     assert _save(page, cfg) == {"chat": "45 per minute"}
     assert "limit" not in posted[0]["rate_limiting"]
+
+
+@pytest.mark.parametrize("field, label", [
+    ("#rl-chat", "Chat"), ("#rl-embed", "Embedding"), ("#rl-audio", "Audio"),
+], ids=["chat", "embedding", "audio"])
+def test_editor_refuses_to_save_malformed_rate_limit(editor, field, label):
+    """flask-limiter drops a limit it cannot parse, which would leave the route uncapped."""
+    page, cfg, posted = editor
+    cfg.write_text(RATE_CONFIG)
+    _open_rate_section(page)
+
+    page.fill(field, "30 per minuet")
+    assert page.get_attribute(field, "aria-invalid") == "true"
+    assert "30 per minute" in page.text_content(f"{field}-err")
+    page.click("#btn-save")
+    page.wait_for_selector(f"#cfg-toast >> text=the {label} limit must be a rate")
+
+    assert posted == []
+    assert cfg.read_text() == RATE_CONFIG
+
+    # Every format limits.parse_many accepts passes the guard and saves.
+    page.fill(field, "10/second; 500 PER 2 hours")
+    assert page.get_attribute(field, "aria-invalid") == "false"
+    assert _save(page, cfg)[{"#rl-chat": "chat", "#rl-embed": "embedding", "#rl-audio": "audio"}[field]] == (
+        "10/second; 500 PER 2 hours"
+    )
+
+
+@pytest.mark.parametrize("key", ["chat", "limit"])
+def test_editor_refuses_a_loaded_malformed_chat_limit_from_any_section(editor, key):
+    """A typo already on disk is not saved back from a section without the field."""
+    page, cfg, posted = editor
+    bad = _CONFIG + f"rate_limiting:\n  {key}: 30 per minuet\n"
+    cfg.write_text(bad)
+    _open_api_section(page)
+
+    page.click("#btn-save")
+    page.wait_for_selector("#cfg-toast >> text=the Chat limit must be a rate")
+    assert posted == []
+    assert cfg.read_text() == bad
+
+
+def test_server_rejects_malformed_chat_limit_the_editor_lets_through(editor):
+    """The server check (validate_config_structure) holds even without the client guard."""
+    page, cfg, posted = editor
+    cfg.write_text(RATE_CONFIG)
+    _open_rate_section(page)
+
+    # Skip saveConfig()'s client-side guard and post straight away.
+    page.evaluate("state.data.rate_limiting.chat = '30 per minuet'; doSave()")
+    page.wait_for_selector("#cfg-toast >> text=Save failed")
+    assert "rate_limiting.chat" in page.text_content("#cfg-toast")
+    assert posted[-1]["rate_limiting"]["chat"] == "30 per minuet"
+    assert cfg.read_text() == RATE_CONFIG

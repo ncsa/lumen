@@ -202,7 +202,7 @@ models:
 | `config.configEditor` | `false` | Allow editing config.yaml from the `/admin/config` UI (read-only by default since the chart manages the config) |
 | `config.defaults.models.ackMessage` | `""` | Global acknowledgement message for `needsAck` models without their own |
 | `config.defaults.tokens.max` / `refresh` / `starting` | `0` | Fallback coin pool for entities with no UI-set limit and no group pool |
-| `config.rateLimiting.chat` | `""` | Rate limit per key for chat, completions and messages; empty uses the deprecated `limit` if set, else `"30 per minute"` |
+| `config.rateLimiting.chat` | `""` | Rate limit per key for chat, completions and messages; empty uses the deprecated `limit` if set, else `"30 per minute"`. This and the three keys below must be empty or a flask-limiter rate such as `"120 per minute"` or `"10/second; 500/hour"`, or `helm template` fails |
 | `config.rateLimiting.embedding` | `""` | Rate limit per key for `/v1/embeddings`; empty uses the chat value in its own bucket |
 | `config.rateLimiting.audio` | `""` | Rate limit per key for `/v1/audio/*`; empty uses the chat value in its own bucket |
 | `config.rateLimiting.limit` | `""` | Deprecated (removed in 2.7.0): old name for `chat`, rendered as `chat`; setting both `chat` and `limit` fails |
