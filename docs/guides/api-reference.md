@@ -193,7 +193,8 @@ conversation count and your web-chat totals. Lumen does not record key or projec
      "lifetime": {"requests": 340, "tokens": 120000, "cost": 0.42}}
   ],
   "api_keys": [
-    {"id": "45c48cce-2e2d-4fbd-8a3f-7b6c5d4e3f21", "name": "laptop", "key_hint": "sk_AbCd...wxyz", "created_at": "2026-10-01T09:00:00Z",
+    {"id": "45c48cce-2e2d-4fbd-8a3f-7b6c5d4e3f21", "name": "laptop", "key_hint": "sk_AbCd...wxyz",
+     "key_type": "normal", "created_at": "2026-10-01T09:00:00Z",
      "last_used_at": "2026-11-14T15:02:11Z", "expires_at": null, "revoked_at": null,
      "created_by": "Ada Lovelace", "revoked_by": null, "client_id": null, "requested_by": null,
      "lifetime": {"requests": 80, "input_tokens": 16000, "output_tokens": 4000,
@@ -208,6 +209,8 @@ conversation count and your web-chat totals. Lumen does not record key or projec
 ```
 
 `coin_pool` is `null` when you have no coin pool; `coin_limit` `-2` means unlimited.
+
+`api_keys` lists all your keys, revoked ones included. Each key's `key_type` is `normal`, `admin` or `monitoring`; only `normal` keys can call the proxy API.
 
 ---
 
