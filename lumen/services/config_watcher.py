@@ -399,9 +399,14 @@ def apply_hot_config(app, yaml_data: dict):
     app.config["KEY_MAX_MONITOR_TTL"] = _key_ttl(keys_cfg, "max_monitor_ttl", 0)
     app.config["KEY_DEFAULT_TTL"] = _key_ttl(keys_cfg, "default_ttl", None)
 
+    # api.monitoring.token is deprecated and removed in 2.7: warn on every config
+    # load while it is active (truthy, the same test the auth code uses). Also,
     # api_key_required refuses non-ASCII bearer tokens, so such a monitor token
     # can never match. Never log the value: it is a credential.
     monitor_token = _resolve_path(yaml_data, ("api", "monitoring", "token"))
+    if monitor_token:
+        logger.warning("config.yaml: api.monitoring.token is deprecated and removed in 2.7; "
+                       "use a monitoring key (sk_monitor_).")
     if isinstance(monitor_token, str) and not monitor_token.isascii():
         logger.warning("config.yaml: api.monitoring.token contains non-ASCII characters, so no client can use it.")
 

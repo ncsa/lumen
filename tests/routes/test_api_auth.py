@@ -303,18 +303,34 @@ def test_non_ascii_monitor_token_in_config_does_not_break_keys(
     with caplog.at_level(logging.WARNING, logger="lumen.services.config_watcher"):
         apply_hot_config(app, yaml_data)
     warnings = [r.getMessage() for r in caplog.records if "api.monitoring.token" in r.getMessage()]
-    assert len(warnings) == 1
-    assert "mönitor-secret" not in warnings[0]
+    non_ascii = [m for m in warnings if "non-ASCII" in m]
+    assert len(non_ascii) == 1
+    assert len([m for m in warnings if "deprecated and removed in 2.7" in m]) == 1
+    assert all("mönitor-secret" not in m for m in warnings)
 
     resp = client.get("/v1/models", headers={"Authorization": f"Bearer {token}"})
     assert resp.status_code == HTTPStatus.OK
     assert test_model["model_name"] in [m["id"] for m in resp.get_json()["data"]]
 
 
-def test_ascii_monitor_token_has_no_warning(app, caplog):
+def test_ascii_monitor_token_logs_deprecation_warning(app, caplog):
     from lumen.services.config_watcher import apply_hot_config
 
     yaml_data = {**app.config.get("YAML_DATA", {}), "api": {"monitoring": {"token": "monitor-secret"}}}
+    with caplog.at_level(logging.WARNING, logger="lumen.services.config_watcher"):
+        apply_hot_config(app, yaml_data)
+    warnings = [r.getMessage() for r in caplog.records if "api.monitoring.token" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "api.monitoring.token is deprecated and removed in 2.7" in warnings[0]
+    assert not [m for m in warnings if "non-ASCII" in m]
+    assert "monitor-secret" not in caplog.text
+
+
+@pytest.mark.parametrize("monitoring", [{}, {"token": None}, {"token": ""}], ids=["unset", "null", "empty"])
+def test_inactive_monitor_token_has_no_warning(app, caplog, monitoring):
+    from lumen.services.config_watcher import apply_hot_config
+
+    yaml_data = {**app.config.get("YAML_DATA", {}), "api": {"monitoring": monitoring}}
     with caplog.at_level(logging.WARNING, logger="lumen.services.config_watcher"):
         apply_hot_config(app, yaml_data)
     assert not [r for r in caplog.records if "api.monitoring.token" in r.getMessage()]
