@@ -405,6 +405,7 @@ def test_admin_mode_is_reported_on_session_calls_only(admin_client, app, admin_u
 # Each non-admin field profile.html reads, mapped to its JSON path in
 # ``?period=all``. ``[]`` walks every element of a list.
 TEMPLATE_FIELDS = {
+    "profile_entity.uuid": "user.id",
     "profile_entity.name": "user.name",
     "profile_entity.email": "user.email",
     "profile_entity.active": "user.active",
@@ -428,9 +429,11 @@ TEMPLATE_FIELDS = {
     "chat_agg[2]": "lifetime.chat.output_tokens",
     "chat_agg[3]": "lifetime.chat.cost",
     "chat_agg[4]": "lifetime.chat.last_used_at",
-    "api_keys[].id": "api_keys[].id",
+    "api_keys[].uuid": "api_keys[].id",
     "api_keys[].name": "api_keys[].name",
     "api_keys[].key_hint": "api_keys[].key_hint",
+    "api_keys[].key_type": "api_keys[].key_type",
+    "api_keys[].created_at": "api_keys[].created_at",
     "api_keys[].client_id": "api_keys[].client_id",
     "api_keys[].requested_by": "api_keys[].requested_by",
     "api_keys[].requests": "api_keys[].lifetime.requests",
@@ -523,12 +526,30 @@ def test_template_values_match_get_profile_data(app, seeded, auth_client):
              p["lifetime"]["cost"], p["created_at"]) for p in body["projects"]] == \
         [(p["id"], p["name"], p["detail_url"], p["requests"], p["tokens"], p["cost"], iso(p["created_at"]))
          for p in data["project_list"]]
-    assert [(k["id"], k["name"], k["key_hint"], k["lifetime"]["requests"], k["lifetime"]["total_tokens"],
-             k["lifetime"]["cost"], k["last_used_at"], k["revoked_at"], k["expires_at"], k["revoked_by"])
+    with app.app_context():
+        assert body["user"]["id"] == str(db.session.get(Entity, seeded["eid"]).uuid)
+    assert [(k["id"], k["name"], k["key_hint"], k["key_type"], k["created_at"], k["lifetime"]["requests"],
+             k["lifetime"]["total_tokens"], k["lifetime"]["cost"], k["last_used_at"], k["revoked_at"],
+             k["expires_at"], k["revoked_by"])
             for k in body["api_keys"]] == \
-        [(str(k.uuid), k.name, k.key_hint, k.requests, k.input_tokens + k.output_tokens, float(k.cost),
-          iso(k.last_used_at), iso(k.revoked_at), iso(k.expires_at), data["key_revokers"][k.id])
+        [(str(k.uuid), k.name, k.key_hint, k.key_type, iso(k.created_at), k.requests,
+          k.input_tokens + k.output_tokens, float(k.cost), iso(k.last_used_at), iso(k.revoked_at),
+          iso(k.expires_at), data["key_revokers"][k.id])
          for k in data["api_keys"]]
+
+
+def test_key_type_matches_the_orm_for_normal_and_privileged_keys(app, auth_client, test_user):
+    # profile.html filters its key table on type === 'normal'; a client doing the
+    # same with this response must see every key's real type.
+    with app.app_context():
+        for i, key_type in enumerate((None, KEY_TYPE_ADMIN, KEY_TYPE_MONITORING)):
+            fields = {"key_type": key_type} if key_type else {}
+            _add_key(test_user["id"], raw=f"sk_type{i}_" + "d" * 40, name=f"k{i}", **fields)
+        expected = {str(k.uuid): k.key_type
+                    for k in APIKey.query.filter_by(entity_id=test_user["id"]).all()}
+    body = auth_client.get("/v1/me?period=all").get_json()
+    assert {k["id"]: k["key_type"] for k in body["api_keys"]} == expected
+    assert sorted(expected.values()) == ["admin", "monitoring", "normal"]
 
 
 # ---------------------------------------------------------------------------

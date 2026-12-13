@@ -1046,6 +1046,7 @@ def profile_json(entity: Entity, period=None, session_admin_mode=None) -> dict:
                 "id": str(k.uuid),
                 "name": k.name,
                 "key_hint": k.key_hint,
+                "key_type": k.key_type,
                 "created_at": _iso(k.created_at),
                 "last_used_at": _iso(k.last_used_at),
                 "expires_at": _iso(k.expires_at),
