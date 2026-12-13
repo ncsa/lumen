@@ -11,11 +11,13 @@ All notable changes to Lumen will be documented in this file.
 - Read-only admin API with admin keys: GET /v1/organization/users and /v1/organization/users/{user_id} (#736)
 - OpenAPI spec for the `/v1/` API, served at `GET /v1/openapi.yaml` and in the docs, listing which key types may call each endpoint. (#762)
 - OAuth key requests accept `project` (UUID or name) to mint a project key; non-members, admins included, get 403, and `user`-role members are limited to one key. Project keys only use approved models, and only keys of project owners and managers can acknowledge models through the API. Admins must join a project before creating keys in it. `lumen.sh` adds `--project`. (#760)
+- API key lifetimes per type: api.keys.default_ttl (default for all keys, lowered to each type's maximum), api.keys.max_ttl, api.keys.max_admin_ttl (default 7d) and api.keys.max_monitor_ttl (default no limit). (#758)
 
 ### Changed
 
 - Profile lists admin and monitoring keys in their own table with purpose, created, last used, expiry and use count; each use of these keys is now counted. (#759)
 - Embedding models always have an output price of 0: the config editor locks the field, and the models page and the model detail page show `—`. (#741)
+- Deprecated api.keys.ttl: use api.keys.max_ttl; ttl still works as its fallback and is removed in 2.7. (#758)
 
 ## [2.5.0] - 2026-11-21
 
