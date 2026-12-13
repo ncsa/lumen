@@ -1,4 +1,7 @@
 """Tests for field precedence in lumen/services/model_sync.sync_model."""
+import ipaddress
+import socket
+
 import pytest
 
 from lumen.services import model_sync
@@ -1037,6 +1040,40 @@ def test_validate_url_rejects_link_local(monkeypatch, url, resolves_to):
                             lambda *a, **k: _fake_addrinfo(ip, getattr(socket, family)))
     with pytest.raises(ValueError, match="private/reserved"):
         model_sync._validate_endpoint_url(url)
+
+
+_SSRF_PREDICATES = ("is_private", "is_loopback", "is_link_local",
+                    "is_multicast", "is_reserved", "is_unspecified")
+
+
+def _stub_address(true_predicate):
+    """A public IPv4Address whose SSRF predicates are all False except ``true_predicate``.
+
+    Real addresses cannot isolate the predicates: on CPython 3.14 every loopback and
+    link-local address is also ``is_private``. Subclassing IPv4Address keeps
+    ``policy_ip in _CGNAT_NETWORK`` working; 93.184.216.34 lies outside that range.
+    """
+    attrs = {name: property(lambda self, n=name: n == true_predicate)
+             for name in _SSRF_PREDICATES}
+    attrs["ipv4_mapped"] = None
+    return type("StubAddress", (ipaddress.IPv4Address,), attrs)("93.184.216.34")
+
+
+@pytest.mark.parametrize("predicate", [*_SSRF_PREDICATES, None],
+                         ids=[*_SSRF_PREDICATES, "control-none-true"])
+def test_validate_url_checks_each_predicate_independently(monkeypatch, predicate):
+    """Each arm of the guard rejects on its own, even where is_private masks it today."""
+    stub = _stub_address(predicate)
+    assert [n for n in _SSRF_PREDICATES if getattr(stub, n)] == ([predicate] if predicate else [])
+    assert stub.ipv4_mapped is None
+    assert stub not in model_sync._CGNAT_NETWORK
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: _fake_addrinfo("93.184.216.34"))
+    monkeypatch.setattr(model_sync.ipaddress, "ip_address", lambda _: stub)
+    if predicate is None:
+        assert model_sync._validate_endpoint_url("https://api.example.com/v1") == "93.184.216.34"
+    else:
+        with pytest.raises(ValueError, match="private/reserved"):
+            model_sync._validate_endpoint_url("https://api.example.com/v1")
 
 
 def test_validate_url_rejects_loopback_after_public_ip(monkeypatch):
