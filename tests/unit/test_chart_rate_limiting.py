@@ -9,6 +9,7 @@ them and leave the routes uncapped).
 Reuses `_render` from test_chart_migration, so this module skips without helm
 outside CI and fails in CI.
 """
+import re
 import subprocess
 
 import pytest
@@ -56,17 +57,26 @@ def test_legacy_limit_renders_as_chat():
     assert _rate_limiting({"config.rateLimiting.limit": "45 per minute"}) == {"chat": "45 per minute"}
 
 
+def _pattern_error(key):
+    """The schema's pattern error for `key`, as helm 3 and helm 4 word it.
+
+    helm 3: `config.rateLimiting.chat: Does not match pattern '...'`;
+    helm 4: `at '/config/rateLimiting/chat': '...' does not match pattern '...'`.
+    """
+    return rf"(config\.rateLimiting\.{key}\b|/config/rateLimiting/{key}').*does not match pattern"
+
+
 @pytest.mark.parametrize("extra, message", [
     ({"config.rateLimiting.chat": "120 per minute", "config.rateLimiting.limit": "45 per minute"}, "not both"),
     ({"config.rateLimiting.embeddings": "500 per minute"}, "embeddings"),
     ({"config.rateLimiting.audio": "20"}, "audio"),
-    ({"config.rateLimiting.chat": "30 per minuet"}, "config.rateLimiting.chat: Does not match pattern"),
-    ({"config.rateLimiting.limit": "45 per mintue"}, "config.rateLimiting.limit: Does not match pattern"),
-    ({"config.rateLimiting.embedding": "500 a minute"}, "config.rateLimiting.embedding: Does not match pattern"),
-    ({"config.rateLimiting.audio": "20 per m"}, "config.rateLimiting.audio: Does not match pattern"),
+    ({"config.rateLimiting.chat": "30 per minuet"}, _pattern_error("chat")),
+    ({"config.rateLimiting.limit": "45 per mintue"}, _pattern_error("limit")),
+    ({"config.rateLimiting.embedding": "500 a minute"}, _pattern_error("embedding")),
+    ({"config.rateLimiting.audio": "20 per m"}, _pattern_error("audio")),
 ], ids=["chat-and-limit", "misspelled-key", "wrong-type", "malformed-chat", "malformed-limit",
         "malformed-embedding", "malformed-audio"])
 def test_invalid_values_fail(extra, message):
     with pytest.raises(subprocess.CalledProcessError) as exc:
         _render(extra)
-    assert message in exc.value.stderr
+    assert re.search(message, exc.value.stderr, re.IGNORECASE | re.DOTALL), exc.value.stderr
