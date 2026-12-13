@@ -198,12 +198,10 @@ function normalizeLegacyConfig(data) {
     }
     delete m.audio_cost_per_minute;
   }
-  // Rate limiting: deprecated `limit` -> `chat` (removed in 2.7.0), so any save writes `chat`.
-  const rl = data.rate_limiting;
-  if (rl && typeof rl === 'object' && 'limit' in rl) {
-    if (rl.chat == null) rl.chat = rl.limit;
-    delete rl.limit;
-  }
+  // Rate limiting: a lone deprecated `limit` -> `chat` (removed in 2.7.0), so any
+  // save writes `chat`. Both set is an error the server rejects: keep both so
+  // saveConfig refuses until the admin picks one (rateLimitConflict).
+  migrateLoneRateLimit(data.rate_limiting);
 }
 
 // ── API ────────────────────────────────────────────────────────────────────
@@ -270,6 +268,11 @@ async function saveConfig() {
   if (badTtl) {
     showToast(`API Keys: ${badTtl.label} must be 0 or a duration such as 12h, 30d or 8w.`, 'danger');
     if (state.currentSection === 'api') $(badTtl.id).focus();
+    return;
+  }
+  if (rateLimitConflict(state.data.rate_limiting)) {
+    showToast('Rate Limiting: config.yaml sets both chat and the deprecated limit. Choose one in the Rate Limiting section.', 'danger');
+    if (state.currentSection === 'rate_limiting') $('rl-conflict').focus();
     return;
   }
   const badRate = invalidRateLimit(state.data.rate_limiting);
@@ -666,7 +669,16 @@ function collectChat() {
 // ── Rate Limiting ──────────────────────────────────────────────────────────
 function renderRateLimiting() {
   const r = state.data.rate_limiting || {};
-  $('cfg-body').innerHTML = card('Rate Limiting', `
+  const conflict = rateLimitConflict(r) ? `
+    <div id="rl-conflict" class="alert alert-danger py-2 small" role="alert" tabindex="-1">
+      config.yaml sets both <code>chat</code> (${esc(String(r.chat))}) and the deprecated <code>limit</code>
+      (${esc(String(r.limit))}). Lumen rejects that; choose one before saving.
+      <div class="mt-2">
+        <button type="button" class="btn btn-sm btn-outline-danger" id="rl-keep-chat" onclick="resolveRateLimitConflict(false)">Keep chat</button>
+        <button type="button" class="btn btn-sm btn-outline-danger ms-1" id="rl-keep-limit" onclick="resolveRateLimitConflict(true)">Use the deprecated limit as chat</button>
+      </div>
+    </div>` : '';
+  $('cfg-body').innerHTML = card('Rate Limiting', `${conflict}
     ${field('rl-chat','Chat Limit',rli('rl-chat',r.chat,'30 per minute'),'Flask-limiter format; chat, completions and messages')}
     ${row2(
       field('rl-embed','Embedding Limit',rli('rl-embed',r.embedding,''),'blank = chat limit, own bucket'),
@@ -691,7 +703,9 @@ function renderRateLimiting() {
 // The server stays authoritative. Each rate is matched on its own after a
 // split on the separators: one regex over the whole list backtracks
 // exponentially on long malformed input, and this runs on every keystroke.
-const RATE_LIMIT_ITEM_RE = /^\s*[0-9]+\s*(?:\/|per)\s*[0-9]*\s*(?:second|minute|hour|day|month|year)s?\s*$/i;
+// The optional multiplier is grouped with its trailing whitespace: two adjacent
+// `\s*` around an optional `[0-9]*` backtrack quadratically on a long run of spaces.
+const RATE_LIMIT_ITEM_RE = /^\s*[0-9]+\s*(?:\/|per)\s*(?:[0-9]+\s*)?(?:second|minute|hour|day|month|year)s?\s*$/i;
 // [input id, rate_limiting key, label]
 const RATE_LIMIT_FIELDS = [['rl-chat', 'chat', 'Chat'], ['rl-embed', 'embedding', 'Embedding'], ['rl-audio', 'audio', 'Audio']];
 function rateLimitValid(v) {
@@ -710,9 +724,27 @@ function checkRateLimit(id) {
   input.setAttribute('aria-invalid', ok ? 'false' : 'true');
   $(`${id}-err`).textContent = ok ? '' : 'Enter a rate such as 30 per minute, 500/hour or 10 per second.';
 }
+// A deprecated `limit` without `chat` becomes `chat`.
+function migrateLoneRateLimit(rl) {
+  if (rl && typeof rl === 'object' && 'limit' in rl && rl.chat == null) {
+    rl.chat = rl.limit;
+    delete rl.limit;
+  }
+}
+// Both `chat` and the deprecated `limit`: validate_config_structure rejects it.
+function rateLimitConflict(rl) {
+  return !!rl && typeof rl === 'object' && rl.chat != null && rl.limit != null;
+}
+// Settle a chat/limit conflict in the editor: keep `chat`, or move `limit` into it.
+function resolveRateLimitConflict(useLimit) {
+  collectRateLimiting();
+  const rl = state.data.rate_limiting;
+  if (useLimit) rl.chat = rl.limit;
+  delete rl.limit;
+  renderRateLimiting();
+}
 // The first rate limit in `rl` that flask-limiter cannot parse, as [input id, label], or null.
-// Also checks the deprecated `limit`: normalizeLegacyConfig folds it into `chat`
-// on load, so this only guards a future path that skips that step.
+// Also checks a deprecated `limit` kept beside `chat` (normalizeLegacyConfig folds a lone one).
 function invalidRateLimit(rl) {
   if (!rl || typeof rl !== 'object') return null;
   for (const [id, key, label] of RATE_LIMIT_FIELDS) {
@@ -730,6 +762,8 @@ function collectRateLimiting() {
     audio: val('rl-audio').trim() || undefined,
     storage_url: val('rl-store') || undefined,
   };
+  // Clearing Chat beside a deprecated limit leaves the limit alone: save it as chat.
+  migrateLoneRateLimit(state.data.rate_limiting);
 }
 
 // ── Admins ─────────────────────────────────────────────────────────────────

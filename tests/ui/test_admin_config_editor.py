@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 import pytest
 import yaml
 
+from lumen.extensions import is_valid_rate_limit
 from tests.ui.test_accessibility import _run_all_checks
 from tests.ui.test_key_tables import BOOTSTRAP_JS, BOOTSTRAP_JS_URL
 
@@ -768,6 +769,8 @@ def test_server_rejects_malformed_chat_limit_the_editor_lets_through(editor):
     assert cfg.read_text() == RATE_CONFIG
 
 
+# "" is left out on purpose: the editor treats an empty field as unset (the key is
+# omitted), while is_valid_rate_limit("") is False.
 _RATE_LIMIT_PROBES = [
     "30 per minute", "30/minute", "1/second; 5/minute", "30 per 2 minutes", "120 PER Minute",
     "5 per hour|20 per day", "  5 / hour  ", "30perminute", "10/second, 500/hour",
@@ -777,18 +780,50 @@ _RATE_LIMIT_PROBES = [
 
 def test_editor_rate_limit_grammar_matches_the_server(editor):
     """The editor's check gives the server's answer (is_valid_rate_limit), and stays fast."""
-    from lumen.extensions import is_valid_rate_limit
-
     page, _, _ = editor
     _open_rate_section(page)
     got = page.evaluate("probes => probes.map(rateLimitValid)", _RATE_LIMIT_PROBES)
     assert dict(zip(_RATE_LIMIT_PROBES, got)) == {p: is_valid_rate_limit(p) for p in _RATE_LIMIT_PROBES}
 
-    # A long malformed list is rejected in linear time, not by exponential backtracking.
-    elapsed = page.evaluate("""() => {
-        const v = '1 per minute,'.repeat(5000) + 'x';
+    # Long malformed input is rejected without heavy backtracking: a long list
+    # (exponential with one regex over the list), and one item with a long run of
+    # spaces around the optional multiplier (quadratic with `\s*[0-9]*\s*`).
+    elapsed = page.evaluate("""values => values.map(v => {
         const t = performance.now();
         const ok = rateLimitValid(v);
         return ok ? -1 : performance.now() - t;
-    }""")
-    assert 0 <= elapsed < 1000
+    })""", ["1 per minute," * 5000 + "x", "1/" + " " * 50000 + "minuet"])
+    assert all(0 <= ms < 1000 for ms in elapsed), elapsed
+
+
+_CONFLICT_CONFIG = _CONFIG + "rate_limiting:\n  chat: 120 per minute\n  limit: 2 per minute\n"
+
+
+@pytest.mark.parametrize("section", ["api", "rate_limiting"])
+def test_editor_refuses_to_save_both_chat_and_limit(editor, section):
+    """Both keys on disk is an error the server rejects; the editor must not resolve it silently."""
+    page, cfg, posted = editor
+    cfg.write_text(_CONFLICT_CONFIG)
+    page.goto(f"{ORIGIN}/admin/config")
+    page.click(f"#nav-{section}")
+    if section == "rate_limiting":
+        page.wait_for_selector("#rl-conflict")
+        assert "2 per minute" in page.text_content("#rl-conflict")
+
+    page.click("#btn-save")
+    page.wait_for_selector("#cfg-toast >> text=sets both chat and the deprecated limit")
+    assert posted == []
+    assert cfg.read_text() == _CONFLICT_CONFIG
+
+
+@pytest.mark.parametrize("button, chat", [("#rl-keep-chat", "120 per minute"), ("#rl-keep-limit", "2 per minute")])
+def test_editor_resolves_chat_and_limit_conflict(editor, button, chat):
+    page, cfg, posted = editor
+    cfg.write_text(_CONFLICT_CONFIG)
+    _open_rate_section(page)
+    page.click(button)
+
+    assert page.locator("#rl-conflict").count() == 0
+    assert page.input_value("#rl-chat") == chat
+    assert _save(page, cfg) == {"chat": chat}
+    assert "limit" not in posted[-1]["rate_limiting"]
