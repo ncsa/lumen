@@ -93,6 +93,11 @@ erDiagram
         json output_modalities
         string knowledge_cutoff
         text notice
+        int sched_max_inflight
+        int sched_max_queue
+        float sched_max_wait
+        float sched_affinity_ttl
+        float sched_affinity_grace
         datetime created_at
     }
 
@@ -105,6 +110,7 @@ erDiagram
         bool active
         bool healthy
         datetime last_checked_at
+        int max_inflight
         datetime created_at
     }
 
@@ -479,11 +485,17 @@ Configuration and metadata for each AI model that Lumen can proxy. One row per l
 | `supports_reasoning` | Boolean | YES | Whether the model exposes chain-of-thought / reasoning tokens |
 | `knowledge_cutoff` | String(7) | YES | Training data cutoff in `YYYY-MM` format |
 | `notice` | Text | YES | Optional admin notice, always shown in the main column of the model detail page (Markdown; use plain text or `###` and lower headings) |
+| `sched_max_inflight` | Integer | YES | Scheduling override from `models[].scheduling.max_inflight`: requests running at once per endpoint. NULL = use `scheduling.defaults`. |
+| `sched_max_queue` | Integer | YES | Scheduling override: requests waiting for this model (0 = no queue). NULL = use `scheduling.defaults`. |
+| `sched_max_wait` | Float | YES | Scheduling override: seconds a request may wait in the queue. NULL = use `scheduling.defaults`. |
+| `sched_affinity_ttl` | Float | YES | Scheduling override: seconds a session prefers its last endpoint (0 = off). NULL = use `scheduling.defaults`. |
+| `sched_affinity_grace` | Float | YES | Scheduling override: seconds to wait for the preferred endpoint (0 = never wait). NULL = use `scheduling.defaults`. |
 | `created_at` | DateTime | NO | UTC timestamp when the model was registered |
 
 **Notes:**
 - `active` is a derived, read-only property (`active = not disabled and (end_date is null or end_date > now)`), not a stored column. It replaces the old `active` column.
 - `owner_entity_id` is DB-managed (edited via the model detail page), never synced from `config.yaml`.
+- The `sched_*` columns are synced from `config.yaml` and not read yet; the scheduler that uses them arrives in a later release.
 
 ---
 
@@ -501,6 +513,7 @@ Backend endpoint(s) for a model. A single `model_config` can fan out to multiple
 | `active` | Boolean | NO | Whether the endpoint is configured for live use. Removing an endpoint from `config.yaml` (or deactivating its model) marks the row inactive instead of deleting it, so historical request logs keep referencing the endpoint that served them. Inactive endpoints are excluded from discovery, request routing, and health checks; re-adding the URL reactivates the row and requires a fresh health probe. |
 | `healthy` | Boolean | NO | Last known health status; updated by the health-check background task |
 | `last_checked_at` | DateTime | YES | UTC timestamp of the most recent health check; null if never checked |
+| `max_inflight` | Integer | YES | Scheduling override from `endpoints[].max_inflight`: requests running at once on this endpoint. NULL = use the model's `sched_max_inflight`, then `scheduling.defaults`. Synced from `config.yaml`; not read yet. |
 | `created_at` | DateTime | NO | UTC timestamp when the endpoint was added |
 
 ---

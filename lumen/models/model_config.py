@@ -105,6 +105,12 @@ class ModelConfig(db.Model):
     knowledge_cutoff: Mapped[Optional[str]] = mapped_column(db.String(7), comment="Training data cutoff in YYYY-MM format")
     # Optional admin notice displayed to users on the model detail page
     notice: Mapped[Optional[str]] = mapped_column(db.Text, comment="Optional admin notice displayed to users on the model detail page")
+    # Per-model scheduling overrides from models[].scheduling in config.yaml; NULL = use scheduling.defaults.
+    sched_max_inflight: Mapped[Optional[int]] = mapped_column(db.Integer, comment="Scheduling: requests running at once per endpoint; NULL = use scheduling.defaults.max_inflight")
+    sched_max_queue: Mapped[Optional[int]] = mapped_column(db.Integer, comment="Scheduling: requests waiting for this model (0 = no queue); NULL = use scheduling.defaults.max_queue")
+    sched_max_wait: Mapped[Optional[float]] = mapped_column(db.Float, comment="Scheduling: seconds a request may wait in the queue; NULL = use scheduling.defaults.max_wait")
+    sched_affinity_ttl: Mapped[Optional[float]] = mapped_column(db.Float, comment="Scheduling: seconds a session prefers its last endpoint (0 = off); NULL = use scheduling.defaults.affinity_ttl")
+    sched_affinity_grace: Mapped[Optional[float]] = mapped_column(db.Float, comment="Scheduling: seconds to wait for the preferred endpoint (0 = never); NULL = use scheduling.defaults.affinity_grace")
     created_at: Mapped[Optional[datetime]] = mapped_column(db.DateTime, default=utcnow, comment="UTC creation timestamp")
 
     endpoints: Mapped[list["ModelEndpoint"]] = relationship(backref="model_config", lazy="select", cascade="all, delete-orphan", passive_deletes=True)
