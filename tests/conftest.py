@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from lumen.services import health as _health
-from lumen.services import metrics_snapshot, model_cache, stats_cutover, stats_fold
+from lumen.services import metrics_snapshot, model_cache, scheduling_store, stats_cutover, stats_fold
 
 TEST_CONFIG = str(Path(__file__).parent / "fixtures" / "test_config.yaml")
 # Flask-SQLAlchemy resolves relative sqlite paths against the instance dir.
@@ -128,6 +128,9 @@ def app(tmp_path_factory):
     # reads - sporadic 404/503 in model and endpoint tests. Pool tests stop the
     # thread with stopped_refresher for the same reason; stop it once here.
     metrics_snapshot.stop_snapshot_refresher()
+    # Same for the scheduling store's health thread: its checks would move the
+    # store gauge under the tests in test_scheduling_store.py.
+    scheduling_store.stop_health_threads()
     with application.app_context():
         from lumen.extensions import db
         # Ask the engine where the file actually is instead of assuming the repo
@@ -174,10 +177,12 @@ def no_snapshot_refresher(monkeypatch):
     the object from ``pytest.MonkeyPatch.context()``.
 
     The stats fold thread is skipped for the same reason, and because a pass
-    landing mid-test would fold rows the test means to fold itself.
+    landing mid-test would fold rows the test means to fold itself. So is the
+    scheduling store's health thread, which would otherwise outlive the test.
     """
     monkeypatch.setattr(metrics_snapshot, "start_snapshot_refresher", lambda app, **kwargs: None)
     monkeypatch.setattr(stats_fold, "start_fold_thread", lambda app: None)
+    monkeypatch.setattr(scheduling_store, "start_health_thread", lambda app: None)
 
 
 @pytest.fixture

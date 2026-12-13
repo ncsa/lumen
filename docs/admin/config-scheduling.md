@@ -2,7 +2,7 @@
 
 > 🔒 **Admin only.** This page documents administrator features. Configuration lives in `config.yaml` and the in-app Config editor (`/admin/config`), which are only available to administrators.
 
-> **Takes effect in a later release.** Lumen validates the `scheduling:` block and the per-model and per-endpoint keys below, but nothing uses them yet: request handling is unchanged. The scheduler that queues requests, enforces the limits and applies priority arrives in later releases. Setting the keys now lets you check your configuration before then.
+> **Takes effect in a later release.** Lumen validates the `scheduling:` block and the per-model and per-endpoint keys below, and connects to the [scheduling Redis store](#scheduling-redis-store), but nothing uses them yet: request handling is unchanged. The scheduler that queues requests, enforces the limits and applies priority arrives in later releases. Setting the keys now lets you check your configuration before then.
 
 Scheduling limits how many requests run at once on each self-hosted endpoint, queues the rest per model, and lets higher-priority requests go first within a bound.
 
@@ -49,6 +49,36 @@ scheduling:
 Because the effective priority is clamped to `[-max_advantage, +max_advantage]`, two requests can differ by up to **2 × `max_advantage`** seconds. So a request can be overtaken by one that arrived up to 2 × `max_advantage` seconds after it, but never by one that arrived later than that.
 
 With the defaults (`max_advantage: 60`, `max_wait: 120`), a fully penalised request can keep being overtaken until it times out with a 429. If every request should eventually run, set `max_wait` greater than 2 × `max_advantage`.
+
+## Scheduling Redis store
+
+Scheduling keeps its shared state (queues, in-flight counts, recent usage and session affinity) in a Redis-compatible server, so every Lumen process and replica sees the same numbers.
+
+- **Which server.** `scheduling.store.url` if set; otherwise `rate_limiting.storage_url`, if that is a `redis://` or `rediss://` URL. With neither, scheduling is off. The URL is read once at startup.
+- **Turning it off.** `scheduling.enabled: false` hot-reloads: the scheduling store stops being used at once, without a restart, and `lumen_scheduling_store_up` reads 0 within one health check.
+- **Fail-open.** If the scheduling store cannot be reached, requests are not refused: they run unscheduled until it comes back. After a failure, Lumen skips the store for a few seconds instead of waiting on it for every request.
+- **Health check.** Each Lumen process pings the scheduling store every 15 seconds.
+- **Keys.** Every key starts with `lumen:sched:`. There is no per-deployment prefix, so two deployments that share one Redis database merge their queues and in-flight counts: give each deployment its own database (`/0`, `/1`, …) or its own server.
+
+### Log lines
+
+Each line is logged once per change of state, not on every request or check:
+
+| Level | Message | Meaning |
+|-------|---------|---------|
+| INFO | `Scheduling store connected` | The first successful check. |
+| ERROR | `Scheduling store unreachable; requests run unscheduled until it recovers` | The store stopped answering. |
+| INFO | `Scheduling store recovered` | It answers again. |
+| ERROR | `scheduling enabled but no store configured; scheduling is off` | `enabled` is true but no Redis URL was found. Set a URL, or set `scheduling.enabled: false`. |
+| INFO | `Scheduling is disabled` | `scheduling.enabled` is false. |
+| ERROR | `Scheduling store client could not be built` | The URL could not be parsed. |
+
+### Metrics
+
+| Metric | Type | Meaning |
+|--------|------|---------|
+| `lumen_scheduling_store_up` | gauge | `1` when at least one live Lumen process can reach the scheduling store; `0` when scheduling is enabled but no process can reach it, or when it is disabled or has no URL. |
+| `lumen_scheduling_fallbacks_total{op}` | counter | Scheduling store operations that failed, so the request fell back to unscheduled handling. Failed health checks are not counted. Stays at 0 until the scheduler is in use. |
 
 ## Per-model and per-endpoint overrides
 
