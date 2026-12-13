@@ -33,8 +33,10 @@ from lumen.services.llm import (
     bill_request,
     capture_request_timing,
     check_coin_budget,
+    connection_error_may_hold_credentials,
     consent_rows,
     consent_state,
+    describe_connection_error,
     estimate_abort_usage,
     get_model_access_status,
     get_pool_limit,
@@ -315,12 +317,25 @@ def _classify_upstream_error(exc, context: str):
     401/403: those answer Lumen's own backend credential, which the caller has
     already got past with their key and cannot fix. They, and everything else,
     are upstream failures and become a generic 500.
+
+    An unreachable endpoint (``APIConnectionError``, including
+    ``APITimeoutError``) is an operational state, not a bug: it logs one
+    WARNING line with the root cause instead of the chained httpcore -> httpx
+    -> openai traceback, which stays available at DEBUG unless it may quote
+    the request headers (the API key).
     """
     if (isinstance(exc, openai.APIStatusError) and HTTPStatus.BAD_REQUEST <= exc.status_code < HTTPStatus.INTERNAL_SERVER_ERROR
             and exc.status_code not in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN)):
         msg, err_type = _upstream_error_detail(exc)
         logger.warning("%s (upstream %s): %s", context, exc.status_code, msg)
         return msg, err_type or "invalid_request_error", HTTPStatus(exc.status_code)
+    if isinstance(exc, openai.APIConnectionError):
+        logger.warning("%s: endpoint unreachable: %s", context, describe_connection_error(exc))
+        if connection_error_may_hold_credentials(exc):
+            logger.debug("%s: endpoint unreachable, traceback withheld: it may contain the API key", context)
+        else:
+            logger.debug("%s: endpoint unreachable, full chain", context, exc_info=True)
+        return "Upstream error. Please try again.", "api_error", HTTPStatus.INTERNAL_SERVER_ERROR
     logger.exception(context)
     return "Upstream error. Please try again.", "api_error", HTTPStatus.INTERNAL_SERVER_ERROR
 
