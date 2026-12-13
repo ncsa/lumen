@@ -709,7 +709,9 @@ components:
     ServiceUnavailable:
       description: |
         The model has no healthy upstream endpoint, or the model list cannot
-        be loaded right now (`type: server_error`). Retry later.
+        be loaded right now (`type: server_error`). Retry later. The
+        `/v1/messages` endpoint returns it in the Anthropic envelope, with
+        `error.type` `overloaded_error`.
       content:
         application/json:
           schema:
