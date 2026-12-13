@@ -248,6 +248,28 @@ def test_check_coin_budget_unlimited_ignores_exhausted_balance(app, test_user, t
         assert eff.max_coins == -2
 
 
+def test_check_coin_budget_unlimited_group_pool_ignores_exhausted_balance(app, test_user, test_model):
+    """An unlimited pool inherited from a group is allowed even when the balance row is at zero."""
+    entity_id, model_id = test_user["id"], test_model["id"]
+    with app.app_context():
+        from lumen.extensions import db
+        from lumen.models.entity_balance import EntityBalance
+        from lumen.models.group_limit import GroupLimit
+        from lumen.services.llm import check_coin_budget
+        g = _make_group(db, "unlimited-budget-grp")
+        _add_member(db, g.id, entity_id)
+        db.session.add(GroupLimit(group_id=g.id, max_coins=-2, refresh_coins=0, starting_coins=0))
+        db.session.add(EntityBalance(entity_id=entity_id, coins_left=0))
+        db.session.commit()
+        ok, code, msg, eff, reason, retry_after = check_coin_budget(entity_id, model_id)
+        assert ok
+        assert code is None
+        assert msg is None
+        assert reason is None
+        assert retry_after is None
+        assert eff.max_coins == -2
+
+
 def test_check_coin_budget_exhausted(app, test_user, test_model):
     entity_id, model_id = test_user["id"], test_model["id"]
     with app.app_context():
