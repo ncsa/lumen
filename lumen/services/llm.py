@@ -114,6 +114,28 @@ def observe_rejection_quietly(reason: str, source: str, model: str = "") -> None
         pass
 
 
+def describe_connection_error(exc: BaseException) -> str:
+    """One-line cause of an upstream connection failure, for a short log line.
+
+    ``openai.APIConnectionError`` only says "Connection error."; the useful
+    part (``[Errno -2] Name or service not known``, ``[Errno 111] Connection
+    refused``) sits at the bottom of its ``__cause__`` chain, under the httpx
+    and httpcore wrappers. Follow that chain to the innermost exception and
+    return its message. A timeout says ``timed out``; an exception with no
+    cause returns its own message. Pure: no logging, no I/O.
+    """
+    if isinstance(exc, openai.APITimeoutError):
+        return "timed out"
+    inner = exc
+    seen = {id(inner)}
+    while inner.__cause__ is not None and id(inner.__cause__) not in seen:
+        inner = inner.__cause__
+        seen.add(id(inner))
+    # Some transport errors carry no message (str() == ""); the class name is
+    # still better than an empty log field.
+    return str(inner) or type(inner).__name__
+
+
 def upstream_call_bounds(*, streaming: bool):
     """Return (timeout, max_retries) for an upstream ``openai.OpenAI`` client.
 

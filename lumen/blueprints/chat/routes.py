@@ -6,6 +6,7 @@ from http import HTTPStatus
 from uuid import UUID
 
 import filetype
+import openai
 import pypdf
 from flask import Blueprint, Response, current_app, g, jsonify, render_template, request
 from sqlalchemy import and_, func, or_, select
@@ -25,6 +26,7 @@ from lumen.services.llm import (
     _bump,
     bulk_model_access_info,
     check_coin_budget,
+    describe_connection_error,
     get_pool_limit,
     model_notices,
     observe_rejection_quietly,
@@ -37,6 +39,9 @@ from lumen.timeutils import utcnow
 logger = logging.getLogger(__name__)
 
 chat_bp = Blueprint("chat", __name__)
+
+# Shown in the chat window when the model's endpoint cannot be reached.
+_ENDPOINT_UNREACHABLE_MESSAGE = "The model's endpoint is not reachable right now. Please try again later."
 
 _DEFAULT_ALLOWED_EXTENSIONS = {
     "txt", "md", "csv", "json", "py", "js", "ts", "html", "css", "xml", "yaml", "yml",
@@ -397,6 +402,19 @@ def chat_stream():
             result["done"] = True
             yield f"data: {json.dumps(result)}\n\n"
 
+        except openai.APIConnectionError as exc:
+            # The endpoint is unreachable (DNS failure, refused connection,
+            # timeout). That is an operational state, not a bug: one WARNING
+            # line naming the endpoint and the root cause, not the chained
+            # httpcore -> httpx -> openai traceback. The full chain stays
+            # available at DEBUG. APITimeoutError is a subclass, so it lands
+            # here too.
+            logger.warning(
+                "chat_stream: endpoint unreachable (model=%s, endpoint=%s %s, entity=%s): %s",
+                model, resolved.endpoint_id, resolved.url, entity_id, describe_connection_error(exc),
+            )
+            logger.debug("chat_stream: endpoint unreachable, full chain", exc_info=True)
+            yield f"data: {json.dumps({'error': _ENDPOINT_UNREACHABLE_MESSAGE})}\n\n"
         except Exception:
             # Any half-done DB work was already rolled back when its app
             # context exited; there is no ambient session here to clean up.
