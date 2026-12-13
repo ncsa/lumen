@@ -222,8 +222,42 @@ function findRemovedPaths(orig, curr) {
   return Object.keys(orig).filter(key => !(key in curr) && !knownSections.has(key));
 }
 
+// The config a save in flight writes: taken once when Save is clicked, then previewed,
+// confirmed, posted and made the new baseline as is, so edits made while the save
+// waits for a count or a confirmation are never saved unconfirmed. null when idle;
+// one save at a time.
+let pendingSave = null;
+
+function beginSave(snapshot) {
+  pendingSave = snapshot;
+  $('btn-save').disabled = true;
+  $('btn-save').textContent = 'Saving…';
+}
+
+function endSave() {
+  pendingSave = null;
+  $('btn-save').disabled = false;
+  $('btn-save').textContent = 'Save';
+}
+
+// Ask about the pending save in a modal: its OK button continues with onConfirm once
+// the modal is closed; Cancel, Escape or the backdrop ends the save with nothing written.
+function confirmPendingSave(modalId, okId, onConfirm) {
+  const modal = $(modalId);
+  const ok = $(okId);
+  let confirmed = false;
+  const onOk = () => { confirmed = true; bootstrap.Modal.getInstance(modal).hide(); };
+  ok.addEventListener('click', onOk);
+  modal.addEventListener('hidden.bs.modal', () => {
+    ok.removeEventListener('click', onOk);
+    if (confirmed) onConfirm(); else endSave();
+  }, { once: true });
+  bootstrap.Modal.getOrCreateInstance(modal).show();
+}
+
 async function saveConfig() {
   if (CONFIG_READONLY) { showToast('Config is read-only and cannot be saved.', 'warning'); return; }
+  if (pendingSave) return;
   collectCurrentSection();
   const keysCfg = state.data.api?.keys || {};
   const badTtl = KEY_TTL_FIELDS.find(f => !keyTtlValid(keysCfg[f.key]));
@@ -232,14 +266,15 @@ async function saveConfig() {
     if (state.currentSection === 'api') $(badTtl.id).focus();
     return;
   }
-  const toSave = JSON.parse(JSON.stringify(state.data));
-  const removed = findRemovedPaths(state.original, toSave);
+  const snapshot = clone(orderedData());
+  beginSave(snapshot);
+  const removed = findRemovedPaths(state.original, snapshot);
   if (removed.length) {
     $('removed-fields-list').innerHTML = removed.map(p => `<li>${esc(p)}</li>`).join('');
-    bootstrap.Modal.getOrCreateInstance($('removed-fields-modal')).show();
+    confirmPendingSave('removed-fields-modal', 'btn-confirm-save', () => doSave(snapshot));
     return;
   }
-  await doSave();
+  await doSave(snapshot);
 }
 
 // Sourced from RESTART_REQUIRED in config_watcher.py via the template context.
@@ -276,11 +311,12 @@ function orderedData() {
 }
 
 // Lowered maximum key TTLs: [{label, from, to, count}] for each max field whose value
-// changed since load and would shorten live keys, counted by the server with the
-// same rules as the background clamp.
-async function keyClampChanges() {
+// in the config about to be saved differs from the last loaded or saved one and
+// would shorten live keys, counted by the server with the same rules as the
+// background clamp.
+async function keyClampChanges(snapshot) {
   const before = plainObject(state.original?.api?.keys);
-  const after = plainObject(state.data?.api?.keys);
+  const after = plainObject(snapshot?.api?.keys);
   const text = v => String(v ?? '').trim();
   const changed = KEY_TTL_FIELDS.filter(f => f.unsetLabel).map(f => ({
     f,
@@ -290,46 +326,48 @@ async function keyClampChanges() {
   if (!changed.length) return [];
   const query = new URLSearchParams(changed.map(c => [c.f.key, c.to]));
   const resp = await fetch('{{ url_for("admin.config_key_clamp_count") }}?' + query);
-  const counts = await resp.json();
-  if (!resp.ok) throw new Error(counts.error || resp.statusText);
+  // Anything but a JSON answer (an expired session redirects to the sign-in page) names the status instead.
+  const counts = (resp.headers.get('Content-Type') || '').includes('application/json') ? await resp.json() : null;
+  if (!resp.ok || !counts) throw new Error(counts?.error || `HTTP ${resp.status} ${resp.statusText}; reload the page and sign in again`);
   const shown = (f, v) => (v === '' ? f.unsetLabel : v === '0' ? 'no limit' : v);
   return changed.filter(c => counts[c.f.key] > 0).map(c => ({
     label: c.f.label, from: shown(c.f, c.from), to: shown(c.f, c.to), count: counts[c.f.key],
   }));
 }
 
-// keysConfirmed: the admin already accepted the keys a lowered maximum shortens.
-async function doSave(keysConfirmed = false) {
-  if (!keysConfirmed) {
-    let clamps;
-    try {
-      clamps = await keyClampChanges();
-    } catch (e) {
-      showToast('Save failed: could not count the keys a lower maximum TTL shortens: ' + e.message, 'danger');
-      return;
-    }
-    if (clamps.length) {
-      $('key-clamp-list').innerHTML = clamps.map(c =>
-        `<li>${esc(c.label)}: ${esc(c.from)} → ${esc(c.to)} shortens ${c.count} key${c.count === 1 ? '' : 's'}</li>`).join('');
-      bootstrap.Modal.getOrCreateInstance($('key-clamp-modal')).show();
-      return;
-    }
-  }
-  const btn = $('btn-save');
-  btn.disabled = true;
-  btn.textContent = 'Saving…';
-  const prevOriginal = clone(state.original);
+// Writes snapshot, the pending save (see pendingSave), and ends it. keysConfirmed: the
+// admin already accepted the keys that snapshot's lowered maximums shorten.
+async function doSave(snapshot, keysConfirmed = false) {
+  let asking = false;
   try {
+    if (!keysConfirmed) {
+      let clamps;
+      try {
+        clamps = await keyClampChanges(snapshot);
+      } catch (e) {
+        showToast('Save failed: could not count the keys a lower maximum TTL shortens: ' + e.message, 'danger');
+        return;
+      }
+      if (clamps.length) {
+        $('key-clamp-list').innerHTML = clamps.map(c =>
+          `<li>${esc(c.label)}: ${esc(c.from)} → ${esc(c.to)} shortens ${c.count} key${c.count === 1 ? '' : 's'}</li>`).join('');
+        asking = true;
+        confirmPendingSave('key-clamp-modal', 'btn-confirm-key-clamp', () => doSave(snapshot, true));
+        return;
+      }
+    }
     const resp = await fetch('{{ url_for("admin.config_api_post") }}', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken },
-      body: JSON.stringify(orderedData()),
+      body: JSON.stringify(snapshot),
     });
     const result = await resp.json();
     if (!resp.ok) { showToast('Save failed: ' + (result.error || resp.statusText), 'danger'); return; }
-    state.original = clone(state.data);
+    const prevOriginal = state.original;
+    // The baseline is what was written; edits made while saving stay unsaved changes.
+    state.original = clone(snapshot);
     showToast('Saved successfully', 'success');
-    const restartChanged = findRestartChanges(prevOriginal, state.data);
+    const restartChanged = findRestartChanges(prevOriginal, snapshot);
     if (restartChanged.length) {
       // The restart banner is a non-critical notice; never let a missing element
       // turn an otherwise-successful save into a "Save failed" error.
@@ -341,8 +379,7 @@ async function doSave(keysConfirmed = false) {
   } catch (e) {
     showToast('Save failed: ' + e.message, 'danger');
   } finally {
-    btn.disabled = false;
-    btn.textContent = 'Save';
+    if (!asking) endSave();
   }
 }
 
@@ -1040,16 +1077,6 @@ const RENDERERS = {
 };
 
 // ── Boot ───────────────────────────────────────────────────────────────────
-(function () {
-  $('btn-confirm-save').addEventListener('click', async () => {
-    bootstrap.Modal.getInstance($('removed-fields-modal')).hide();
-    await doSave();
-  });
-  $('btn-confirm-key-clamp').addEventListener('click', async () => {
-    bootstrap.Modal.getInstance($('key-clamp-modal')).hide();
-    await doSave(true);
-  });
-})();
 loadConfig();
 </script>
 {% endblock %}

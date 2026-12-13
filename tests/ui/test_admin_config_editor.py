@@ -203,6 +203,72 @@ def test_editor_cancel_on_clamp_confirmation_saves_nothing(app, editor, admin_us
     assert cfg.read_text() == before
 
 
+def test_editor_never_posts_an_edit_made_while_the_key_count_is_pending(app, editor, admin_client, admin_user):
+    """An edit made while the count for the clicked save is in flight is neither counted nor saved.
+
+    Save 90d (shortens nothing), then change the field to 1h and leave the section, which
+    collects the edit, before the count answers: the save must still write 90d, and 1h
+    must stay an unsaved change that its own save confirms.
+    """
+    page, cfg, posted = editor
+    _add_keys(app, admin_user["id"], "normal", 30)
+    _open_api_section(page)
+    held = []
+    page.route("**/admin/api/config/key-clamp-count*", lambda route, request: held.append((route, request)))
+
+    page.fill("#keys-max-ttl", "90d")
+    page.click("#btn-save")
+    for _ in range(200):
+        if held:
+            break
+        page.wait_for_timeout(50)
+    (route, request), = held
+    assert page.is_disabled("#btn-save")  # one save at a time
+    page.fill("#keys-max-ttl", "1h")
+    page.click("#nav-app")  # leaving the section collects the 1h edit into the editor's state
+
+    url = urlsplit(request.url)
+    with admin_client.get(f"{url.path}?{url.query}") as resp:
+        assert resp.get_json() == {"max_ttl": 0}
+        route.fulfill(status=resp.status_code, content_type=resp.content_type, body=resp.get_data())
+    page.wait_for_selector("#cfg-toast >> text=Saved successfully")
+    assert "show" not in page.get_attribute("#key-clamp-modal", "class")
+    assert [p["api"]["keys"] for p in posted] == [{"max_ttl": "90d"}]
+    assert yaml.safe_load(cfg.read_text())["api"]["keys"] == {"max_ttl": "90d"}
+
+    # The 1h edit is still pending, and saving it asks first, from the saved 90d.
+    page.unroute("**/admin/api/config/key-clamp-count*")
+    page.click("#nav-api")
+    assert page.input_value("#keys-max-ttl") == "1h"
+    assert _click_save_expecting_clamp_confirmation(page) == ["Max key TTL: 90d → 1h shortens 1 key"]
+    page.click("#key-clamp-modal .modal-footer >> text=Cancel")
+    page.wait_for_selector("#key-clamp-modal", state="hidden")
+    assert len(posted) == 1
+    assert not page.is_disabled("#btn-save")
+
+
+def test_editor_removed_fields_then_clamp_confirmation_saves_the_clicked_config(app, editor, admin_user):
+    """Both confirmations in a row act on the config as it was when Save was clicked."""
+    page, cfg, posted = editor
+    _add_keys(app, admin_user["id"], "normal", None)
+    _open_api_section(page)
+    # A top-level key the loaded config had and the edited one lost: the save lists it as removed.
+    page.evaluate("state.original.unknown_section = {x: 1}")
+
+    page.fill("#keys-max-ttl", "30d")
+    page.click("#btn-save")
+    page.wait_for_selector("#removed-fields-modal.show")
+    page.click("#btn-confirm-save")
+    page.wait_for_selector("#key-clamp-modal.show")
+    assert page.inner_text("#key-clamp-list") == "Max key TTL: no limit → 30d shortens 1 key"
+    page.click("#btn-confirm-key-clamp")
+    page.wait_for_selector("#cfg-toast >> text=Saved successfully")
+    assert len(posted) == 1
+    assert posted[0]["api"]["keys"] == {"max_ttl": "30d"}
+    assert "unknown_section" not in posted[0]
+    assert not page.is_disabled("#btn-save")
+
+
 @pytest.mark.parametrize("edits", [
     {"#keys-max-ttl": "90d"},                              # lowered, but no key lives longer
     {"#keys-default-ttl": "1d"},                           # not a maximum
