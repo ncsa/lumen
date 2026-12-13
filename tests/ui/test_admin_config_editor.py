@@ -100,6 +100,9 @@ def test_editor_saves_key_ttls_with_other_api_settings(editor):
     page, cfg, posted = editor
     _open_api_section(page)
     _run_all_checks(page.content().encode(), "/admin/config (API section)")
+    # api.monitoring.token is deprecated: the label says so, but the field stays editable.
+    assert "deprecated, removed in 2.7: use a monitoring key" in page.inner_text("label[for='mon-tok']")
+    assert page.is_editable("#mon-tok")
 
     values = {"max_ttl": "90d", "max_admin_ttl": "1d", "max_monitor_ttl": "0", "default_ttl": "30d"}
     for key, sel in KEY_TTL_FIELDS.items():
