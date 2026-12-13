@@ -1687,7 +1687,6 @@ def test_classify_upstream_error_only_4xx_passes_through(status, passes_through)
             "Upstream error. Please try again.", "api_error", HTTPStatus.INTERNAL_SERVER_ERROR)
 
 
-
 def _connection_error(cause):
     """APIConnectionError chained from ``cause``, the way the openai client raises it."""
     import httpx2
@@ -1704,15 +1703,20 @@ def _connection_error(cause):
 
 def test_classify_upstream_error_connection_error_logs_one_short_warning(caplog):
     """An unreachable endpoint logs one WARNING with the root cause and no
-    traceback, and the /v1 response stays the generic 500."""
-    import logging
-
+    traceback, and the /v1 response stays the generic 500. The full chain is
+    logged at DEBUG."""
     import httpx2
+    import openai
 
     from lumen.blueprints.api.routes import _classify_upstream_error
     exc = _connection_error(httpx2.ConnectError("[Errno -2] Name or service not known"))
+    # Call the classifier inside an except block, as every production caller
+    # does: outside one, exc_info=True records an empty (None, None, None).
     with caplog.at_level(logging.DEBUG, logger="lumen.blueprints.api.routes"):
-        result = _classify_upstream_error(exc, "upstream LLM error (endpoint=7 http://h/v1 model=m)")
+        try:
+            raise exc
+        except openai.APIConnectionError as raised:
+            result = _classify_upstream_error(raised, "upstream LLM error (endpoint=7 http://h/v1 model=m)")
 
     assert result == ("Upstream error. Please try again.", "api_error", HTTPStatus.INTERNAL_SERVER_ERROR)
     loud = [r for r in caplog.records if r.levelno >= logging.WARNING]
@@ -1723,14 +1727,19 @@ def test_classify_upstream_error_connection_error_logs_one_short_warning(caplog)
         "upstream LLM error (endpoint=7 http://h/v1 model=m): endpoint unreachable: "
         "[Errno -2] Name or service not known")
     assert record.exc_info is None
-    # The full chain is still there for anyone running at DEBUG.
-    assert any(r.levelno == logging.DEBUG and r.exc_info for r in caplog.records)
+
+    debug = [r for r in caplog.records if r.levelno == logging.DEBUG]
+    assert len(debug) == 1
+    exc_type, exc_value, exc_tb = debug[0].exc_info
+    assert exc_value is exc
+    assert exc_type is type(exc)
+    assert exc_tb is not None
+    assert isinstance(exc_value.__cause__, httpx2.ConnectError)
+    assert str(exc_value.__cause__) == "[Errno -2] Name or service not known"
 
 
 def test_classify_upstream_error_timeout_is_endpoint_unreachable(caplog):
     """APITimeoutError is an APIConnectionError: same short warning, 'timed out'."""
-    import logging
-
     import httpx2
     import openai
 
@@ -1747,8 +1756,6 @@ def test_classify_upstream_error_timeout_is_endpoint_unreachable(caplog):
 def test_classify_upstream_error_connection_error_never_logs_credential_chain(caplog):
     """A chain that quotes the request headers (an illegal API key) is never
     logged, not even as a DEBUG traceback."""
-    import logging
-
     from lumen.blueprints.api.routes import _classify_upstream_error
 
     class LocalProtocolError(Exception):
@@ -1762,15 +1769,18 @@ def test_classify_upstream_error_connection_error_never_logs_credential_chain(ca
     assert "sk-secret" not in caplog.text
 
 
+def _upstream_503():
+    import openai
+    return _make_openai_error(openai.InternalServerError, 503,
+                              {"error": {"message": "overloaded", "type": "server_error"}})
+
+
 @pytest.mark.parametrize("exc_factory", [
-    lambda: _make_openai_error(__import__("openai").InternalServerError, 503,
-                               {"error": {"message": "overloaded", "type": "server_error"}}),
+    _upstream_503,
     lambda: RuntimeError("backend exploded"),
 ])
 def test_classify_upstream_error_other_failures_keep_traceback(caplog, exc_factory):
     """A 5xx or any other exception still logs at ERROR with the traceback."""
-    import logging
-
     from lumen.blueprints.api.routes import _classify_upstream_error
     exc = exc_factory()
     try:
