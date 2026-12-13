@@ -1018,6 +1018,27 @@ def test_validate_url_rejects_loopback(monkeypatch, url, resolves_to):
         model_sync._validate_endpoint_url(url)
 
 
+@pytest.mark.parametrize("url, resolves_to", [
+    # IP literals: IPv4 169.254.0.0/16 (cloud metadata), IPv6 fe80::/10 and IPv4-mapped IPv6.
+    ("http://169.254.169.254/v1", None),
+    ("http://[fe80::1]/v1", None),
+    ("http://[::ffff:169.254.169.254]/v1", None),
+    # Hostname that resolves to an IPv6 link-local address.
+    ("http://internal.example.com/v1", ("fe80::1", "AF_INET6")),
+], ids=["v4-literal", "v6-literal", "v4-mapped-v6-literal", "hostname-to-v6"])
+def test_validate_url_rejects_link_local(monkeypatch, url, resolves_to):
+    import socket
+
+    if resolves_to is None:
+        monkeypatch.setattr(socket, "getaddrinfo", _echo_literal_addrinfo)
+    else:
+        ip, family = resolves_to
+        monkeypatch.setattr(socket, "getaddrinfo",
+                            lambda *a, **k: _fake_addrinfo(ip, getattr(socket, family)))
+    with pytest.raises(ValueError, match="private/reserved"):
+        model_sync._validate_endpoint_url(url)
+
+
 def test_validate_url_rejects_loopback_after_public_ip(monkeypatch):
     """Every resolved IP is checked, not only the first (pinned) one."""
     import socket
