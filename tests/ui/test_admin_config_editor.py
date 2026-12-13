@@ -816,14 +816,110 @@ def test_editor_refuses_to_save_both_chat_and_limit(editor, section):
     assert cfg.read_text() == _CONFLICT_CONFIG
 
 
+def _click_save(page, toast):
+    """Save and wait for a toast containing `toast` (cleared first, so a repeat is a new toast)."""
+    page.evaluate("document.getElementById('cfg-toast')?.remove()")
+    page.click("#btn-save")
+    page.wait_for_selector(f"#cfg-toast >> text={toast}")
+
+
+def _saved_twice(page, cfg, posted, chat):
+    """Two saves in a row each write `chat` only: displayed value, payload and YAML."""
+    for _ in range(2):
+        _click_save(page, "Saved successfully")
+        assert page.input_value("#rl-chat") == chat
+        assert posted[-1]["rate_limiting"] == {"chat": chat}
+        assert yaml.safe_load(cfg.read_text())["rate_limiting"] == {"chat": chat}
+    assert page.locator("#rl-conflict").count() == 0
+
+
 @pytest.mark.parametrize("button, chat", [("#rl-keep-chat", "120 per minute"), ("#rl-keep-limit", "2 per minute")])
 def test_editor_resolves_chat_and_limit_conflict(editor, button, chat):
     page, cfg, posted = editor
     cfg.write_text(_CONFLICT_CONFIG)
     _open_rate_section(page)
+    _run_all_checks(page.content().encode(), "/admin/config (Rate Limiting conflict)")
     page.click(button)
 
     assert page.locator("#rl-conflict").count() == 0
-    assert page.input_value("#rl-chat") == chat
-    assert _save(page, cfg) == {"chat": chat}
-    assert "limit" not in posted[-1]["rate_limiting"]
+    _saved_twice(page, cfg, posted, chat)
+
+
+def test_editor_blanked_chat_never_resolves_the_conflict(editor):
+    """Blanking Chat and saving again and again never drops both caps to the default."""
+    page, cfg, posted = editor
+    cfg.write_text(_CONFLICT_CONFIG)
+    _open_rate_section(page)
+    page.fill("#rl-chat", "")
+
+    for _ in range(2):
+        _click_save(page, "sets both chat and the deprecated limit")
+        assert page.input_value("#rl-chat") == ""
+        assert page.locator("#rl-conflict").count() == 1
+    page.click("#nav-api")
+    page.wait_for_selector("#keys-ttl")
+    _click_save(page, "sets both chat and the deprecated limit")
+
+    assert posted == []
+    assert cfg.read_text() == _CONFLICT_CONFIG
+
+
+def test_editor_blanked_chat_then_use_limit_saves_the_limit(editor):
+    page, cfg, posted = editor
+    cfg.write_text(_CONFLICT_CONFIG)
+    _open_rate_section(page)
+    page.fill("#rl-chat", "")
+    page.click("#rl-keep-limit")
+
+    _saved_twice(page, cfg, posted, "2 per minute")
+
+
+def test_editor_blanked_chat_then_keep_chat_is_refused(editor):
+    """Keeping an empty Chat would mean the default, not either configured cap."""
+    page, cfg, posted = editor
+    cfg.write_text(_CONFLICT_CONFIG)
+    _open_rate_section(page)
+    page.fill("#rl-chat", "")
+    page.evaluate("document.getElementById('cfg-toast')?.remove()")
+    page.click("#rl-keep-chat")
+    page.wait_for_selector("#cfg-toast >> text=enter a Chat limit first")
+
+    assert page.locator("#rl-conflict").count() == 1
+    _click_save(page, "sets both chat and the deprecated limit")
+    assert posted == []
+    assert cfg.read_text() == _CONFLICT_CONFIG
+
+    page.fill("#rl-chat", "60 per minute")
+    page.click("#rl-keep-chat")
+    _saved_twice(page, cfg, posted, "60 per minute")
+
+
+@pytest.mark.parametrize("rate_limiting, button, chat", [
+    ("  chat: 120 per minute\n  limit:\n", "#rl-keep-chat", "120 per minute"),
+    ("  chat:\n  limit: 2 per minute\n", "#rl-keep-limit", "2 per minute"),
+], ids=["bare-limit", "bare-chat"])
+def test_editor_treats_a_bare_key_as_a_conflict(editor, rate_limiting, button, chat):
+    """The server checks key presence, so a bare `chat:` or `limit:` beside the other conflicts too."""
+    page, cfg, posted = editor
+    bad = _CONFIG + "rate_limiting:\n" + rate_limiting
+    cfg.write_text(bad)
+    _open_api_section(page)
+    _click_save(page, "sets both chat and the deprecated limit")
+    assert posted == []
+    assert cfg.read_text() == bad
+
+    page.click("#nav-rate_limiting")
+    page.wait_for_selector("#rl-conflict")
+    assert "empty" in page.text_content("#rl-conflict")
+    # The empty side cannot be chosen.
+    if button == "#rl-keep-chat":
+        assert page.is_disabled("#rl-keep-limit")
+    else:
+        page.evaluate("document.getElementById('cfg-toast')?.remove()")
+        page.click("#rl-keep-chat")
+        page.wait_for_selector("#cfg-toast >> text=enter a Chat limit first")
+        assert page.locator("#rl-conflict").count() == 1
+        assert posted == []
+
+    page.click(button)
+    _saved_twice(page, cfg, posted, chat)

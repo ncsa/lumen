@@ -199,8 +199,8 @@ function normalizeLegacyConfig(data) {
     delete m.audio_cost_per_minute;
   }
   // Rate limiting: a lone deprecated `limit` -> `chat` (removed in 2.7.0), so any
-  // save writes `chat`. Both set is an error the server rejects: keep both so
-  // saveConfig refuses until the admin picks one (rateLimitConflict).
+  // save writes `chat`. Both keys present (even empty, as the server checks it) is
+  // an error: keep both so saveConfig refuses until the admin picks one.
   migrateLoneRateLimit(data.rate_limiting);
 }
 
@@ -671,11 +671,11 @@ function renderRateLimiting() {
   const r = state.data.rate_limiting || {};
   const conflict = rateLimitConflict(r) ? `
     <div id="rl-conflict" class="alert alert-danger py-2 small" role="alert" tabindex="-1">
-      config.yaml sets both <code>chat</code> (${esc(String(r.chat))}) and the deprecated <code>limit</code>
-      (${esc(String(r.limit))}). Lumen rejects that; choose one before saving.
+      config.yaml sets both <code>chat</code> (${esc(shown(r.chat))}) and the deprecated <code>limit</code>
+      (${esc(shown(r.limit))}). Lumen rejects that; choose one before saving.
       <div class="mt-2">
         <button type="button" class="btn btn-sm btn-outline-danger" id="rl-keep-chat" onclick="resolveRateLimitConflict(false)">Keep chat</button>
-        <button type="button" class="btn btn-sm btn-outline-danger ms-1" id="rl-keep-limit" onclick="resolveRateLimitConflict(true)">Use the deprecated limit as chat</button>
+        <button type="button" class="btn btn-sm btn-outline-danger ms-1" id="rl-keep-limit" onclick="resolveRateLimitConflict(true)"${isBlank(r.limit) ? ' disabled' : ''}>Use the deprecated limit as chat</button>
       </div>
     </div>` : '';
   $('cfg-body').innerHTML = card('Rate Limiting', `${conflict}
@@ -725,21 +725,36 @@ function checkRateLimit(id) {
   $(`${id}-err`).textContent = ok ? '' : 'Enter a rate such as 30 per minute, 500/hour or 10 per second.';
 }
 // A deprecated `limit` without `chat` becomes `chat`.
+// Runs on load only. Key presence, not value, decides, as in the server's
+// rate_limiting_config_errors: a bare `chat:` beside `limit` is still a conflict.
 function migrateLoneRateLimit(rl) {
-  if (rl && typeof rl === 'object' && 'limit' in rl && rl.chat == null) {
+  if (rl && typeof rl === 'object' && 'limit' in rl && !('chat' in rl)) {
     rl.chat = rl.limit;
     delete rl.limit;
   }
 }
-// Both `chat` and the deprecated `limit`: validate_config_structure rejects it.
+// An unresolved chat/limit conflict: after load, `limit` survives only beside
+// `chat`, and only resolveRateLimitConflict removes it. Editing or blanking the
+// Chat field never resolves it, so no save can drop the chosen cap.
 function rateLimitConflict(rl) {
-  return !!rl && typeof rl === 'object' && rl.chat != null && rl.limit != null;
+  return !!rl && typeof rl === 'object' && 'limit' in rl;
 }
+const isBlank = v => v == null || String(v).trim() === '';
+const shown = v => isBlank(v) ? 'empty' : String(v);
 // Settle a chat/limit conflict in the editor: keep `chat`, or move `limit` into it.
+// Settle a chat/limit conflict: keep the Chat field's value, or take the deprecated
+// limit's. Refuses to settle on an empty value, which would mean the 30 per minute
+// default rather than either configured cap.
 function resolveRateLimitConflict(useLimit) {
   collectRateLimiting();
   const rl = state.data.rate_limiting;
-  if (useLimit) rl.chat = rl.limit;
+  const chosen = useLimit ? rl.limit : rl.chat;
+  if (isBlank(chosen)) {
+    showToast(useLimit ? 'Rate Limiting: the deprecated limit is empty; keep chat instead.'
+                       : 'Rate Limiting: enter a Chat limit first, or use the deprecated limit.', 'danger');
+    return;
+  }
+  rl.chat = String(chosen).trim();
   delete rl.limit;
   renderRateLimiting();
 }
@@ -762,8 +777,6 @@ function collectRateLimiting() {
     audio: val('rl-audio').trim() || undefined,
     storage_url: val('rl-store') || undefined,
   };
-  // Clearing Chat beside a deprecated limit leaves the limit alone: save it as chat.
-  migrateLoneRateLimit(state.data.rate_limiting);
 }
 
 // ── Admins ─────────────────────────────────────────────────────────────────
