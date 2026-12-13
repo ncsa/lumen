@@ -568,6 +568,10 @@ def create_app():
         app.logger.warning(
             "rate_limiting.storage_url requires a restart to take effect; it is not hot-reloaded."
         )
+    if app.config["SCHEDULING"].store.url:
+        app.logger.warning(
+            "scheduling.store.url requires a restart to take effect; it is not hot-reloaded."
+        )
 
     if app.config["DEV_USER"]:
         if app.config["SESSION_COOKIE_SECURE"]:

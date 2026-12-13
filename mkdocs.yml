@@ -67,6 +67,7 @@ nav:
       - Users & Access Control: admin/config-users.md
       - Configuring Projects: admin/config-projects.md
       - Configuring Models: admin/config-models.md
+      - Request Scheduling: admin/config-scheduling.md
       - Operator Commands: admin/commands.md
   - Developer Reference:
       - Architecture: architecture.md

@@ -50,6 +50,7 @@
       {"slug": "admin/config/users",    "title": "Users & Access Control",      "filename": "config-users.md"},
       {"slug": "admin/config/projects",  "title": "Configuring Projects",         "filename": "config-projects.md"},
       {"slug": "admin/config/models",   "title": "Configuring Models",          "filename": "config-models.md"},
+      {"slug": "admin/config/scheduling", "title": "Request Scheduling",      "filename": "config-scheduling.md"},
       {"slug": "admin/commands",        "title": "Operator Commands",           "filename": "commands.md"}
     ]
   }
