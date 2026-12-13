@@ -143,7 +143,7 @@ Keys requested through a CLI or web app via [OAuth](./oauth-clients.md) show tha
 
 ### Changing a Key's Expiry
 
-Click **Edit expiry** on any active key, including keys requested through OAuth, to give it a new lifetime.
+Click **Edit expiry** on any active key, including keys requested through OAuth, to give it a new lifetime. Changing the expiry of an admin or monitoring key needs admin mode, like creating or rotating one.
 
 1. Choose a new lifetime in **Expires after**. The choices follow the same limits as when the key was created ([Key Expiry](#key-expiry), and [Key Types](#key-types) for admin and monitoring keys), checked when you save.
 2. Click **Save**. The **Expires** column shows the new expiry.
