@@ -2,7 +2,11 @@
 import httpx2
 import openai
 
-from lumen.services.llm import describe_connection_error
+from lumen.services.llm import (
+    connection_error_may_hold_credentials,
+    describe_connection_error,
+    redact_url,
+)
 
 _REQUEST = httpx2.Request("POST", "http://unresolvable.invalid/v1/chat/completions")
 _DNS_FAILURE = "[Errno -2] Name or service not known"
@@ -59,3 +63,53 @@ def test_a_cause_cycle_terminates():
     a.__cause__ = b
     b.__cause__ = a
     assert describe_connection_error(a) == "b"
+
+
+_SENTINEL = "SENTINEL-api-key-7f3a"
+
+
+def _illegal_header_chain():
+    """The chain the SDK raises for an API key h11 refuses to send."""
+    header_error = f"Illegal header value b'Bearer {_SENTINEL} '"
+    try:
+        try:
+            raise ValueError(header_error)
+        except ValueError as root:
+            raise httpx2.LocalProtocolError(header_error) from root
+    except httpx2.LocalProtocolError as middle:
+        return _chained(middle)
+
+
+def test_illegal_header_value_never_quotes_the_key():
+    exc = _illegal_header_chain()
+    assert connection_error_may_hold_credentials(exc)
+    description = describe_connection_error(exc)
+    assert _SENTINEL not in description
+    assert description == "invalid request header (check the endpoint's API key)"
+
+
+def test_dns_failure_is_not_treated_as_holding_credentials():
+    exc = _chained(httpx2.ConnectError(_DNS_FAILURE))
+    assert not connection_error_may_hold_credentials(exc)
+
+
+def test_header_text_alone_marks_the_chain_sensitive():
+    exc = _chained(RuntimeError("bad header: Authorization"))
+    assert connection_error_may_hold_credentials(exc)
+
+
+def test_redact_url_strips_credentials_and_query_values():
+    url = f"https://user:{_SENTINEL}@llm.example.org:8443/v1?api-key={_SENTINEL}&x=#frag"
+    assert redact_url(url) == "https://llm.example.org:8443/v1?api-key=***&x=***"
+
+
+def test_redact_url_keeps_a_plain_url():
+    assert redact_url("http://localhost:9999/v1") == "http://localhost:9999/v1"
+
+
+def test_redact_url_keeps_ipv6_brackets():
+    assert redact_url("http://[::1]:8000/v1") == "http://[::1]:8000/v1"
+
+
+def test_redact_url_unparseable():
+    assert redact_url("http://host:notaport/v1") == "<unparseable url>"

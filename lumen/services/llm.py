@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from http import HTTPStatus
 from typing import NamedTuple, Optional
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 import openai
 from flask import current_app, has_request_context, request
@@ -114,6 +115,31 @@ def observe_rejection_quietly(reason: str, source: str, model: str = "") -> None
         pass
 
 
+def _exception_chain(exc: BaseException):
+    """``exc`` and every exception it was raised from or during, outermost first."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        yield exc
+        exc = exc.__cause__ or exc.__context__
+
+
+def connection_error_may_hold_credentials(exc: BaseException) -> bool:
+    """True when a connection failure's chain may quote the request headers.
+
+    An API key the HTTP stack refuses to send (a trailing space or newline in
+    the configured key) fails as ``LocalProtocolError: Illegal header value
+    b'Bearer <key>'`` in h11, httpcore and httpx alike, and the openai client
+    wraps that in ``APIConnectionError``. Such a chain must not reach a log,
+    not even as a DEBUG traceback. Matched on the class name and the word
+    "header" so a renamed transport package cannot reopen the leak.
+    """
+    return any(
+        type(e).__name__ == "LocalProtocolError" or "header" in str(e).lower()
+        for e in _exception_chain(exc)
+    )
+
+
 def describe_connection_error(exc: BaseException) -> str:
     """One-line cause of an upstream connection failure, for a short log line.
 
@@ -122,10 +148,14 @@ def describe_connection_error(exc: BaseException) -> str:
     refused``) sits at the bottom of its ``__cause__`` chain, under the httpx
     and httpcore wrappers. Follow that chain to the innermost exception and
     return its message. A timeout says ``timed out``; an exception with no
-    cause returns its own message. Pure: no logging, no I/O.
+    cause returns its own message. A chain that may quote the request headers
+    (see ``connection_error_may_hold_credentials``) gets a fixed description
+    instead, so the API key never reaches the log. Pure: no logging, no I/O.
     """
     if isinstance(exc, openai.APITimeoutError):
         return "timed out"
+    if connection_error_may_hold_credentials(exc):
+        return "invalid request header (check the endpoint's API key)"
     inner = exc
     seen = {id(inner)}
     while inner.__cause__ is not None and id(inner.__cause__) not in seen:
@@ -134,6 +164,25 @@ def describe_connection_error(exc: BaseException) -> str:
     # Some transport errors carry no message (str() == ""); the class name is
     # still better than an empty log field.
     return str(inner) or type(inner).__name__
+
+
+def redact_url(url: str) -> str:
+    """``url`` safe to log: no user:password, every query value masked.
+
+    Endpoint URLs come from config and may carry credentials
+    (``https://user:token@host/v1``, ``?api-key=...``).
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        port = parts.port
+    except ValueError:
+        return "<unparseable url>"
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = f"{host}:{port}" if port is not None else host
+    query = "&".join(f"{key}=***" for key, _ in parse_qsl(parts.query, keep_blank_values=True))
+    return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
 
 
 def upstream_call_bounds(*, streaming: bool):

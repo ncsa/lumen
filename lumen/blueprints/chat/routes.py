@@ -26,10 +26,12 @@ from lumen.services.llm import (
     _bump,
     bulk_model_access_info,
     check_coin_budget,
+    connection_error_may_hold_credentials,
     describe_connection_error,
     get_pool_limit,
     model_notices,
     observe_rejection_quietly,
+    redact_url,
     send_message_stream,
     stream_target,
 )
@@ -407,13 +409,17 @@ def chat_stream():
             # timeout). That is an operational state, not a bug: one WARNING
             # line naming the endpoint and the root cause, not the chained
             # httpcore -> httpx -> openai traceback. The full chain stays
-            # available at DEBUG. APITimeoutError is a subclass, so it lands
-            # here too.
+            # available at DEBUG, unless it may quote the request headers
+            # (the API key). APITimeoutError is a subclass, so it lands here
+            # too.
             logger.warning(
                 "chat_stream: endpoint unreachable (model=%s, endpoint=%s %s, entity=%s): %s",
-                model, resolved.endpoint_id, resolved.url, entity_id, describe_connection_error(exc),
+                model, resolved.endpoint_id, redact_url(resolved.url), entity_id, describe_connection_error(exc),
             )
-            logger.debug("chat_stream: endpoint unreachable, full chain", exc_info=True)
+            if connection_error_may_hold_credentials(exc):
+                logger.debug("chat_stream: endpoint unreachable, traceback withheld: it may contain the API key")
+            else:
+                logger.debug("chat_stream: endpoint unreachable, full chain", exc_info=True)
             yield f"data: {json.dumps({'error': _ENDPOINT_UNREACHABLE_MESSAGE})}\n\n"
         except Exception:
             # Any half-done DB work was already rolled back when its app
