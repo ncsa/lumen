@@ -1970,3 +1970,109 @@ def test_help_lists_project(home, lumen_server):
     r = run_script(home, args=["--help"])
     assert r.returncode == 0
     assert b"-p, --project PROJECT" in r.stdout
+
+
+def bearers(server):
+    return [a.removeprefix("Bearer ") for a in server.auths]
+
+
+def test_project_runs_with_inherited_personal_key_use_the_project_key(home, lumen_server):
+    """The calling shell keeps its personal key exported; every --project run
+    must still send the saved project key, not the inherited one."""
+    port = lumen_server.server_address[1]
+    env = {"LUMEN_API_KEY": "sk_personal_env_00"}
+    lumen_server.token_queue = [grant()]
+    for _ in range(2):
+        r = run_script(home, port, args=["--project", "mine"], env_extra=env)
+        assert r.returncode == 0, r.stderr
+    assert lumen_server.hits["/oauth/device_authorization"] == 1
+    assert bearers(lumen_server) == [TEST_KEY, TEST_KEY]
+    assert not (home / ".config" / "lumen" / ".keys.lock").exists()
+
+
+def test_personal_runs_with_inherited_project_key_use_the_personal_key(home, lumen_server):
+    """The reverse switch: the shell still exports the project key after a
+    personal login, and later personal runs must not send it."""
+    port = lumen_server.server_address[1]
+    keys = keys_json(home)
+    keys.parent.mkdir(parents=True)
+    keys.write_text(json.dumps({host_key(port): "sk_project_key_000"}))
+    key_projects(home).write_text(json.dumps({host_key(port): "mine"}))
+    env = {"LUMEN_API_KEY": "sk_project_key_000"}
+    lumen_server.token_queue = [grant()]
+    for _ in range(2):
+        r = run_script(home, port, env_extra=env)
+        assert r.returncode == 0, r.stderr
+    assert lumen_server.hits["/oauth/device_authorization"] == 1
+    assert "project" not in lumen_server.auth_forms[0]
+    assert bearers(lumen_server) == [TEST_KEY, TEST_KEY]
+    # Back to the project: the saved key is personal now, so a new login runs.
+    lumen_server.token_queue = [grant("sk_project_key_111")]
+    r = run_script(home, port, args=["--project", "mine"], env_extra=env)
+    assert r.returncode == 0, r.stderr
+    assert lumen_server.hits["/oauth/device_authorization"] == 2
+    assert bearers(lumen_server)[-1] == "sk_project_key_111"
+
+
+def test_project_names_differing_by_trailing_newline_are_distinct(home, lumen_server):
+    port = lumen_server.server_address[1]
+    lumen_server.token_queue = [grant(), grant("sk_second_key_0000")]
+    for project in ("x\n", "x"):
+        r = run_script(home, port, args=["--no-opencode", "--project", project])
+        assert r.returncode == 0, r.stderr
+    assert [f["project"] for f in lumen_server.auth_forms] == [["x\n"], ["x"]]
+    assert json.loads(key_projects(home).read_text()) == {host_key(port): "x"}
+
+
+@pytest.mark.parametrize("content", ['{"127.0.0.1:1": "a"', "[]", '{"h": 1}', ""])
+@pytest.mark.parametrize("args", [[], ["--project", "mine"], ["--relogin"]])
+def test_invalid_key_projects_stops_before_any_request(home, lumen_server, content, args):
+    port = lumen_server.server_address[1]
+    store_test_key(home, port)
+    key_projects(home).write_text(content)
+    r = run_script(home, port, args=args)
+    assert r.returncode != 0
+    assert b"cannot read" in r.stderr and b"key_projects.json" in r.stderr
+    assert lumen_server.hits == {}
+    assert json.loads(keys_json(home).read_text()) == {host_key(port): "sk_stored_key_000"}
+    assert not (home / ".config" / "lumen" / ".keys.lock").exists()
+
+
+def test_failed_record_write_saves_neither_file(home, lumen_server, tmp_path):
+    """If key_projects.json cannot be written, keys.json keeps the old key, so
+    the next personal run does not send the new project key."""
+    port = lumen_server.server_address[1]
+    store_test_key(home, port)
+    key_projects(home).write_text("{}")
+    real_jq = shutil.which("jq")
+    bindir = tmp_path / "jqbin"
+    bindir.mkdir()
+    (bindir / "jq").write_text(
+        "#!/bin/sh\n"
+        'case "$*" in *key_projects.json*) case "$*" in *\'$v\'*) exit 5 ;; esac ;; esac\n'
+        f'exec {real_jq} "$@"\n')
+    (bindir / "jq").chmod(0o755)
+    lumen_server.token_queue = [grant()]
+    r = run_script(home, port, args=["--project", "mine"],
+                   env_extra={"PATH": f"{bindir}:{NO_SLEEP_BIN}:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin"})
+    assert r.returncode != 0
+    assert b"the new key was not saved" in r.stderr
+    assert TEST_KEY.encode() not in r.stderr
+    assert json.loads(keys_json(home).read_text()) == {host_key(port): "sk_stored_key_000"}
+    assert json.loads(key_projects(home).read_text()) == {}
+    lumen_dir = home / ".config" / "lumen"
+    assert not list(lumen_dir.glob(".keys.tmp.*"))
+    assert not (lumen_dir / ".keys.lock").exists()
+    r = run_script(home, port)
+    assert r.returncode == 0, r.stderr
+    assert bearers(lumen_server) == ["sk_stored_key_000"]
+
+
+def test_held_lock_stops_run(home, lumen_server):
+    port = lumen_server.server_address[1]
+    store_test_key(home, port)
+    (home / ".config" / "lumen" / ".keys.lock").mkdir()
+    r = run_script(home, port, args=["--project", "mine"])
+    assert r.returncode != 0
+    assert b".keys.lock is held by another lumen.sh run" in r.stderr
+    assert lumen_server.hits == {}

@@ -254,26 +254,77 @@ derive_server_vars() {
   KEY_PROJECTS_JSON="$LDIR/key_projects.json"
 }
 
-# Prints the project recorded for HOST's key in key_projects.json; empty for
-# a personal key and for a key with no record (an older install or a
-# hand-exported $LUMEN_API_KEY), which counts as personal.
-recorded_project() {
-  [[ -f "$KEY_PROJECTS_JSON" ]] || return 0
-  jq -r --arg h "$HOST" '.[$h] // "" | strings' "$KEY_PROJECTS_JSON" 2>/dev/null || true
+# keys.json and key_projects.json are a pair: the project recorded for a
+# host belongs to the key saved for that host. Both are read and written
+# under one lock (a directory, so taking it is atomic), so no run sees one
+# file updated without the other.
+KEYS_LOCK_HELD=0
+lock_keys() {
+  local i
+  for (( i = 0; i < 100; i++ )); do
+    if mkdir "$LDIR/.keys.lock" 2>/dev/null; then
+      KEYS_LOCK_HELD=1
+      trap 'unlock_keys; exit 1' INT TERM HUP
+      return 0
+    fi
+    sleep 0.1
+  done
+  die "$LDIR/.keys.lock is held by another lumen.sh run; remove it if no other run is active"
+}
+unlock_keys() {
+  [[ $KEYS_LOCK_HELD -eq 0 ]] || rmdir "$LDIR/.keys.lock" 2>/dev/null || true
+  KEYS_LOCK_HELD=0
+  trap - INT TERM HUP
+}
+# Unlocks before dying, so a failed run never leaves the lock behind.
+die_unlocked() { unlock_keys; die "$@"; }
+
+# Snapshots the pair for HOST: SAVED_KEY (keys.json's entry, as stored) and
+# RECORD, which is "none" when key_projects.json has no entry for HOST (an
+# older install), "match" when the entry is exactly $PROJECT, else "other".
+# The comparison runs in jq on the raw strings. A key_projects.json that is
+# not an object of strings stops the run: guessing could send a project key
+# where a personal one is meant.
+read_key_records() {
+  SAVED_KEY=""
+  RECORD=none
+  [[ -d "$LDIR" ]] || return 0
+  lock_keys
+  if [[ -f "$KEYS_JSON" ]]; then
+    SAVED_KEY=$(jq -r --arg h "$HOST" '.[$h] // empty' "$KEYS_JSON" 2>/dev/null || true)
+  fi
+  if [[ -e "$KEY_PROJECTS_JSON" ]]; then
+    RECORD=$(jq -r --arg h "$HOST" --arg p "$PROJECT" '
+      if type == "object" and all(.[]; type == "string")
+      then (if has($h) | not then "none" elif .[$h] == $p then "match" else "other" end)
+      else error("invalid") end' "$KEY_PROJECTS_JSON" 2>/dev/null) || RECORD=""
+    # An empty file gives jq no input, so no output and no error.
+    case "$RECORD" in
+      none|match|other) : ;;
+      *) die_unlocked "cannot read $KEY_PROJECTS_JSON; fix it, or remove it together with $KEYS_JSON to log in again" ;;
+    esac
+  fi
+  unlock_keys
 }
 
-# Sets key $2 to string $3 in the JSON object file $1 (created if missing),
-# atomically and owner-only.
-json_file_set() {
-  local tmp
-  tmp=$(mktemp "$LDIR/.keys.tmp.XXXXXX")
-  if [[ -f "$1" ]]; then
-    jq --arg h "$2" --arg v "$3" '.[$h] = $v' "$1" > "$tmp"
+# Whether key $1 may be reused for $PROJECT. Without a record for the host
+# every key counts as personal. With one, it only describes the saved key:
+# an inherited or embedded key that differs from it is never reused.
+key_reusable() {
+  if [[ $RECORD == none ]]; then
+    [[ -z "$PROJECT" ]]
   else
-    printf '{}\n' | jq --arg h "$2" --arg v "$3" '.[$h] = $v' > "$tmp"
+    [[ $RECORD == match && "$1" == "$SAVED_KEY" ]]
   fi
-  chmod 600 "$tmp"
-  mv "$tmp" "$1"
+}
+
+# Prints JSON object file $1 (or {} if missing) with key $2 set to string $3.
+json_with() {
+  if [[ -f "$1" ]]; then
+    jq --arg h "$2" --arg v "$3" 'if type == "object" then .[$h] = $v else error("not an object") end' "$1"
+  else
+    printf '{}\n' | jq --arg h "$2" --arg v "$3" '.[$h] = $v'
+  fi
 }
 
 # POSTs form-encoded fields; sets RESP_BODY (body) and RESP_CODE (http code).
@@ -298,10 +349,25 @@ store_key() {
   # was embedded in the opencode config and that the server just accepted.
   mkdir -p "$LDIR"
   chmod 700 "$LDIR"
-  json_file_set "$KEYS_JSON" "$HOST" "$1"
-  # The project the key was issued for ("" for a personal key), kept apart
-  # so keys.json stays {host: key}.
-  json_file_set "$KEY_PROJECTS_JSON" "$HOST" "$PROJECT"
+  # The project the key was issued for ("" for a personal key) goes to
+  # key_projects.json, so keys.json stays {host: key}. Both files are staged
+  # first and only replaced once both are ready; the two renames run under
+  # the lock with signals deferred, so the pair never goes out of step.
+  lock_keys
+  local kt pt stopped=0
+  kt=$(mktemp "$LDIR/.keys.tmp.XXXXXX")
+  pt=$(mktemp "$LDIR/.keys.tmp.XXXXXX")
+  chmod 600 "$kt" "$pt"
+  if ! json_with "$KEYS_JSON" "$HOST" "$1" > "$kt" 2>/dev/null \
+      || ! json_with "$KEY_PROJECTS_JSON" "$HOST" "$PROJECT" > "$pt" 2>/dev/null; then
+    rm -f "$kt" "$pt"
+    die_unlocked "cannot update $KEYS_JSON and $KEY_PROJECTS_JSON, so the new key was not saved; fix them and run lumen.sh --relogin"
+  fi
+  trap 'stopped=1' INT TERM HUP
+  mv "$kt" "$KEYS_JSON"
+  mv "$pt" "$KEY_PROJECTS_JSON"
+  unlock_keys
+  [[ $stopped -eq 0 ]] || exit 1
   record_login "$1" "$SERVER"
 }
 
@@ -557,36 +623,27 @@ resolve_key() {
   want=$(strip_v1 "${LUMEN_BASE_URL:-$DEFAULT_SERVER}")
   KEY_SOURCE=""
   # A stored, inherited or embedded key is reused only when it was issued for
-  # the requested project ("" means personal); the comparison is on the
-  # string as given.
-  local reuse=1 recorded
-  recorded=$(recorded_project)
-  if [[ $RELOGIN -eq 1 ]]; then
-    reuse=0
-  elif [[ "$recorded" != "$PROJECT" ]]; then
-    reuse=0
-    if [[ -n "$PROJECT" ]]; then
-      echo "No key for project $(sanitize "$PROJECT") is stored for $HOST; requesting one." >&2
-    else
-      echo "The key stored for $HOST is for project $(sanitize "$recorded"); requesting a personal key." >&2
-    fi
-  fi
-  if [[ $reuse -eq 1 && -n "${LUMEN_API_KEY:-}" \
+  # the requested project ("" means personal); see key_reusable.
+  local skipped=0
+  read_key_records
+  if [[ $RELOGIN -eq 0 && -n "${LUMEN_API_KEY:-}" \
         && "$want" == "$SERVER" ]]; then
-    if [[ "$LUMEN_API_KEY" =~ $KEY_RE ]]; then
+    if [[ ! "$LUMEN_API_KEY" =~ $KEY_RE ]]; then
+      echo "warning: ignoring malformed LUMEN_API_KEY (unset it or run lumen.sh --relogin)" >&2
+    elif key_reusable "$LUMEN_API_KEY"; then
       KEY_SOURCE="env"
     else
-      echo "warning: ignoring malformed LUMEN_API_KEY (unset it or run lumen.sh --relogin)" >&2
+      skipped=1
     fi
   fi
-  if [[ -z "$KEY_SOURCE" && $reuse -eq 1 && -f "$KEYS_JSON" ]]; then
-    local k
-    k=$(jq -r --arg h "$HOST" '.[$h] // empty' "$KEYS_JSON" 2>/dev/null || true)
-    if [[ "$k" =~ $KEY_RE ]]; then
-      export LUMEN_API_KEY="$k"
+  if [[ -z "$KEY_SOURCE" && $RELOGIN -eq 0 && -n "$SAVED_KEY" ]]; then
+    if [[ ! "$SAVED_KEY" =~ $KEY_RE ]]; then
+      echo "warning: ignoring malformed key for $HOST in $KEYS_JSON (run lumen.sh --relogin to replace it)" >&2
+    elif key_reusable "$SAVED_KEY"; then
+      export LUMEN_API_KEY="$SAVED_KEY"
       KEY_SOURCE=keys
     else
-      [[ -z "$k" ]] || echo "warning: ignoring malformed key for $HOST in $KEYS_JSON (run lumen.sh --relogin to replace it)" >&2
+      skipped=1
     fi
   fi
   # The embedded key and the config's baseURL are a pair: the key only
@@ -601,10 +658,20 @@ resolve_key() {
     fi
     return 0
   fi
-  if [[ $reuse -eq 1 && -n "$embedded" ]]; then
-    export LUMEN_API_KEY="$embedded"
-    KEY_SOURCE=config
-    return 0
+  if [[ $RELOGIN -eq 0 && -n "$embedded" ]]; then
+    if key_reusable "$embedded"; then
+      export LUMEN_API_KEY="$embedded"
+      KEY_SOURCE=config
+      return 0
+    fi
+    skipped=1
+  fi
+  if [[ $skipped -eq 1 ]]; then
+    if [[ -n "$PROJECT" ]]; then
+      echo "No key for project $(sanitize "$PROJECT") is stored for $HOST; requesting one." >&2
+    else
+      echo "No personal key is stored for $HOST; requesting one." >&2
+    fi
   fi
   device_login
   KEY_SOURCE=login
