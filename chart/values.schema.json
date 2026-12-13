@@ -166,6 +166,41 @@
             }
           }
         },
+        "scheduling": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "store": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "url": { "type": "string", "pattern": "^(rediss?://.*)?$" }
+              }
+            },
+            "defaults": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "maxInflight": { "type": "integer", "minimum": 1 },
+                "maxQueue": { "type": "integer", "minimum": 0 },
+                "maxWait": { "type": "number", "exclusiveMinimum": 0 },
+                "affinityTtl": { "type": "number", "minimum": 0 },
+                "affinityGrace": { "type": "number", "minimum": 0 }
+              }
+            },
+            "priority": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "default": { "type": "number" },
+                "maxAdvantage": { "type": "number", "minimum": 0 },
+                "usageHalfLife": { "type": "number", "exclusiveMinimum": 0 },
+                "usageWeight": { "type": "number", "minimum": 0 }
+              }
+            }
+          }
+        },
         "extraConfig": { "type": "string" }
       }
     },

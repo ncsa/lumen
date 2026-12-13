@@ -50,6 +50,32 @@ services:
       timeout: 5s
       retries: 5
 
+  # shared state for rate limiting and the request scheduling store. Lumen only
+  # uses it when lumen/config.yaml points at it:
+  #   rate_limiting:
+  #     storage_url: redis://redis:6379/0
+  #   scheduling:
+  #     store:
+  #       url: redis://redis:6379/0
+  # Both can use this one container; their keys do not collide. scheduling.store.url
+  # is optional: unset, the scheduling store reuses rate_limiting.storage_url, so
+  # this container is the scheduling store either way. Set it to a different server
+  # or database (e.g. redis://redis:6379/1) only to keep scheduling apart.
+  # With both unset Lumen ignores this container (and logs that scheduling has no
+  # store; set scheduling.enabled: false to silence it). lumen does not depend on
+  # it: Lumen starts, and keeps serving, without Redis.
+  # Valkey (valkey/valkey) and Dragonfly work as drop-in replacements. Redis 7.4+
+  # is licensed RSALv2/SSPLv1 (Redis 8 adds AGPLv3).
+  redis:
+    image: redis:7.4-alpine
+    container_name: redis
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   # one-shot upgrade: applies every migration and backfills missing aggregate months,
   # then exits. lumen does not migrate on start and waits for this to finish.
   lumen-upgrade:

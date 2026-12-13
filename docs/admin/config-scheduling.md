@@ -60,6 +60,13 @@ Scheduling keeps its shared state (queues, in-flight counts, recent usage and se
 - **Health check.** Each Lumen process pings the scheduling store every 15 seconds.
 - **Keys.** Every key starts with `lumen:sched:`. There is no per-deployment prefix, so two deployments that share one Redis database merge their queues and in-flight counts: give each deployment its own database (`/0`, `/1`, …) or its own server.
 
+### Running the store
+
+Any Redis-compatible server works: Redis, or the drop-in replacements Valkey and Dragonfly. If licensing matters to you, note that Redis 7.4 and later is licensed RSALv2/SSPLv1, and Redis 8 adds AGPLv3.
+
+- **Helm chart.** `config.scheduling` in the chart's values renders this block, with `enabled: true` by default. Leave `config.scheduling.store.url` empty to reuse the chart's bundled Redis (`redis.enabled`) or external `redis.url`. A deployment with no Redis at all logs the "no store configured" ERROR once per pod; set `config.scheduling.enabled: false` to silence it. See the chart's README.
+- **docker-compose.** `docker-compose.yml.example` has a `redis` service (`redis:7.4-alpine`). Lumen does not depend on it and starts without it. To use it, set `rate_limiting.storage_url` (and, optionally, `scheduling.store.url`) to `redis://redis:6379/0` in `lumen/config.yaml`. With both unset, Lumen ignores the container.
+
 ### Log lines
 
 Each line is logged once per change of state, not on every request or check:

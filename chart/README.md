@@ -119,6 +119,29 @@ redis:
   url: "redis://:password@my-redis.example.com:6379/0"
 ```
 
+### Scheduling store
+
+Request scheduling (per-endpoint in-flight limits, per-model queues and priority) keeps its shared state in a Redis-compatible store, so every pod sees the same queues and counts. `config.scheduling` renders the `scheduling:` block of `config.yaml`; see [Request Scheduling](../docs/admin/config-scheduling.md) for every key.
+
+- **Which store.** Leave `config.scheduling.store.url` empty to reuse the bundled or external Redis above (`rate_limiting.storage_url`). Set it to use a separate `redis://` or `rediss://` server or database. Changing it needs a pod restart.
+- **Effect today.** With Redis present the app connects to the store and reports `lumen_scheduling_store_up`, but queuing and limits take effect only in a later release.
+- **No Redis.** `enabled: true` is the default, so a deployment without any Redis logs one ERROR line per pod saying scheduling has no store. Set `enabled: false` to silence it.
+- **Shared Redis.** Every key starts with `lumen:sched:`. Two releases that share one Redis database merge their queues, so give each its own database (`/0`, `/1`, …) or server.
+- **Alternatives.** Valkey and Dragonfly work as drop-in replacements for Redis. Redis 7.4+ (the bundled `redis:7.4-alpine`) is licensed RSALv2/SSPLv1, and Redis 8 adds AGPLv3.
+
+```yaml
+redis:
+  enabled: true
+config:
+  scheduling:
+    enabled: true
+    store:
+      url: ""            # empty = reuse redis above
+    defaults:
+      maxInflight: 16
+      maxQueue: 200
+```
+
 ### Ingress
 
 **Standard Kubernetes Ingress:**
@@ -210,6 +233,12 @@ models:
 | `config.stats.foldInterval` | `60` | Seconds between passes of the job that folds `request_logs` into the usage totals |
 | `config.stats.foldLag` | `300` | Seconds the fold window ends behind now; usage totals lag real time by about `foldLag + foldInterval` |
 | `config.api.keys.ttl` | `"0"` | Maximum and default API key lifetime: `0` (never expire) or e.g. `12h`, `30d`, `8w`; expired keys are revoked |
+| `config.scheduling.enabled` | `true` | Request scheduling on or off; reloads without a restart. With no Redis at all each pod logs one ERROR line; set `false` to silence it |
+| `config.scheduling.store.url` | `""` | `redis://` or `rediss://` URL of the scheduling store; empty reuses the bundled or external Redis. Needs a restart |
+| `config.scheduling.defaults.maxInflight` / `maxQueue` / `maxWait` | `16` / `200` / `120` | Requests at once per endpoint (≥ 1), requests queued per model (≥ 0), seconds in the queue before a 429 (> 0) |
+| `config.scheduling.defaults.affinityTtl` / `affinityGrace` | `300` / `2` | Seconds a session prefers its last endpoint, seconds to wait for it (both ≥ 0; 0 = off) |
+| `config.scheduling.priority.default` / `maxAdvantage` | `0` / `60` | Default priority; clamp on the effective priority in seconds (≥ 0; 0 = strict FIFO) |
+| `config.scheduling.priority.usageHalfLife` / `usageWeight` | `1800` / `5` | Half-life in seconds of a key's recent usage (> 0); weight of the usage penalty (≥ 0) |
 | `oauth2.serverMetadataUrl` | CILogon OIDC URL | OIDC provider metadata URL |
 | `existingSecret` | `""` | Name of pre-existing Secret with credentials |
 | `postgresql.enabled` | `true` | Deploy bundled PostgreSQL |
