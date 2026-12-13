@@ -96,6 +96,9 @@ def test_clamp_key_expiry_on_postgres(pg_migrated_isolated):
     migrate_db(url, "upgrade", "head")
     now = utcnow()
     with engine.begin() as conn:
+        # The clamp covers every key in the table: drop the keys the migration test above
+        # seeded (its live Never key would be shortened too) so the counts below are this test's own.
+        conn.execute(text("DELETE FROM api_keys"))
         entity_id = conn.execute(text(
             "INSERT INTO entities (entity_type, name, initials, active) "
             "VALUES ('user', 'clamp', 'CL', true) RETURNING id"
