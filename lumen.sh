@@ -9,7 +9,8 @@ RC_BLOCK_END="# <<< lumen <<<"
 
 usage() {
   cat <<'EOF'
-usage: lumen.sh [-s SERVER] [-k|--keyname NAME] [--author LABEL]
+usage: lumen.sh [-s SERVER] [-k|--keyname NAME] [-p|--project PROJECT]
+                [--author LABEL]
                 [--client-id ID] [--ttl DURATION] [--opencode | --no-opencode]
                 [--copilot | --no-copilot] [--shell | --no-shell] [--embed-key]
                 [--relogin] [--aliases | --no-aliases] [-h|--help]
@@ -17,6 +18,13 @@ usage: lumen.sh [-s SERVER] [-k|--keyname NAME] [--author LABEL]
   -s, --server URL     Lumen base URL (default: $LUMEN_BASE_URL or
                        https://lumen.ncsa.illinois.edu)
   -k, --keyname NAME   Name for the requested API key (default: opencode)
+  -p, --project PROJECT
+                       Request a key for a project (its UUID or exact name)
+                       instead of a personal key. The approving account must
+                       be a member of the project. A stored key is reused
+                       only if it was issued for the same project (or, without
+                       --project, as a personal key); otherwise a new key is
+                       requested
       --author LABEL   Label stored with the request (default: $USER)
       --client-id ID   client_id sent to Lumen (default: lumen-cli)
       --ttl DURATION   Ask for a key that expires after DURATION: 0 (never)
@@ -85,6 +93,7 @@ KEYNAME="opencode"
 AUTHOR="${USER:-$(id -un)}"
 CLIENT_ID="lumen-cli"
 TTL=""
+PROJECT=""
 # Prints the value of key $1 in the [lumen] section of config.ini, or nothing.
 ini_get() {
   local ini="${LUMEN_CONFIG_DIR:-"${HOME:-}/.config/lumen"}/config.ini"
@@ -125,6 +134,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -s|--server)   SERVER="${2:?missing value for $1}"; SERVER_EXPLICIT=1; shift 2 ;;
     -k|--keyname)  KEYNAME="${2:?missing value for $1}"; shift 2 ;;
+    -p|--project)  PROJECT="${2:?missing value for $1}"; shift 2 ;;
     --author)      AUTHOR="${2:?missing value for $1}"; shift 2 ;;
     --client-id)   CLIENT_ID="${2:?missing value for $1}"; shift 2 ;;
     --ttl)         TTL="${2:?missing value for $1}"; shift 2 ;;
@@ -241,6 +251,29 @@ derive_server_vars() {
   HOST="${HOST%%/*}"
   LDIR="${LUMEN_CONFIG_DIR:-"$HOME/.config/lumen"}"
   KEYS_JSON="$LDIR/keys.json"
+  KEY_PROJECTS_JSON="$LDIR/key_projects.json"
+}
+
+# Prints the project recorded for HOST's key in key_projects.json; empty for
+# a personal key and for a key with no record (an older install or a
+# hand-exported $LUMEN_API_KEY), which counts as personal.
+recorded_project() {
+  [[ -f "$KEY_PROJECTS_JSON" ]] || return 0
+  jq -r --arg h "$HOST" '.[$h] // "" | strings' "$KEY_PROJECTS_JSON" 2>/dev/null || true
+}
+
+# Sets key $2 to string $3 in the JSON object file $1 (created if missing),
+# atomically and owner-only.
+json_file_set() {
+  local tmp
+  tmp=$(mktemp "$LDIR/.keys.tmp.XXXXXX")
+  if [[ -f "$1" ]]; then
+    jq --arg h "$2" --arg v "$3" '.[$h] = $v' "$1" > "$tmp"
+  else
+    printf '{}\n' | jq --arg h "$2" --arg v "$3" '.[$h] = $v' > "$tmp"
+  fi
+  chmod 600 "$tmp"
+  mv "$tmp" "$1"
 }
 
 # POSTs form-encoded fields; sets RESP_BODY (body) and RESP_CODE (http code).
@@ -265,15 +298,10 @@ store_key() {
   # was embedded in the opencode config and that the server just accepted.
   mkdir -p "$LDIR"
   chmod 700 "$LDIR"
-  local tmp
-  tmp=$(mktemp "$LDIR/.keys.tmp.XXXXXX")
-  if [[ -f "$KEYS_JSON" ]]; then
-    jq --arg h "$HOST" --arg k "$1" '.[$h] = $k' "$KEYS_JSON" > "$tmp"
-  else
-    printf '{}\n' | jq --arg h "$HOST" --arg k "$1" '.[$h] = $k' > "$tmp"
-  fi
-  chmod 600 "$tmp"
-  mv "$tmp" "$KEYS_JSON"
+  json_file_set "$KEYS_JSON" "$HOST" "$1"
+  # The project the key was issued for ("" for a personal key), kept apart
+  # so keys.json stays {host: key}.
+  json_file_set "$KEY_PROJECTS_JSON" "$HOST" "$PROJECT"
   record_login "$1" "$SERVER"
 }
 
@@ -436,6 +464,7 @@ device_login() {
   local interval expires_in deadline approved_by
   local -a fields=("client_id=$CLIENT_ID" "name=$KEYNAME" "author=$AUTHOR")
   [[ -z "$TTL_SECONDS" ]] || fields+=("ttl=$TTL_SECONDS")
+  [[ -z "$PROJECT" ]] || fields+=("project=$PROJECT")
   if ! http_post "$SERVER/oauth/device_authorization" "${fields[@]}"; then
     die "cannot reach $SERVER"
   fi
@@ -447,7 +476,11 @@ device_login() {
   user_code=$(sanitize "$(jq -r .user_code <<<"$RESP_BODY")")
   interval=$(positive_int "$(jq -r '.interval // 5' <<<"$RESP_BODY")" 5 "$MAX_INTERVAL")
   expires_in=$(positive_int "$(jq -r '.expires_in // 600' <<<"$RESP_BODY")" 600 "$MAX_EXPIRES_IN")
-  echo "To authorize '$KEYNAME' for $CLIENT_ID:"
+  if [[ -n "$PROJECT" ]]; then
+    echo "To authorize '$KEYNAME' for $CLIENT_ID for project $(sanitize "$PROJECT"):"
+  else
+    echo "To authorize '$KEYNAME' for $CLIENT_ID:"
+  fi
   echo "  1. open $(sanitize "$(jq -r .verification_uri <<<"$RESP_BODY")")"
   echo "  2. enter code $user_code"
   local vfull
@@ -494,7 +527,11 @@ device_login() {
         (( interval > MAX_INTERVAL )) && interval=$MAX_INTERVAL
         sleep "$interval"
         ;;
-      access_denied) die "authorization denied" ;;
+      access_denied)
+        local reason
+        reason=$(sanitize "$(jq -r '.error_description // empty | strings' <<<"$RESP_BODY" 2>/dev/null || true)")
+        die "authorization denied${reason:+: $reason}"
+        ;;
       expired_token) die "authorization expired" ;;
       invalid_grant) die "authorization request is no longer valid" ;;
       *)
@@ -519,7 +556,22 @@ resolve_key() {
   local want
   want=$(strip_v1 "${LUMEN_BASE_URL:-$DEFAULT_SERVER}")
   KEY_SOURCE=""
-  if [[ $RELOGIN -eq 0 && -n "${LUMEN_API_KEY:-}" \
+  # A stored, inherited or embedded key is reused only when it was issued for
+  # the requested project ("" means personal); the comparison is on the
+  # string as given.
+  local reuse=1 recorded
+  recorded=$(recorded_project)
+  if [[ $RELOGIN -eq 1 ]]; then
+    reuse=0
+  elif [[ "$recorded" != "$PROJECT" ]]; then
+    reuse=0
+    if [[ -n "$PROJECT" ]]; then
+      echo "No key for project $(sanitize "$PROJECT") is stored for $HOST; requesting one." >&2
+    else
+      echo "The key stored for $HOST is for project $(sanitize "$recorded"); requesting a personal key." >&2
+    fi
+  fi
+  if [[ $reuse -eq 1 && -n "${LUMEN_API_KEY:-}" \
         && "$want" == "$SERVER" ]]; then
     if [[ "$LUMEN_API_KEY" =~ $KEY_RE ]]; then
       KEY_SOURCE="env"
@@ -527,7 +579,7 @@ resolve_key() {
       echo "warning: ignoring malformed LUMEN_API_KEY (unset it or run lumen.sh --relogin)" >&2
     fi
   fi
-  if [[ -z "$KEY_SOURCE" && $RELOGIN -eq 0 && -f "$KEYS_JSON" ]]; then
+  if [[ -z "$KEY_SOURCE" && $reuse -eq 1 && -f "$KEYS_JSON" ]]; then
     local k
     k=$(jq -r --arg h "$HOST" '.[$h] // empty' "$KEYS_JSON" 2>/dev/null || true)
     if [[ "$k" =~ $KEY_RE ]]; then
@@ -549,7 +601,7 @@ resolve_key() {
     fi
     return 0
   fi
-  if [[ $RELOGIN -eq 0 && -n "$embedded" ]]; then
+  if [[ $reuse -eq 1 && -n "$embedded" ]]; then
     export LUMEN_API_KEY="$embedded"
     KEY_SOURCE=config
     return 0

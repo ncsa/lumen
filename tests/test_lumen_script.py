@@ -1837,3 +1837,136 @@ def test_key_never_on_jq_command_line(home, lumen_server, tmp_path, args):
     else:
         config = json.loads((home / ".config" / "opencode" / "opencode.json").read_text())
         assert config["provider"]["lumen"]["options"]["apiKey"] == "sk_stored_key_000"
+
+
+# --- --project ----------------------------------------------------------------
+
+PROJECT_UUID = "0b9e2c1e-6a4f-4f3e-9d63-0e1c3a7b5d21"
+
+
+def key_projects(home):
+    return home / ".config" / "lumen" / "key_projects.json"
+
+
+def grant(key=TEST_KEY):
+    return (200, {"access_token": key, "token_type": "Bearer", "approved_by": "a@b"})
+
+
+@pytest.mark.parametrize("flag", ["--project", "-p"])
+def test_project_sent_and_recorded(home, lumen_server, flag):
+    port = lumen_server.server_address[1]
+    lumen_server.token_queue = [grant()]
+    r = run_script(home, port, args=["--no-opencode", flag, PROJECT_UUID])
+    assert r.returncode == 0, r.stderr
+    assert lumen_server.auth_forms[0]["project"] == [PROJECT_UUID]
+    assert f"for project {PROJECT_UUID}:" in r.stdout.decode()
+    assert json.loads(key_projects(home).read_text()) == {host_key(port): PROJECT_UUID}
+    assert stat.S_IMODE(key_projects(home).stat().st_mode) == 0o600
+    # keys.json keeps its {host: key} format.
+    assert json.loads(keys_json(home).read_text()) == {host_key(port): TEST_KEY}
+    assert not list(keys_json(home).parent.glob(".keys.tmp.*"))
+
+
+def test_project_record_per_host_and_reused(home, lumen_server):
+    port = lumen_server.server_address[1]
+    server_b = ThreadingHTTPServer(("127.0.0.1", 0), FakeLumen)
+    server_b.hits, server_b.auth_forms, server_b.auth_extra = {}, [], {}
+    server_b.prefix, server_b.token_queue = "", [grant("sk_host_b_key_00000")]
+    thread = threading.Thread(target=server_b.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port_b = server_b.server_address[1]
+        lumen_server.token_queue = [grant()]
+        r = run_script(home, port, args=["--no-opencode", "--project", "Team A"])
+        assert r.returncode == 0, r.stderr
+        r = run_script(home, port_b, args=["--no-opencode"])
+        assert r.returncode == 0, r.stderr
+        assert "project" not in server_b.auth_forms[0]
+    finally:
+        server_b.shutdown()
+        server_b.server_close()
+    assert json.loads(key_projects(home).read_text()) == {
+        host_key(port): "Team A", host_key(port_b): ""}
+    assert json.loads(keys_json(home).read_text()) == {
+        host_key(port): TEST_KEY, host_key(port_b): "sk_host_b_key_00000"}
+    r = run_script(home, port, args=["--no-opencode", "--project", "Team A"])
+    assert r.returncode == 0, r.stderr
+    assert f"LUMEN_API_KEY={TEST_KEY}" in r.stdout.decode()
+    assert lumen_server.hits["/oauth/device_authorization"] == 1
+
+
+@pytest.mark.parametrize("recorded", ["no file", "no entry", "other", "", "Mine"])
+def test_project_requested_with_other_or_no_record_logs_in(home, lumen_server, recorded):
+    """Only the exact project string recorded for the host is reused."""
+    port = lumen_server.server_address[1]
+    store_test_key(home, port)
+    if recorded != "no file":
+        key_projects(home).write_text(json.dumps({} if recorded == "no entry" else {host_key(port): recorded}))
+    lumen_server.token_queue = [grant()]
+    r = run_script(home, port, args=["--no-opencode", "--project", "mine"])
+    assert r.returncode == 0, r.stderr
+    assert lumen_server.auth_forms[0]["project"] == ["mine"]
+    assert json.loads(keys_json(home).read_text())[host_key(port)] == TEST_KEY
+    assert json.loads(key_projects(home).read_text())[host_key(port)] == "mine"
+
+
+def test_project_requested_ignores_inherited_and_embedded_keys(home, lumen_server):
+    port = lumen_server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    write_config(home, base, "sk_embedded_key_000")
+    lumen_server.token_queue = [grant()]
+    r = run_script(home, port, args=["--project", "mine"],
+                   env_extra={"LUMEN_API_KEY": "sk_from_env_00000"})
+    assert r.returncode == 0, r.stderr
+    assert lumen_server.hits["/oauth/device_authorization"] == 1
+    assert lumen_options(home / ".config" / "opencode" / "opencode.json")["apiKey"] == TEST_KEY
+
+
+def test_personal_run_after_project_login_logs_in_again(home, lumen_server):
+    port = lumen_server.server_address[1]
+    store_test_key(home, port)
+    key_projects(home).write_text(json.dumps({host_key(port): "Team A"}))
+    lumen_server.token_queue = [grant()]
+    r = run_script(home, port, args=["--no-opencode"])
+    assert r.returncode == 0, r.stderr
+    assert "project" not in lumen_server.auth_forms[0]
+    assert "for project" not in r.stdout.decode()
+    assert json.loads(key_projects(home).read_text()) == {host_key(port): ""}
+    assert json.loads(keys_json(home).read_text())[host_key(port)] == TEST_KEY
+
+
+@pytest.mark.parametrize("record", [None, ""])
+def test_personal_run_reuses_personal_or_unrecorded_key(home, lumen_server, record):
+    port = lumen_server.server_address[1]
+    store_test_key(home, port)
+    if record is not None:
+        key_projects(home).write_text(json.dumps({host_key(port): record}))
+    r = run_script(home, port, args=["--no-opencode"])
+    assert r.returncode == 0, r.stderr
+    assert "sk_stored_key_000" in r.stdout.decode()
+    assert "/oauth/device_authorization" not in lumen_server.hits
+
+
+def test_access_denied_prints_description(home, lumen_server):
+    port = lumen_server.server_address[1]
+    reason = "the approving account is not a member of project 'x', or the project does not exist or is inactive"
+    lumen_server.token_queue = [(400, {"error": "access_denied", "error_description": reason + "\u001b[31m"})]
+    r = run_script(home, port, args=["--no-opencode", "--project", "x"])
+    assert r.returncode != 0
+    assert f"authorization denied: {reason}[31m".encode() in r.stderr
+    assert b"\x1b" not in r.stderr
+    assert not keys_json(home).exists()
+
+
+def test_access_denied_without_description(home, lumen_server):
+    port = lumen_server.server_address[1]
+    lumen_server.token_queue = [(400, {"error": "access_denied"})]
+    r = run_script(home, port, args=["--no-opencode"])
+    assert r.returncode != 0
+    assert r.stderr.decode().strip().endswith("authorization denied")
+
+
+def test_help_lists_project(home, lumen_server):
+    r = run_script(home, args=["--help"])
+    assert r.returncode == 0
+    assert b"-p, --project PROJECT" in r.stdout
