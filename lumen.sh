@@ -9,7 +9,8 @@ RC_BLOCK_END="# <<< lumen <<<"
 
 usage() {
   cat <<'EOF'
-usage: lumen.sh [-s SERVER] [-k|--keyname NAME] [--author LABEL]
+usage: lumen.sh [-s SERVER] [-k|--keyname NAME] [-p|--project PROJECT]
+                [--author LABEL]
                 [--client-id ID] [--ttl DURATION] [--opencode | --no-opencode]
                 [--copilot | --no-copilot] [--shell | --no-shell] [--embed-key]
                 [--relogin] [--aliases | --no-aliases] [-h|--help]
@@ -17,6 +18,13 @@ usage: lumen.sh [-s SERVER] [-k|--keyname NAME] [--author LABEL]
   -s, --server URL     Lumen base URL (default: $LUMEN_BASE_URL or
                        https://lumen.ncsa.illinois.edu)
   -k, --keyname NAME   Name for the requested API key (default: opencode)
+  -p, --project PROJECT
+                       Request a key for a project (its UUID or exact name)
+                       instead of a personal key. The approving account must
+                       be a member of the project. A stored key is reused
+                       only if it was issued for the same project (or, without
+                       --project, as a personal key); otherwise a new key is
+                       requested
       --author LABEL   Label stored with the request (default: $USER)
       --client-id ID   client_id sent to Lumen (default: lumen-cli)
       --ttl DURATION   Ask for a key that expires after DURATION: 0 (never)
@@ -85,6 +93,7 @@ KEYNAME="opencode"
 AUTHOR="${USER:-$(id -un)}"
 CLIENT_ID="lumen-cli"
 TTL=""
+PROJECT=""
 # Prints the value of key $1 in the [lumen] section of config.ini, or nothing.
 ini_get() {
   local ini="${LUMEN_CONFIG_DIR:-"${HOME:-}/.config/lumen"}/config.ini"
@@ -125,6 +134,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -s|--server)   SERVER="${2:?missing value for $1}"; SERVER_EXPLICIT=1; shift 2 ;;
     -k|--keyname)  KEYNAME="${2:?missing value for $1}"; shift 2 ;;
+    -p|--project)  PROJECT="${2:?missing value for $1}"; shift 2 ;;
     --author)      AUTHOR="${2:?missing value for $1}"; shift 2 ;;
     --client-id)   CLIENT_ID="${2:?missing value for $1}"; shift 2 ;;
     --ttl)         TTL="${2:?missing value for $1}"; shift 2 ;;
@@ -241,7 +251,106 @@ derive_server_vars() {
   HOST="${HOST%%/*}"
   LDIR="${LUMEN_CONFIG_DIR:-"$HOME/.config/lumen"}"
   KEYS_JSON="$LDIR/keys.json"
+  KEY_PROJECTS_JSON="$LDIR/key_projects.json"
+  # One mark per host: a host name (host[:port], see SERVER_RE) holds no /.
+  KEYS_PENDING="$LDIR/.keys.pending/$HOST"
 }
+
+# keys.json and key_projects.json are a pair: the project recorded for a
+# host belongs to the key saved for that host. Both are read and written
+# under one lock (a directory, so taking it is atomic), so no run sees one
+# file updated without the other. A commit marks its host pending before it
+# replaces either file and clears that host's mark once both are in place;
+# while a host's mark is there no key is reused for that host, so a commit
+# that stopped halfway (a failed rename, a killed run) only costs a new
+# login on that host, which writes a fresh pair and clears its mark. The
+# marks are per host, so a save for another host never clears one, and
+# several hosts can be pending at once.
+KEYS_LOCK_HELD=0
+lock_keys() {
+  local i
+  for (( i = 0; i < 100; i++ )); do
+    if mkdir "$LDIR/.keys.lock" 2>/dev/null; then
+      KEYS_LOCK_HELD=1
+      trap 'unlock_keys; exit 1' INT TERM HUP
+      return 0
+    fi
+    sleep 0.1
+  done
+  die "$LDIR/.keys.lock is held by another lumen.sh run; wait for it to finish. If no lumen.sh is running, remove the lock: an unfinished save is detected and only means a new login"
+}
+unlock_keys() {
+  [[ $KEYS_LOCK_HELD -eq 0 ]] || rmdir "$LDIR/.keys.lock" 2>/dev/null || true
+  KEYS_LOCK_HELD=0
+  trap - INT TERM HUP
+}
+# Unlocks before dying, so a failed run never leaves the lock behind.
+die_unlocked() { unlock_keys; die "$@"; }
+
+# Snapshots the pair for HOST: SAVED_KEY (keys.json's entry, as stored) and
+# RECORD, which is "none" when key_projects.json has no entry for HOST (an
+# older install), "match" when the entry is exactly $PROJECT, "other" for
+# another project, and "pending" after an unfinished commit. The comparison
+# runs in jq on the raw strings. A keys.json that is not one JSON object (a
+# blank file holds no keys) or a key_projects.json that is not an object of
+# strings stops the run before a login is spent: guessing could send a
+# project key where a personal one is meant.
+read_key_records() {
+  SAVED_KEY=""
+  RECORD=none
+  [[ -d "$LDIR" ]] || return 0
+  lock_keys
+  if [[ -f "$KEYS_JSON" ]]; then
+    SAVED_KEY=$(jq -r -s --arg h "$HOST" '
+      if length == 0 then empty
+      elif length == 1 and (.[0] | type) == "object" then .[0][$h] // empty
+      else error("invalid") end' "$KEYS_JSON" 2>/dev/null) \
+      || die_unlocked "cannot read $KEYS_JSON; fix it, or remove it together with $KEY_PROJECTS_JSON to log in again"
+  fi
+  if [[ -e "$KEY_PROJECTS_JSON" ]]; then
+    RECORD=$(jq -r --arg h "$HOST" --arg p "$PROJECT" '
+      if type == "object" and all(.[]; type == "string")
+      then (if has($h) | not then "none" elif .[$h] == $p then "match" else "other" end)
+      else error("invalid") end' "$KEY_PROJECTS_JSON" 2>/dev/null) || RECORD=""
+    # An empty file gives jq no input, so no output and no error.
+    case "$RECORD" in
+      none|match|other) : ;;
+      *) die_unlocked "cannot read $KEY_PROJECTS_JSON; fix it, or remove it together with $KEYS_JSON to log in again" ;;
+    esac
+  fi
+  if [[ -e "$KEYS_PENDING" ]]; then
+    RECORD=pending
+    echo "An earlier run did not finish saving the key for $HOST; no stored key is reused for it until a new login saves one." >&2
+  fi
+  unlock_keys
+}
+
+# Whether key $1 may be reused for $PROJECT. Without a record for the host
+# every key counts as personal. With one, it only describes the saved key:
+# an inherited or embedded key that differs from it is never reused.
+key_reusable() {
+  if [[ $RECORD == pending ]]; then
+    return 1
+  elif [[ $RECORD == none ]]; then
+    [[ -z "$PROJECT" ]]
+  else
+    [[ $RECORD == match && "$1" == "$SAVED_KEY" ]]
+  fi
+}
+
+# Prints JSON object file $1 with key $2 set to string $3. A missing or
+# blank file counts as {}; anything but one JSON object fails.
+json_with() {
+  local src="$1"
+  [[ -f "$src" ]] || src=/dev/null
+  jq -s --arg h "$2" --arg v "$3" '
+    if length == 0 then {}
+    elif length == 1 and (.[0] | type) == "object" then .[0]
+    else error("not one object") end
+    | .[$h] = $v' "$src"
+}
+# Succeeds only if file $1 holds exactly one JSON object.
+one_object() { jq -e -s 'length == 1 and (.[0] | type) == "object"' "$1" >/dev/null 2>&1; }
 
 # POSTs form-encoded fields; sets RESP_BODY (body) and RESP_CODE (http code).
 http_post() {
@@ -265,15 +374,31 @@ store_key() {
   # was embedded in the opencode config and that the server just accepted.
   mkdir -p "$LDIR"
   chmod 700 "$LDIR"
-  local tmp
-  tmp=$(mktemp "$LDIR/.keys.tmp.XXXXXX")
-  if [[ -f "$KEYS_JSON" ]]; then
-    jq --arg h "$HOST" --arg k "$1" '.[$h] = $k' "$KEYS_JSON" > "$tmp"
-  else
-    printf '{}\n' | jq --arg h "$HOST" --arg k "$1" '.[$h] = $k' > "$tmp"
+  # The project the key was issued for ("" for a personal key) goes to
+  # key_projects.json, so keys.json stays {host: key}. Both files are staged
+  # and checked first; then the commit is marked pending, both are renamed
+  # into place with signals deferred, and the mark is cleared (see the
+  # comment above lock_keys).
+  lock_keys
+  local kt pt stopped=0
+  kt=$(mktemp "$LDIR/.keys.tmp.XXXXXX")
+  pt=$(mktemp "$LDIR/.keys.tmp.XXXXXX")
+  trap 'rm -f "$kt" "$pt"; unlock_keys; exit 1' INT TERM HUP
+  chmod 600 "$kt" "$pt"
+  if ! json_with "$KEYS_JSON" "$HOST" "$1" > "$kt" 2>/dev/null \
+      || ! json_with "$KEY_PROJECTS_JSON" "$HOST" "$PROJECT" > "$pt" 2>/dev/null \
+      || ! one_object "$kt" || ! one_object "$pt" \
+      || ! (umask 077 && mkdir -p "${KEYS_PENDING%/*}" && : > "$KEYS_PENDING"); then
+    rm -f "$kt" "$pt"
+    die_unlocked "cannot update $KEYS_JSON and $KEY_PROJECTS_JSON, so the new key was not saved; fix them and run lumen.sh --relogin"
   fi
-  chmod 600 "$tmp"
-  mv "$tmp" "$KEYS_JSON"
+  trap 'stopped=1' INT TERM HUP
+  if ! mv "$kt" "$KEYS_JSON" || ! mv "$pt" "$KEY_PROJECTS_JSON" || ! rm -f "$KEYS_PENDING"; then
+    rm -f "$kt" "$pt"
+    die_unlocked "the new key was not fully saved to $KEYS_JSON and $KEY_PROJECTS_JSON; the next run will not reuse a stored key and logs in again"
+  fi
+  unlock_keys
+  [[ $stopped -eq 0 ]] || exit 1
   record_login "$1" "$SERVER"
 }
 
@@ -436,6 +561,7 @@ device_login() {
   local interval expires_in deadline approved_by
   local -a fields=("client_id=$CLIENT_ID" "name=$KEYNAME" "author=$AUTHOR")
   [[ -z "$TTL_SECONDS" ]] || fields+=("ttl=$TTL_SECONDS")
+  [[ -z "$PROJECT" ]] || fields+=("project=$PROJECT")
   if ! http_post "$SERVER/oauth/device_authorization" "${fields[@]}"; then
     die "cannot reach $SERVER"
   fi
@@ -447,7 +573,11 @@ device_login() {
   user_code=$(sanitize "$(jq -r .user_code <<<"$RESP_BODY")")
   interval=$(positive_int "$(jq -r '.interval // 5' <<<"$RESP_BODY")" 5 "$MAX_INTERVAL")
   expires_in=$(positive_int "$(jq -r '.expires_in // 600' <<<"$RESP_BODY")" 600 "$MAX_EXPIRES_IN")
-  echo "To authorize '$KEYNAME' for $CLIENT_ID:"
+  if [[ -n "$PROJECT" ]]; then
+    echo "To authorize '$KEYNAME' for $CLIENT_ID for project $(sanitize "$PROJECT"):"
+  else
+    echo "To authorize '$KEYNAME' for $CLIENT_ID:"
+  fi
   echo "  1. open $(sanitize "$(jq -r .verification_uri <<<"$RESP_BODY")")"
   echo "  2. enter code $user_code"
   local vfull
@@ -494,7 +624,11 @@ device_login() {
         (( interval > MAX_INTERVAL )) && interval=$MAX_INTERVAL
         sleep "$interval"
         ;;
-      access_denied) die "authorization denied" ;;
+      access_denied)
+        local reason
+        reason=$(sanitize "$(jq -r '.error_description // empty | strings' <<<"$RESP_BODY" 2>/dev/null || true)")
+        die "authorization denied${reason:+: $reason}"
+        ;;
       expired_token) die "authorization expired" ;;
       invalid_grant) die "authorization request is no longer valid" ;;
       *)
@@ -519,22 +653,28 @@ resolve_key() {
   local want
   want=$(strip_v1 "${LUMEN_BASE_URL:-$DEFAULT_SERVER}")
   KEY_SOURCE=""
+  # A stored, inherited or embedded key is reused only when it was issued for
+  # the requested project ("" means personal); see key_reusable.
+  local skipped=0
+  read_key_records
   if [[ $RELOGIN -eq 0 && -n "${LUMEN_API_KEY:-}" \
         && "$want" == "$SERVER" ]]; then
-    if [[ "$LUMEN_API_KEY" =~ $KEY_RE ]]; then
+    if [[ ! "$LUMEN_API_KEY" =~ $KEY_RE ]]; then
+      echo "warning: ignoring malformed LUMEN_API_KEY (unset it or run lumen.sh --relogin)" >&2
+    elif key_reusable "$LUMEN_API_KEY"; then
       KEY_SOURCE="env"
     else
-      echo "warning: ignoring malformed LUMEN_API_KEY (unset it or run lumen.sh --relogin)" >&2
+      skipped=1
     fi
   fi
-  if [[ -z "$KEY_SOURCE" && $RELOGIN -eq 0 && -f "$KEYS_JSON" ]]; then
-    local k
-    k=$(jq -r --arg h "$HOST" '.[$h] // empty' "$KEYS_JSON" 2>/dev/null || true)
-    if [[ "$k" =~ $KEY_RE ]]; then
-      export LUMEN_API_KEY="$k"
+  if [[ -z "$KEY_SOURCE" && $RELOGIN -eq 0 && -n "$SAVED_KEY" ]]; then
+    if [[ ! "$SAVED_KEY" =~ $KEY_RE ]]; then
+      echo "warning: ignoring malformed key for $HOST in $KEYS_JSON (run lumen.sh --relogin to replace it)" >&2
+    elif key_reusable "$SAVED_KEY"; then
+      export LUMEN_API_KEY="$SAVED_KEY"
       KEY_SOURCE=keys
     else
-      [[ -z "$k" ]] || echo "warning: ignoring malformed key for $HOST in $KEYS_JSON (run lumen.sh --relogin to replace it)" >&2
+      skipped=1
     fi
   fi
   # The embedded key and the config's baseURL are a pair: the key only
@@ -550,9 +690,19 @@ resolve_key() {
     return 0
   fi
   if [[ $RELOGIN -eq 0 && -n "$embedded" ]]; then
-    export LUMEN_API_KEY="$embedded"
-    KEY_SOURCE=config
-    return 0
+    if key_reusable "$embedded"; then
+      export LUMEN_API_KEY="$embedded"
+      KEY_SOURCE=config
+      return 0
+    fi
+    skipped=1
+  fi
+  if [[ $skipped -eq 1 ]]; then
+    if [[ -n "$PROJECT" ]]; then
+      echo "No key for project $(sanitize "$PROJECT") is stored for $HOST; requesting one." >&2
+    else
+      echo "No personal key is stored for $HOST; requesting one." >&2
+    fi
   fi
   device_login
   KEY_SOURCE=login
