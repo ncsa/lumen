@@ -652,7 +652,8 @@ def _open_rate_section(page):
     page.wait_for_selector("#rl-chat")
 
 
-def _save(page, cfg):
+def _save_rate(page, cfg):
+    """Save and return the saved rate_limiting section."""
     page.click("#btn-save")
     page.wait_for_selector("#cfg-toast >> text=Saved successfully")
     return yaml.safe_load(cfg.read_text())["rate_limiting"]
@@ -669,14 +670,14 @@ def test_editor_round_trips_all_rate_limits(editor):
 
     # Saving from another section leaves rate_limiting untouched.
     _open_api_section(page)
-    assert _save(page, cfg) == expected
+    assert _save_rate(page, cfg) == expected
 
     _open_rate_section(page)
     _run_all_checks(page.content().encode(), "/admin/config (Rate Limiting section)")
     assert page.input_value("#rl-chat") == "120 per minute"
     assert page.input_value("#rl-embed") == "500 per minute"
     assert page.input_value("#rl-audio") == "20 per minute"
-    assert _save(page, cfg) == expected
+    assert _save_rate(page, cfg) == expected
 
 
 def test_editor_omits_blank_embedding_and_audio(editor):
@@ -690,11 +691,11 @@ def test_editor_omits_blank_embedding_and_audio(editor):
     assert page.get_attribute("#rl-embed", "placeholder") == "120 per minute"
     page.fill("#rl-chat", "60 per minute")
     assert page.get_attribute("#rl-audio", "placeholder") == "60 per minute"
-    assert _save(page, cfg) == {"chat": "60 per minute", "storage_url": "redis://cache:6379/0"}
+    assert _save_rate(page, cfg) == {"chat": "60 per minute", "storage_url": "redis://cache:6379/0"}
 
     page.fill("#rl-embed", "300 per minute")
     page.fill("#rl-audio", "10 per minute")
-    assert _save(page, cfg) == {
+    assert _save_rate(page, cfg) == {
         "chat": "60 per minute", "embedding": "300 per minute",
         "audio": "10 per minute", "storage_url": "redis://cache:6379/0",
     }
@@ -711,7 +712,7 @@ def test_editor_saves_legacy_limit_as_chat(editor, section):
         assert page.input_value("#rl-chat") == "45 per minute"
         assert page.get_attribute("#rl-embed", "placeholder") == "45 per minute"
 
-    assert _save(page, cfg) == {"chat": "45 per minute"}
+    assert _save_rate(page, cfg) == {"chat": "45 per minute"}
     assert "limit" not in posted[0]["rate_limiting"]
 
 
@@ -736,7 +737,7 @@ def test_editor_refuses_to_save_malformed_rate_limit(editor, field, label):
     # Every format limits.parse_many accepts passes the guard and saves.
     page.fill(field, "10/second; 500 PER 2 hours")
     assert page.get_attribute(field, "aria-invalid") == "false"
-    assert _save(page, cfg)[{"#rl-chat": "chat", "#rl-embed": "embedding", "#rl-audio": "audio"}[field]] == (
+    assert _save_rate(page, cfg)[{"#rl-chat": "chat", "#rl-embed": "embedding", "#rl-audio": "audio"}[field]] == (
         "10/second; 500 PER 2 hours"
     )
 
@@ -762,7 +763,12 @@ def test_server_rejects_malformed_chat_limit_the_editor_lets_through(editor):
     _open_rate_section(page)
 
     # Skip saveConfig()'s client-side guard and post straight away.
-    page.evaluate("state.data.rate_limiting.chat = '30 per minuet'; doSave()")
+    page.evaluate("""() => {
+        state.data.rate_limiting.chat = '30 per minuet';
+        const snapshot = clone(orderedData());
+        beginSave(snapshot);
+        return doSave(snapshot);
+    }""")
     page.wait_for_selector("#cfg-toast >> text=Save failed")
     assert "rate_limiting.chat" in page.text_content("#cfg-toast")
     assert posted[-1]["rate_limiting"]["chat"] == "30 per minuet"
@@ -857,7 +863,7 @@ def test_editor_blanked_chat_never_resolves_the_conflict(editor):
         assert page.input_value("#rl-chat") == ""
         assert page.locator("#rl-conflict").count() == 1
     page.click("#nav-api")
-    page.wait_for_selector("#keys-ttl")
+    page.wait_for_selector("#keys-max-ttl")
     _click_save(page, "sets both chat and the deprecated limit")
 
     assert posted == []
