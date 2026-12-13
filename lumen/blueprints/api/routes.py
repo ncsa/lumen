@@ -19,6 +19,7 @@ from lumen.commands import RESERVED_MODEL_ID_SUFFIX
 from lumen.extensions import db, limiter
 from lumen.models.api_key import KEY_TYPE_NORMAL
 from lumen.models.entity_balance import EntityBalance
+from lumen.models.entity_manager import get_project_role
 from lumen.models.entity_model_consent import EntityModelConsent
 from lumen.models.model_config import accepts_audio_input, is_embedding_model
 from lumen.services import model_cache, request_rates
@@ -564,6 +565,15 @@ def acknowledge_model(model_id):
     # is otherwise permitted to use can be acknowledged.
     if get_model_access_status(entity_id, config.id) == "blocked" or get_pool_limit(entity_id) is None:
         return _err(f"Model '{model_id}' not found", status=HTTPStatus.NOT_FOUND)
+    # An acknowledgement made with a project key binds the whole project, so,
+    # as on the project page, only owners and managers may make it. The key
+    # creator's current role decides, read on every call; a creator who left
+    # the project or a key with no recorded creator cannot acknowledge.
+    if g.entity.entity_type == "project":
+        creator_id = g.api_key.created_by_entity_id
+        if creator_id is None or get_project_role(creator_id, entity_id) not in ("owner", "manager"):
+            return _err("models for this project are acknowledged by a project owner or manager",
+                        "permission_error", HTTPStatus.FORBIDDEN)
 
     row = db.session.execute(select(EntityModelConsent).filter_by(entity_id=entity_id, model_config_id=config.id)).scalar_one_or_none()
     if config.needs_ack or config.early_access:
