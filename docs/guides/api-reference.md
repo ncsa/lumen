@@ -186,6 +186,7 @@ Response (`200`):
 - `notice` is included only while `tags` is non-empty, matching `GET /v1/models/<id>`; read the notice there before acknowledging. A model with no requirements returns `tags: []` as a no-op.
 - `GET /v1/models/<id>/acknowledge` returns `405` with `Allow: POST`. The `/acknowledge` suffix is reserved: config validation rejects a model name or alias ending in `/acknowledge`, so `POST /v1/models/<id>/acknowledge` always means this endpoint.
 - If your account cannot use the model, an un-acknowledged consume call above returns `403` with `code: "consent_required"` and a message pointing at this endpoint.
+- With a project key, the acknowledgment is recorded for the whole project, so only keys created by the project's owner or a manager can make it. The creator's current role decides on every call: a key created by a `user`-role member, by someone no longer in the project, or with no recorded creator gets `403` with `type: "permission_error"` ("models for this project are acknowledged by a project owner or manager") and nothing is recorded. Listing and looking up models work the same for every project key.
 
 ---
 
