@@ -319,6 +319,15 @@ def test_api_key_count_counts_only_usable_normal_keys(app, client, target):
     assert _get(client, _user_url(target["uuid"])).get_json()["lumen"]["api_key_count"] == 3
 
 
+def test_api_key_count_ignores_admin_and_monitoring_keys(app, client, target):
+    with app.app_context():
+        # Only live admin and monitoring keys: none of them is a usable normal key.
+        for i, key_type in enumerate((KEY_TYPE_ADMIN, KEY_TYPE_MONITORING)):
+            db.session.add(APIKey(entity_id=target["id"], key_type=key_type, key_hash=hash_api_key(f"sk_excluded_{i}")))
+        db.session.commit()
+    assert _get(client, _user_url(target["uuid"])).get_json()["lumen"]["api_key_count"] == 0
+
+
 def test_no_integer_ids_keys_or_usage_leak(app, client, target):
     with app.app_context():
         db.session.add(APIKey(entity_id=target["id"], key_type=KEY_TYPE_NORMAL, key_hash=hash_api_key("sk_leak"),
