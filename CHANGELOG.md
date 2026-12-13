@@ -6,6 +6,7 @@ All notable changes to Lumen will be documented in this file.
 
 ### Added
 - The API Reference endpoint table marks each `/v1/` endpoint as OpenAI-compatible, Anthropic-compatible or Lumen only.
+- `POST /v1/systemone` for decision models, marked with `output_modalities: ["decision"]`; they are hidden from chat and client configs and have an output price of 0. (#804)
 
 ## [2.5.1] - 2026-12-13
 

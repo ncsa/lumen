@@ -4,7 +4,8 @@ info:
   version: 2.5.1
   description: |
     The official Lumen API under `/v1/`: OpenAI-compatible endpoints, the
-    Anthropic Messages endpoints and the read-only admin API.
+    Anthropic Messages endpoints, the System One decisions endpoint and the
+    read-only admin API.
 
     Every operation lists the credentials that may call it in `x-access`, and
     repeats them in its description:
@@ -29,6 +30,7 @@ tags:
   - name: Usage
   - name: OpenAI
   - name: Anthropic
+  - name: Decisions
   - name: Admin
   - name: Spec
 paths:
@@ -297,6 +299,57 @@ paths:
       responses:
         "200":
           description: The embedding vectors.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Object"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/QuotaOrRateLimit"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/systemone:
+    post:
+      operationId: createDecision
+      tags: [Decisions]
+      summary: Answer typed questions about a state
+      description: |
+        Access: normal key only. Billed.
+
+        System One decisions: returns a probability for every allowed answer
+        of every question instead of generated text.
+      x-access: [normal]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model, state, questions]
+              properties:
+                model:
+                  type: string
+                state:
+                  description: Text, or a JSON value, to answer the questions about.
+                questions:
+                  type: object
+                  description: Questions by name, each of type `choice`, `noul` or `score`.
+                images:
+                  type: array
+                  description: "`http://`, `https://` or `data:` URLs, as strings or `{\"url\": ...}`."
+              additionalProperties: true
+      responses:
+        "200":
+          description: The answer probabilities.
           content:
             application/json:
               schema:
