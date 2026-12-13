@@ -87,6 +87,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /v1/models/{model_id}:
     get:
       operationId: getModel
@@ -119,6 +121,8 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /v1/models/{model_id}/acknowledge:
     post:
       operationId: acknowledgeModel
@@ -200,6 +204,8 @@ paths:
           $ref: "#/components/responses/NotFound"
         "429":
           $ref: "#/components/responses/QuotaOrRateLimit"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /v1/completions:
     post:
       operationId: createCompletion
@@ -242,6 +248,8 @@ paths:
           $ref: "#/components/responses/NotFound"
         "429":
           $ref: "#/components/responses/QuotaOrRateLimit"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /v1/embeddings:
     post:
       operationId: createEmbedding
@@ -282,6 +290,8 @@ paths:
           $ref: "#/components/responses/NotFound"
         "429":
           $ref: "#/components/responses/QuotaOrRateLimit"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /v1/audio/transcriptions:
     post:
       operationId: createTranscription
@@ -299,7 +309,7 @@ paths:
         content:
           multipart/form-data:
             schema:
-              $ref: "#/components/schemas/AudioRequest"
+              $ref: "#/components/schemas/TranscriptionRequest"
       responses:
         "200":
           description: |
@@ -319,6 +329,8 @@ paths:
           $ref: "#/components/responses/NotFound"
         "429":
           $ref: "#/components/responses/QuotaOrRateLimit"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /v1/audio/translations:
     post:
       operationId: createTranslation
@@ -356,6 +368,8 @@ paths:
           $ref: "#/components/responses/NotFound"
         "429":
           $ref: "#/components/responses/QuotaOrRateLimit"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /v1/messages:
     post:
       operationId: createMessage
@@ -410,6 +424,8 @@ paths:
           $ref: "#/components/responses/NotFound"
         "429":
           $ref: "#/components/responses/QuotaOrRateLimit"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /v1/messages/count_tokens:
     post:
       operationId: countMessageTokens
@@ -690,6 +706,14 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    ServiceUnavailable:
+      description: |
+        The model has no healthy upstream endpoint, or the model list cannot
+        be loaded right now (`type: server_error`). Retry later.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
   schemas:
     Object:
       type: object
@@ -807,7 +831,25 @@ components:
           format: binary
         model:
           type: string
+        prompt:
+          type: string
+          description: Text to guide the model's style, passed upstream.
+        response_format:
+          type: string
+          description: "`json`, `text`, `srt`, `verbose_json` or `vtt`, passed upstream."
+        temperature:
+          type: number
+          description: Sampling temperature; a non-number gets `400`.
       additionalProperties: true
+    TranscriptionRequest:
+      allOf:
+        - $ref: "#/components/schemas/AudioRequest"
+        - type: object
+          properties:
+            language:
+              type: string
+              description: The audio's language (ISO-639-1), passed upstream.
+          additionalProperties: true
     User:
       type: object
       required: [object, id, name, email, role, added_at, lumen]
