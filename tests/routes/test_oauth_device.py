@@ -803,6 +803,19 @@ def test_consent_post_approves_only_the_project_its_form_showed(client, auth_cli
     assert not active_keys(app, first_id)
 
 
+@pytest.mark.parametrize("tag", ["\u00e9" * 64, "tag-\u2603", "\U0001f511"])
+def test_consent_post_with_non_ascii_project_tag_is_a_mismatch(client, auth_client, app, test_user, tag):
+    """A malformed (non-ASCII) tag takes the mismatch path: page shown again, request still pending."""
+    project_with_member(app, "Sigma", test_user["id"])
+    body = _issue_project(client, "Sigma")
+    form = consent_form(auth_client.get(f"/device?code={body['user_code']}"))
+    resp = auth_client.post("/oauth/consent", data={**form, "consent_project": tag, "action": "approve"})
+    assert resp.status_code == HTTPStatus.OK
+    assert b"The project for this request changed" in resp.data
+    row = _request_row(app, body["user_code"])
+    assert (row.status, row.project_entity_id) == ("pending", None)
+
+
 def test_expired_claim_of_a_deleted_request_is_expired_token(client, auth_client, app, test_user, monkeypatch):
     """The approved request expired and vanished after the poll read it: a 400, not a flush error."""
     project_with_member(app, "Rho", test_user["id"])

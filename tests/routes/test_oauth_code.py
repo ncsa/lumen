@@ -499,6 +499,21 @@ def test_code_consent_post_approves_only_the_project_its_form_showed(client, aut
         assert key.entity_id == second_id
 
 
+@pytest.mark.parametrize("tag", ["\u00e9" * 64, "tag-\u2603", "\U0001f511"])
+def test_code_consent_post_with_non_ascii_project_tag_is_a_mismatch(auth_client, app, test_user, tag):
+    """A malformed (non-ASCII) tag takes the mismatch path: page shown again, no redirect, still pending."""
+    project_with_member(app, "Code Sigma", test_user["id"])
+    url, _ = _authorize_url(project=quote("Code Sigma", safe=""))
+    form = consent_form(auth_client.get(url))
+    resp = auth_client.post("/oauth/consent", data={**form, "consent_project": tag, "action": "approve"})
+    assert resp.status_code == HTTPStatus.OK
+    assert "Location" not in resp.headers
+    assert b"The project for this request changed" in resp.data
+    with app.app_context():
+        row = db.session.execute(select(AuthRequest)).scalars().one()
+        assert (row.status, row.project_entity_id) == ("pending", None)
+
+
 def test_code_project_deleted_during_redemption_is_a_grant_error(client, auth_client, app, test_user, monkeypatch):
     project_id, _ = project_with_member(app, "Code Pi", test_user["id"])
     code, verifier = _consent_project(app, auth_client, "Code Pi")

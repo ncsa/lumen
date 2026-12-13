@@ -470,8 +470,10 @@ def consent():
             if reason:
                 _deny_request(req, reason)
                 return _forbidden_page(reason)
-            if not hmac.compare_digest(request.form.get("consent_project", ""),
-                                       _consent_project_tag(req, project)):
+            # Compared as bytes: compare_digest raises TypeError on a non-ASCII
+            # str, and a malformed tag must take the mismatch path, not 500.
+            submitted_tag = request.form.get("consent_project", "").encode("utf-8", "replace")
+            if not hmac.compare_digest(submitted_tag, _consent_project_tag(req, project).encode()):
                 # The submitted form did not show this project for this request
                 # (the name now resolves elsewhere, or the form is stale or
                 # edited): approve only after the user has seen this one.
