@@ -7,6 +7,10 @@ All notable changes to Lumen will be documented in this file.
 ### Added
 - The API Reference endpoint table marks each `/v1/` endpoint as OpenAI-compatible, Anthropic-compatible or Lumen only.
 
+### Changed
+
+- The Lumen image's entrypoint is a Python module (`python -m lumen.entrypoint`) instead of a shell script; its modes are unchanged. (#816)
+
 ### Fixed
 - Admin coin-pool edits reject `NaN` and `Infinity` with a 400 validation error instead of raising a 500.
 
