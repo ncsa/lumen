@@ -4,25 +4,31 @@ All notable changes to Lumen will be documented in this file.
 
 ## [Unreleased]
 
+**Upgrade:** API keys that expire later than now plus their type's maximum TTL (`api.keys.max_ttl`, or the deprecated `api.keys.ttl`), Never keys included, are shortened to that within a minute of startup and whenever a maximum is lowered; the config editor shows how many keys a change shortens. Admins must join a project to create keys in it. `POST /v1/models/<id>/acknowledge` with a project key returns 403 unless a project owner or manager created the key. An unparseable `rate_limiting.limit` stops Lumen from starting and is rejected on save and reload (2.5.0 ran the routes without a limit), and the Helm chart rejects unknown keys under `config.rateLimiting`. (#756, #758, #760, #829, #845)
+
 ### Added
 
 - `lumen.sh` adds `--aliases` and remembers the `--aliases`/`--no-aliases` choice in `config.ini` as `aliases = true/false`. (#734)
-- Add admin (sk_admin_, default max 1-week TTL, `api.keys.max_admin_ttl`) and monitoring (sk_monitor_) API key types for admins; api.monitoring.token is deprecated (#737)
+- Add admin (sk_admin_, default max 1-week TTL, `api.keys.max_admin_ttl`) and monitoring (sk_monitor_) API key types for admins (#737)
 - Read-only admin API with admin keys: GET /v1/organization/users and /v1/organization/users/{user_id} (#736)
 - OpenAPI spec for the `/v1/` API, served at `GET /v1/openapi.yaml` and in the docs, listing which key types may call each endpoint. (#762)
-- OAuth key requests accept `project` (UUID or name) to mint a project key; non-members, admins included, get 403, and `user`-role members are limited to one key. Project keys only use approved models, and only keys of project owners and managers can acknowledge models through the API. Admins must join a project before creating keys in it. `lumen.sh` adds `--project`. (#760)
+- OAuth key requests accept `project` (UUID or name) to mint a project key; non-members get 403, and `user`-role members are limited to one key. Project keys only use approved models. `lumen.sh` adds `--project`. (#760)
 - API key lifetimes per type: api.keys.default_ttl (default for all keys, lowered to each type's maximum), api.keys.max_ttl, api.keys.max_admin_ttl (default 7d) and api.keys.max_monitor_ttl (default no limit). (#758)
-- `rate_limiting.chat`, `rate_limiting.embedding` and `rate_limiting.audio` give chat, `/v1/embeddings` and `/v1/audio/*` separate per-key buckets; unset `embedding`/`audio` use the `chat` value. `rate_limiting.limit` is deprecated (removed in 2.7.0). The Helm chart rejects unknown keys under `config.rateLimiting`. (#756)
+- `rate_limiting.chat`, `rate_limiting.embedding` and `rate_limiting.audio` give chat, `/v1/embeddings` and `/v1/audio/*` separate per-key buckets; unset `embedding`/`audio` use the `chat` value. (#756)
 
 ### Changed
 
 - Profile lists admin and monitoring keys in their own table with purpose, created, last used, expiry and use count; each use of these keys is now counted. (#759)
 - Embedding models always have an output price of 0: the config editor locks the field, and the models page and the model detail page show `—`. (#741)
-- Deprecated api.keys.ttl: use api.keys.max_ttl; ttl still works as its fallback and is removed in 2.7. (#758)
-- Lowering a key type's maximum TTL now also shortens existing keys, including Never keys, to at most that maximum from then; the config editor confirms with the number of affected keys. (#758, #829)
 - Chat and `/v1` log one warning line naming the endpoint and the cause when an upstream endpoint is unreachable, instead of the full connection traceback; chat users see "The model's endpoint is not reachable right now". (#806)
 - Shorten the key-reuse rules in step 2 of the `lumen.sh` guide. (#827)
 - Editing the expiry of an admin or monitoring key now needs admin mode, like creating and rotating one. (#828)
+
+### Deprecated
+
+- `api.keys.ttl`: use `api.keys.max_ttl`; removed in 2.7. (#758, #845)
+- `rate_limiting.limit`: use `rate_limiting.chat`; removed in 2.7. (#756, #845)
+- `api.monitoring.token`: use a monitoring key; removed in 2.7. (#737, #845)
 
 ## [2.5.0] - 2026-11-21
 
