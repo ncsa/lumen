@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-SCANNED = ["lumen", "migrations", "scripts", "entrypoint.sh", "chart"]
+SCANNED = ["lumen", "migrations", "scripts", "chart"]
 # Directories that only ever hold untracked tool output (``scripts/monitor/.venv``,
 # ``.pytest_cache``, ``node_modules``). They are pruned before the walk enters
 # them: a monitor virtualenv alone holds thousands of files and made this guard

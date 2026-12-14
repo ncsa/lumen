@@ -39,7 +39,7 @@ def test_cronjob_runs_check_stats_fix_weekly_by_default(docs):
     assert spec["failedJobsHistoryLimit"] == 3
     container = _container(cronjob)
     assert container["args"] == ["check-stats", "--fix"]
-    # A `command` would bypass entrypoint.sh and its PGCONNECT_TIMEOUT default.
+    # A `command` would bypass the image entrypoint (`lumen/entrypoint.py`) and its PGCONNECT_TIMEOUT default.
     assert "command" not in container
     assert container["image"] == _app_container(docs)["image"]
     assert container["imagePullPolicy"] == _app_container(docs)["imagePullPolicy"]

@@ -22,7 +22,10 @@ column. See lumen/services/wsgi_disconnect.py.
 """
 import importlib
 import logging
+import os
 import re
+import runpy
+import subprocess
 import sys
 from pathlib import Path
 
@@ -31,6 +34,7 @@ import pytest
 from flask import Flask
 
 import lumen
+from lumen import entrypoint
 from lumen.services import db_pool, wsgi_disconnect
 
 REPO = Path(__file__).resolve().parents[2]
@@ -38,7 +42,7 @@ REPO = Path(__file__).resolve().parents[2]
 #: Files that invoke or document a server command. Kept explicit rather than
 #: globbed so a new deployment surface has to be added here deliberately.
 _SERVING_FILES = (
-    "entrypoint.sh",
+    "lumen/entrypoint.py",
     "Dockerfile",
     "docker-compose.yml",
     "docker-compose.override.yml",
@@ -226,87 +230,145 @@ def test_asgi_logs_resolved_thread_pool_once(import_asgi, monkeypatch, caplog, s
 
 
 # --------------------------------------------------------------------------- #
-# entrypoint.sh modes, run against stub `flask` and `uvicorn` on PATH.         #
+# lumen/entrypoint.py modes, with os.execvp and the gate's subprocess stubbed. #
 # --------------------------------------------------------------------------- #
 
-_STUB = """#!/bin/sh
-echo "$(basename "$0") $* PGCONNECT_TIMEOUT=${PGCONNECT_TIMEOUT:-unset}" >> "$STUB_LOG"
-if [ "$(basename "$0")" = flask ] && [ "$1 $2 $3" = "--app run wait-for-migrations" ]; then
-  exit "${GATE_EXIT:-0}"
-fi
-if [ "$(basename "$0")" = flask ]; then
-  exit "${COMMAND_EXIT:-0}"
-fi
-"""
+
+class _Exec(Exception):
+    """Raised by the os.execvp stub: a real exec never returns either."""
 
 
 @pytest.fixture
-def run_entrypoint(tmp_path, monkeypatch):
-    """Run entrypoint.sh with ``args``; returns (exit status, the stubs' call log)."""
-    import subprocess
+def run_entrypoint(monkeypatch):
+    """Run the image entrypoint with ``args``; returns the calls it made.
 
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    for name in ("bash", "flask", "uvicorn"):
-        stub = bin_dir / name
-        stub.write_text(_STUB)
-        stub.chmod(0o755)
-    log = tmp_path / "calls.log"
+    Each call is ``(argv, PGCONNECT_TIMEOUT it ran with)``. ``gate_exit`` is the
+    wait-for-migrations gate's exit status. Returns ``(exit status, calls)``, where
+    the exit status is None when the entrypoint exec'd its last call.
+    """
+    def _run(*args, gate_exit=0, **env):
+        monkeypatch.delenv("PGCONNECT_TIMEOUT", raising=False)
+        monkeypatch.delenv("PROMETHEUS_MULTIPROC_DIR", raising=False)
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        calls = []
 
-    def _run(*args, **env):
-        log.write_text("")
-        full_env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "STUB_LOG": str(log), **env}
-        result = subprocess.run(["sh", str(REPO / "entrypoint.sh"), *args],
-                                env=full_env, cwd=tmp_path, timeout=30)
-        return result.returncode, log.read_text().splitlines()
+        def fake_execvp(file, argv):
+            assert file == argv[0]
+            calls.append((argv, os.environ.get("PGCONNECT_TIMEOUT", "unset")))
+            raise _Exec
+
+        def fake_run(argv, env):
+            calls.append((argv, env.get("PGCONNECT_TIMEOUT", "unset")))
+            return subprocess.CompletedProcess(argv, gate_exit)
+
+        monkeypatch.setattr(entrypoint.os, "execvp", fake_execvp)
+        monkeypatch.setattr(entrypoint.subprocess, "run", fake_run)
+        try:
+            entrypoint.main(list(args))
+        except _Exec:
+            return None, calls
+        except SystemExit as exc:
+            return exc.code, calls
+        raise AssertionError("the entrypoint returned without exec or exit")
 
     return _run
 
 
+_GATE = ["flask", "--app", "run", "wait-for-migrations"]
+_SERVE = ["uvicorn", "asgi:app", "--host", "0.0.0.0", "--port", "5001"]
+
+
 def test_entrypoint_upgrade_runs_only_flask_upgrade(run_entrypoint):
     status, calls = run_entrypoint("upgrade")
-    assert status == 0
-    assert calls == ["flask --app run upgrade PGCONNECT_TIMEOUT=10"]
+    assert status is None
+    assert calls == [(["flask", "--app", "run", "upgrade"], "10")]
 
 
-@pytest.mark.parametrize("gate_exit", ["0", "1"])
-def test_entrypoint_wait_for_migrations_runs_only_the_gate(run_entrypoint, gate_exit):
-    status, calls = run_entrypoint("wait-for-migrations", "--timeout", "30", GATE_EXIT=gate_exit)
-    assert status == int(gate_exit), "the gate's exit status must reach the container"
-    assert calls == ["flask --app run wait-for-migrations --timeout 30 PGCONNECT_TIMEOUT=10"]
+def test_entrypoint_wait_for_migrations_runs_only_the_gate(run_entrypoint):
+    """The gate mode is exec'd, so its exit status reaches the container."""
+    status, calls = run_entrypoint("wait-for-migrations", "--timeout", "30")
+    assert status is None
+    assert calls == [([*_GATE, "--timeout", "30"], "10")]
 
 
 def test_entrypoint_one_shot_modes_keep_an_operator_connect_timeout(run_entrypoint):
     _, calls = run_entrypoint("upgrade", PGCONNECT_TIMEOUT="45")
-    assert calls == ["flask --app run upgrade PGCONNECT_TIMEOUT=45"]
+    assert calls == [(["flask", "--app", "run", "upgrade"], "45")]
     _, calls = run_entrypoint("wait-for-migrations", PGCONNECT_TIMEOUT="45")
-    assert calls == ["flask --app run wait-for-migrations PGCONNECT_TIMEOUT=45"]
+    assert calls == [(_GATE, "45")]
+
+
+def test_entrypoint_empty_connect_timeout_counts_as_unset(run_entrypoint):
+    _, calls = run_entrypoint("upgrade", PGCONNECT_TIMEOUT="")
+    assert calls == [(["flask", "--app", "run", "upgrade"], "10")]
 
 
 def test_entrypoint_default_mode_gates_then_serves_with_workers(run_entrypoint):
     """Serving never migrates: it waits at the gate, then hands --workers to uvicorn."""
     status, calls = run_entrypoint("--workers", "4")
-    assert status == 0
-    assert calls == [
-        "flask --app run wait-for-migrations PGCONNECT_TIMEOUT=10",
-        "uvicorn asgi:app --host 0.0.0.0 --port 5001 --workers 4 PGCONNECT_TIMEOUT=unset",
-    ]
-    assert not any("db upgrade" in c or "run upgrade" in c for c in calls)
+    assert status is None
+    assert calls == [(_GATE, "10"), ([*_SERVE, "--workers", "4"], "unset")]
+    assert not any("upgrade" in argv for argv, _ in calls)
+
+
+@pytest.mark.parametrize("args", [(), ("",)])
+def test_entrypoint_no_argument_serves(run_entrypoint, args):
+    """An explicit empty argument serves too, and never reaches uvicorn, which rejects it."""
+    status, calls = run_entrypoint(*args)
+    assert status is None
+    assert calls == [(_GATE, "10"), (_SERVE, "unset")]
+
+
+def test_entrypoint_empty_first_argument_keeps_later_options(run_entrypoint):
+    status, calls = run_entrypoint("", "--workers", "4")
+    assert status is None
+    assert calls == [(_GATE, "10"), ([*_SERVE, "--workers", "4"], "unset")]
 
 
 def test_entrypoint_default_mode_keeps_an_operator_connect_timeout(run_entrypoint):
     _, calls = run_entrypoint(PGCONNECT_TIMEOUT="45")
-    assert calls == [
-        "flask --app run wait-for-migrations PGCONNECT_TIMEOUT=45",
-        "uvicorn asgi:app --host 0.0.0.0 --port 5001 PGCONNECT_TIMEOUT=45",
-    ]
+    assert calls == [(_GATE, "45"), (_SERVE, "45")]
 
 
-def test_entrypoint_default_mode_does_not_serve_when_the_gate_fails(run_entrypoint):
+@pytest.mark.parametrize("gate_exit, status", [(1, 1), (-15, 143)])
+def test_entrypoint_default_mode_does_not_serve_when_the_gate_fails(run_entrypoint, gate_exit, status):
     """A database migrated by a newer image fails the gate; the container must exit."""
-    status, calls = run_entrypoint("--workers", "4", GATE_EXIT="1")
-    assert status == 1
-    assert calls == ["flask --app run wait-for-migrations PGCONNECT_TIMEOUT=10"]
+    got, calls = run_entrypoint("--workers", "4", gate_exit=gate_exit)
+    assert got == status
+    assert calls == [(_GATE, "10")]
+
+
+def test_entrypoint_default_mode_clears_stale_multiproc_files(run_entrypoint, tmp_path):
+    (tmp_path / "counter_1.db").write_text("")
+    (tmp_path / "gauge_2.db").write_text("")
+    (tmp_path / "keep.txt").write_text("")
+    _, calls = run_entrypoint(PROMETHEUS_MULTIPROC_DIR=str(tmp_path))
+    assert calls[-1] == (_SERVE, "unset")
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["keep.txt"]
+
+
+def test_entrypoint_multiproc_dir_path_is_not_a_pattern(run_entrypoint, tmp_path):
+    """`metrics[1]` must clean only itself, never a sibling `metrics1` it matches as a glob."""
+    configured, sibling = tmp_path / "metrics[1]", tmp_path / "metrics1"
+    for directory in (configured, sibling):
+        directory.mkdir()
+        (directory / "counter.db").write_text("")
+    _, calls = run_entrypoint(PROMETHEUS_MULTIPROC_DIR=str(configured))
+    assert calls[-1] == (_SERVE, "unset")
+    assert list(configured.iterdir()) == []
+    assert [p.name for p in sibling.iterdir()] == ["counter.db"]
+
+
+def test_entrypoint_default_mode_tolerates_a_missing_multiproc_dir(run_entrypoint, tmp_path):
+    _, calls = run_entrypoint(PROMETHEUS_MULTIPROC_DIR=str(tmp_path / "missing"))
+    assert calls == [(_GATE, "10"), (_SERVE, "unset")]
+
+
+def test_entrypoint_multiproc_files_survive_a_failed_gate(run_entrypoint, tmp_path):
+    (tmp_path / "counter_1.db").write_text("")
+    run_entrypoint(PROMETHEUS_MULTIPROC_DIR=str(tmp_path), gate_exit=1)
+    assert (tmp_path / "counter_1.db").exists()
 
 
 def test_entrypoint_bash_opens_only_a_shell(run_entrypoint):
@@ -316,8 +378,8 @@ def test_entrypoint_bash_opens_only_a_shell(run_entrypoint):
     `flask --app run bash`, or serve after the migration gate, instead of a shell.
     """
     status, calls = run_entrypoint("bash")
-    assert status == 0
-    assert calls == ["bash  PGCONNECT_TIMEOUT=unset"]
+    assert status is None
+    assert calls == [(["bash"], "unset")]
 
 
 @pytest.mark.parametrize(
@@ -326,16 +388,33 @@ def test_entrypoint_bash_opens_only_a_shell(run_entrypoint):
 )
 def test_entrypoint_runs_any_flask_command(run_entrypoint, args):
     status, calls = run_entrypoint(*args)
-    assert status == 0
-    assert calls == [f"flask --app run {' '.join(args)} PGCONNECT_TIMEOUT=10"]
+    assert status is None
+    assert calls == [(["flask", "--app", "run", *args], "10")]
 
 
 def test_entrypoint_command_keeps_an_operator_connect_timeout(run_entrypoint):
     _, calls = run_entrypoint("check-stats", PGCONNECT_TIMEOUT="45")
-    assert calls == ["flask --app run check-stats PGCONNECT_TIMEOUT=45"]
+    assert calls == [(["flask", "--app", "run", "check-stats"], "45")]
 
 
-def test_entrypoint_command_exit_status_reaches_the_container(run_entrypoint):
-    status, calls = run_entrypoint("check-aggregate", COMMAND_EXIT="3")
-    assert status == 3
-    assert calls == ["flask --app run check-aggregate PGCONNECT_TIMEOUT=10"]
+def test_entrypoint_runs_as_a_module(monkeypatch):
+    """`python -m lumen.entrypoint <args>` (the image ENTRYPOINT) reaches main()."""
+    calls = []
+
+    def fake_execvp(file, argv):
+        calls.append(argv)
+        raise _Exec
+
+    monkeypatch.delenv("PGCONNECT_TIMEOUT", raising=False)
+    monkeypatch.setattr(sys, "argv", ["entrypoint", "check-aggregate"])
+    monkeypatch.setattr(os, "execvp", fake_execvp)
+    # runpy re-executes the module as __main__; a cached copy would make it warn.
+    monkeypatch.delitem(sys.modules, "lumen.entrypoint")
+    with pytest.raises(_Exec):
+        runpy.run_module("lumen.entrypoint", run_name="__main__")
+    assert calls == [["flask", "--app", "run", "check-aggregate"]]
+
+
+def test_dockerfile_uses_the_python_entrypoint():
+    dockerfile = (REPO / "Dockerfile").read_text()
+    assert 'ENTRYPOINT ["python", "-m", "lumen.entrypoint"]' in dockerfile
