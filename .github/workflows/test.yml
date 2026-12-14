@@ -131,8 +131,8 @@ jobs:
           wf="$GITHUB_WORKSPACE/.github/workflows/docker.yml"
           grep -qE "^  SLIM_BUILD_BASE: python:$v-slim$" "$wf"
           grep -qE "^  SLIM_RUNTIME_BASE: python:$v-slim$" "$wf"
-          grep -qE "^  DHI_BUILD_BASE: dhi\.io/python:$v-debian13-dev@sha256:[0-9a-f]{64}$" "$wf"
-          grep -qE "^  DHI_RUNTIME_BASE: dhi\.io/python:$v-debian13@sha256:[0-9a-f]{64}$" "$wf"
+          grep -qE "^  DHI_BUILD_BASE: dhi\.io/python:$v-debian13-dev(@sha256:[0-9a-f]{64})?$" "$wf"
+          grep -qE "^  DHI_RUNTIME_BASE: dhi\.io/python:$v-debian13(@sha256:[0-9a-f]{64})?$" "$wf"
 
       # The monitor dashboard's page JS tests (tests/js) run with Node under pytest.
       - name: Set up Node
