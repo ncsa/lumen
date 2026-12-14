@@ -35,7 +35,7 @@ Lumen's REST API endpoints, and which provider's API each one follows.
 
 ✓ = the endpoint follows that provider's official API, so that provider's SDKs and tools can call it; a ✓ under **Lumen only** marks an endpoint that exists only in Lumen.
 
-| Method | Path | Description | OpenAI | Anthropic | Lumen only |
+| Method | Path | Description | OpenAI-compatible | Anthropic-compatible | Lumen only |
 |--------|------|-------------|:------:|:---------:|:----------:|
 | `GET` | `/v1/models` | List available models | ✓ | | |
 | `GET` | `/v1/models/<id>` | Retrieve details for a single model | ✓ | | |
