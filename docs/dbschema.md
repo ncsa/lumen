@@ -67,6 +67,9 @@ erDiagram
         bigint ttl
         datetime approved_at
         int api_key_id FK
+        string requested_project
+        int project_entity_id FK
+        string denial_reason
     }
 
     model_configs {
@@ -284,6 +287,7 @@ erDiagram
     entities |o--o{ api_keys : "created"
     entities |o--o{ api_keys : "revoked"
     entities |o--o{ auth_requests : "approves"
+    entities |o--o{ auth_requests : "project key for"
     api_keys |o--o{ auth_requests : "minted at claim"
     api_keys |o--o{ request_logs : "used by"
     entities ||--o| entity_limits : "has"
@@ -395,7 +399,7 @@ API keys that entities (users or projects) use to authenticate against the proxy
 | `key_hint` | String(32) | YES | Last few characters of the raw key shown in the UI for identification |
 | `key_type` | String(16) | NO | `normal` (default), `admin` or `monitoring`; the column, never the key prefix, decides what the key may do. A normal key uses the proxy API and is billed. Admin and monitoring keys are never billed and are refused on the proxy routes and `/v1/usage` (403); both list every active model on `/v1/models` with `?tokens=true` metrics, and only an admin key may use the admin API. They work only while their owner is active and in the `admins` list (401 otherwise), and every request that authenticates with one adds 1 to its `requests` and sets `last_used_at`, also when the route then refuses the key type. Existing keys, including project and OAuth keys, were set to `normal` by migration `b7c9d1e3f5a7`. |
 | `revoked_at` | DateTime | YES | UTC time the key was revoked; null while the key is usable. Approximate (`last_used_at`, else `created_at`, else the migration time) for keys revoked before this column existed. |
-| `expires_at` | DateTime | YES | UTC time the key expires; null if it never expires. Set when the key is created, from the chosen TTL (capped by and defaulting to `api.keys.ttl`; for OAuth keys, the approved `auth_requests.ttl` counted from mint, including when an OAuth overwrite refreshes the key in place), and when its expiry is edited. A background job (and the API on use) revokes an overdue key by setting `revoked_at` to this value, with `revoked_by_entity_id` left null. Indexed (`ix_api_keys_expires_at`). |
+| `expires_at` | DateTime | YES | UTC time the key expires; null if it never expires. Set when the key is created, from the chosen TTL (capped by the key type's maximum, `api.keys.max_ttl`, `max_admin_ttl` or `max_monitor_ttl`, and defaulting to `api.keys.default_ttl` lowered to that maximum; for OAuth keys, the approved `auth_requests.ttl` counted from mint, including when an OAuth overwrite refreshes the key in place), and when its expiry is edited. When a key type's maximum is lowered, a background job lowers this to now plus that maximum on every live key of the type that expires later, Never (null) included. A background job (and the API on use) revokes an overdue key by setting `revoked_at` to this value, with `revoked_by_entity_id` left null. Indexed (`ix_api_keys_expires_at`). |
 | `requests` | Integer | NO | Cumulative request count made with this key: billed requests for a normal key, every authenticated request for an admin or monitoring key |
 | `input_tokens` | BigInteger | NO | Cumulative input tokens consumed via this key |
 | `output_tokens` | BigInteger | NO | Cumulative output tokens produced via this key |
@@ -440,13 +444,17 @@ Pending or handled API-key requests created by the OAuth device flow (`/oauth/de
 | `auth_code_expires_at` | DateTime | YES | UTC expiry of the authorization code (60s after approval) |
 | `entity_id` | Integer (FK → entities) | YES | Approving entity; set at approval. Cascades on delete. |
 | `overwrite` | Boolean | NO | Approver agreed to replace an existing same-name key (executed at mint). Default `false`. |
-| `ttl` | BigInteger | YES | Key TTL in seconds (`0` = never): the `ttl` the request asked for (null if none), replaced at approval by the approver's choice, checked against the `api.keys.ttl` cap. The minted key's `expires_at` is mint time plus this. |
+| `ttl` | BigInteger | YES | Key TTL in seconds (`0` = never): the `ttl` the request asked for (null if none), replaced at approval by the approver's choice, checked against the `api.keys.max_ttl` cap. The minted key's `expires_at` is mint time plus this, then clamped to the current `api.keys.max_ttl`. |
 | `approved_at` | DateTime | YES | UTC approval timestamp |
 | `api_key_id` | Integer (FK → api_keys) | YES | Key minted at claim; retained to revoke on authorization-code replay. SET NULL on key delete. |
+| `requested_project` | String(256) | YES | Raw `project` value the requester sent (a project UUID or name, unverified); null for a personal key request. Resolved only once a user is logged in, so an anonymous request cannot probe which projects exist. |
+| `project_entity_id` | Integer (FK → entities) | YES | Project the key is minted for, resolved from `requested_project` at approval; null for a personal key. Foreign key `fk_auth_requests_project_entity_id`, cascades on delete. |
+| `denial_reason` | String(512) | YES | Reason the token endpoint returns as `error_description` with `access_denied`; set in the same guarded update that denies the request (project access or one-key rule), null for a plain deny. Built only from `requested_project`, so renaming or deleting the project later does not change it. |
 
 **Notes:**
 - Device flow: `device_code_hash` + `user_code` populated at creation; `auth_code_*` columns stay null. Code flow is the mirror image.
 - A claimed request whose minted key is later deleted keeps `api_key_id` null (SET NULL).
+- A project key request (`requested_project` set) mints a key with `api_keys.entity_id` = `project_entity_id` and `created_by_entity_id` = the approver (`entity_id`).
 
 ---
 

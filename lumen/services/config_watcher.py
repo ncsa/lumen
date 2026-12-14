@@ -9,8 +9,9 @@ import yaml
 from markupsafe import Markup
 
 from lumen.commands import model_alias_config_errors, sync_models_from_yaml
+from lumen.extensions import is_valid_rate_limit
 from lumen.services import model_cache
-from lumen.services.key_expiry import parse_key_ttl
+from lumen.services.key_expiry import ADMIN_KEY_MAX_TTL, parse_key_ttl
 from lumen.services.stats_fold import DEFAULT_FOLD_INTERVAL, DEFAULT_FOLD_LAG
 
 _ANNOUNCEMENT_ALLOWED_TAGS = {"a", "b", "br", "em", "i", "li", "ol", "p", "strong", "ul"}
@@ -91,6 +92,32 @@ def removed_config_key_errors(data: dict) -> list[str]:
     return errors
 
 
+RATE_LIMIT_CHAT_AND_LIMIT_ERROR = (
+    "rate_limiting: set either 'chat' or the deprecated 'limit', not both "
+    "('limit' is the old name of 'chat' and is removed in 2.7.0)"
+)
+
+
+def rate_limiting_config_errors(data) -> list[str]:
+    """Errors in the ``rate_limiting`` section.
+
+    Both ``chat`` and ``limit`` is one. So is a ``chat`` or ``limit`` value that
+    flask-limiter cannot parse: it would silently drop it and leave every
+    generating route uncapped.
+    """
+    rl_cfg = data.get("rate_limiting") if isinstance(data, dict) else None
+    if not isinstance(rl_cfg, dict):
+        return []
+    if "chat" in rl_cfg and "limit" in rl_cfg:
+        return [RATE_LIMIT_CHAT_AND_LIMIT_ERROR]
+    return [
+        f"rate_limiting.{key}: {rl_cfg[key]!r} is not a valid rate limit "
+        "(expected e.g. '30 per minute')"
+        for key in ("chat", "limit")
+        if key in rl_cfg and not is_valid_rate_limit(rl_cfg[key])
+    ]
+
+
 def validate_config_structure(data) -> list:
     """Structural check on a config about to be written to disk.
 
@@ -105,12 +132,15 @@ def validate_config_structure(data) -> list:
     if not config_version_ok(data):
         errors.append("version: 3 is required")
     errors.extend(removed_config_key_errors(data))
+    errors.extend(rate_limiting_config_errors(data))
     keys_cfg = _resolve_path(data, ("api", "keys"))
-    if isinstance(keys_cfg, dict) and "ttl" in keys_cfg:
-        try:
-            parse_key_ttl(keys_cfg["ttl"])
-        except ValueError:
-            errors.append("api.keys.ttl must be 0 or a duration such as 12h, 30d or 8w")
+    if isinstance(keys_cfg, dict):
+        for name in KEY_TTL_SETTINGS:
+            if name in keys_cfg:
+                try:
+                    parse_key_ttl(keys_cfg[name])
+                except ValueError:
+                    errors.append(f"api.keys.{name} must be 0 or a duration such as 12h, 30d or 8w")
     stats_cfg = data.get("stats")
     if stats_cfg is not None:
         if not isinstance(stats_cfg, dict):
@@ -245,22 +275,33 @@ def _non_negative_int(value, default: int, key: str) -> int:
     return parsed
 
 
-def _key_ttl(keys_cfg: dict) -> int:
-    """``api.keys.ttl`` in seconds, or 0 (keys never expire) with a warning if invalid.
+# api.keys TTL settings, each 0 or <n>h|d|w; ttl is the deprecated fallback for max_ttl.
+KEY_TTL_SETTINGS = ("ttl", "max_ttl", "max_admin_ttl", "max_monitor_ttl", "default_ttl")
 
-    Absent means 0 silently; a present but blank, negative or malformed value warns.
-    """
-    if "ttl" not in keys_cfg:
-        return 0
+
+def _key_ttl(keys_cfg: dict, name: str, unset):
+    """``api.keys.<name>`` in seconds, or ``unset`` when absent, or with a warning when invalid."""
+    if name not in keys_cfg:
+        return unset
     try:
-        return parse_key_ttl(keys_cfg["ttl"])
+        return parse_key_ttl(keys_cfg[name])
     except ValueError:
         logger.warning(
-            "config.yaml: api.keys.ttl must be 0 or a duration such as 12h, 30d or 8w, "
-            "got %r — using 0 (keys never expire)",
-            keys_cfg["ttl"],
+            "config.yaml: api.keys.%s must be 0 or a duration such as 12h, 30d or 8w, got %r — using %s",
+            name, keys_cfg[name], "no value" if unset is None else unset,
         )
-        return 0
+        return unset
+
+
+def _key_max_ttl(keys_cfg: dict) -> int:
+    """``api.keys.max_ttl`` in seconds (0 = no limit), falling back to the deprecated ``api.keys.ttl``."""
+    if "max_ttl" in keys_cfg:
+        if "ttl" in keys_cfg:
+            logger.warning("config.yaml: api.keys.ttl is deprecated and ignored because api.keys.max_ttl is set.")
+        return _key_ttl(keys_cfg, "max_ttl", 0)
+    if "ttl" in keys_cfg:
+        logger.warning("config.yaml: api.keys.ttl is deprecated and removed in 2.7; use api.keys.max_ttl.")
+    return _key_ttl(keys_cfg, "ttl", 0)
 
 
 def apply_hot_config(app, yaml_data: dict):
@@ -348,14 +389,24 @@ def apply_hot_config(app, yaml_data: dict):
         stats_cfg.get("fold_interval"), DEFAULT_FOLD_INTERVAL, "stats.fold_interval")
     app.config["STATS_FOLD_LAG"] = _positive_seconds(stats_cfg.get("fold_lag"), DEFAULT_FOLD_LAG, "stats.fold_lag")
 
-    # Max and default API key lifetime; fixed into each key's expires_at when it is created.
+    # Max API key lifetime per key type and the default lifetime (see key_expiry);
+    # fixed into each key's expires_at when it is created.
     api_cfg = yaml_data.get("api")
     keys_cfg = (api_cfg.get("keys") if isinstance(api_cfg, dict) else None) or {}
-    app.config["KEY_TTL"] = _key_ttl(keys_cfg if isinstance(keys_cfg, dict) else {})
+    keys_cfg = keys_cfg if isinstance(keys_cfg, dict) else {}
+    app.config["KEY_TTL"] = _key_max_ttl(keys_cfg)
+    app.config["KEY_MAX_ADMIN_TTL"] = _key_ttl(keys_cfg, "max_admin_ttl", ADMIN_KEY_MAX_TTL)
+    app.config["KEY_MAX_MONITOR_TTL"] = _key_ttl(keys_cfg, "max_monitor_ttl", 0)
+    app.config["KEY_DEFAULT_TTL"] = _key_ttl(keys_cfg, "default_ttl", None)
 
+    # api.monitoring.token is deprecated and removed in 2.7: warn on every config
+    # load while it is active (truthy, the same test the auth code uses). Also,
     # api_key_required refuses non-ASCII bearer tokens, so such a monitor token
     # can never match. Never log the value: it is a credential.
     monitor_token = _resolve_path(yaml_data, ("api", "monitoring", "token"))
+    if monitor_token:
+        logger.warning("config.yaml: api.monitoring.token is deprecated and removed in 2.7; "
+                       "use a monitoring key (sk_monitor_).")
     if isinstance(monitor_token, str) and not monitor_token.isascii():
         logger.warning("config.yaml: api.monitoring.token contains non-ASCII characters, so no client can use it.")
 
@@ -655,6 +706,7 @@ def _watcher(app, config_path):
                 if not config_version_ok(new_data or {}):
                     config_errors.append(CONFIG_VERSION_ERROR)
                 config_errors.extend(removed_config_key_errors(new_data or {}))
+                config_errors.extend(rate_limiting_config_errors(new_data or {}))
                 if config_errors:
                     logger.error("config_watcher: reload skipped — %s", "; ".join(config_errors))
                     continue

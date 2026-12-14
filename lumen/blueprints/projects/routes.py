@@ -323,7 +323,17 @@ def detail(sid):
     # Flags for the template only; the routes below enforce the same rules.
     can_manage = admin or caller_role == "owner"
     can_add_members = can_manage or caller_role == "manager"
-    key_limit_reached = plain_user and any(k.revoked_at is None for k in data["api_keys"])
+    # Only members create keys (admins included), and the 'user'-role limit
+    # applies to anyone who joined as 'user', as in create_project_key().
+    can_create_keys = caller_role is not None
+    key_limit_reached = (
+        caller_role == "user"
+        and project.owner_entity_id != entity_id
+        and any(
+            k.revoked_at is None and k.created_by_entity_id == entity_id
+            for k in data["api_keys"]
+        )
+    )
 
     h = hashlib.md5(project.name.strip().lower().encode(), usedforsecurity=False).hexdigest()
     gravatar_url = f"https://www.gravatar.com/avatar/{h}?s=230&d=identicon&f=y"
@@ -345,6 +355,7 @@ def detail(sid):
         caller_role=caller_role,
         can_manage=can_manage,
         can_add_members=can_add_members,
+        can_create_keys=can_create_keys,
         key_limit_reached=key_limit_reached,
         show_key_creators=not plain_user,
         can_acknowledge=not plain_user,
@@ -698,22 +709,23 @@ def create_project_key(sid):
     entity_id = g.entity_id
     project = _project_or_404(sid)
     sid = project.id
-    admin = is_admin(db.session.get(Entity, entity_id))
 
     # Authorize from the caller's locked membership row, not an earlier read:
     # a removal that commits first leaves no row, so the caller is refused;
     # concurrent creates cannot both pass the one-key check; and a demotion
     # cannot interleave with a manager's create (the lock is a no-op on SQLite).
+    # Only members create keys, global admins included: an admin joins the
+    # project first, and the role they joined with decides, as for anyone else.
     role = db.session.scalar(
         select(EntityManager.role)
         .filter_by(user_entity_id=entity_id, project_entity_id=sid)
         .with_for_update()
     )
-    if role is None and not admin:
+    if role is None:
         db.session.rollback()
-        abort(HTTPStatus.FORBIDDEN)
+        return jsonify({"error": "join the project to create a key in it"}), HTTPStatus.FORBIDDEN
     db.session.refresh(project)
-    if not admin and role == "user" and project.owner_entity_id != entity_id:
+    if role == "user" and project.owner_entity_id != entity_id:
         has_key = db.session.scalar(
             select(APIKey.id).where(
                 APIKey.entity_id == sid,

@@ -16,9 +16,17 @@ from sqlalchemy.exc import IntegrityError
 from lumen.blueprints.help.routes import DOCS_DIR, _substitute_actual_host
 from lumen.blueprints.metrics.middleware import observe_stream_abort
 from lumen.commands import RESERVED_MODEL_ID_SUFFIX
-from lumen.extensions import db, limiter
+from lumen.extensions import (
+    _rate_limiting_cfg,
+    _warn_rate_limit_once,
+    db,
+    is_valid_rate_limit,
+    limiter,
+    resolve_chat_limit,
+)
 from lumen.models.api_key import KEY_TYPE_NORMAL
 from lumen.models.entity_balance import EntityBalance
+from lumen.models.entity_manager import get_project_role
 from lumen.models.entity_model_consent import EntityModelConsent
 from lumen.models.model_config import accepts_audio_input, is_embedding_model
 from lumen.services import model_cache, request_rates
@@ -32,8 +40,10 @@ from lumen.services.llm import (
     bill_request,
     capture_request_timing,
     check_coin_budget,
+    connection_error_may_hold_credentials,
     consent_rows,
     consent_state,
+    describe_connection_error,
     estimate_abort_usage,
     get_model_access_status,
     get_pool_limit,
@@ -145,14 +155,54 @@ def _api_key_id():
 
 
 def _api_limit():
-    cfg = current_app.config.get("YAML_DATA", {})
-    return cfg.get("rate_limiting", {}).get("limit", "30 per minute")
+    return resolve_chat_limit()
 
 
-# One per-key budget shared by every /v1 route that sends a request upstream
-# (chat, completions, audio, embeddings and Anthropic messages), so a key gets the
-# configured limit once in total rather than once per route.
+def _category_limit(category: str) -> str:
+    """The rate limit for ``category``: its own key, else the chat limit.
+
+    An unset key gives the category its own bucket of the chat size, not a share
+    of the chat bucket. An unparseable value warns once per value and falls back
+    to the chat limit too. The chat limit is itself always enforceable (an
+    unparseable one resolves to the default), so the category is always bounded.
+    """
+    value = _rate_limiting_cfg().get(category)
+    if value is None:
+        return resolve_chat_limit()
+    if not is_valid_rate_limit(value):
+        _warn_rate_limit_once(
+            ("invalid", category, repr(value)),
+            "rate_limiting.%s value %r is not a valid rate limit; using the chat limit.",
+            category, value,
+        )
+        return resolve_chat_limit()
+    return value
+
+
+def _category_scope(endpoint: str, category: str) -> str:
+    """Bucket scope for ``category``: one per category, never per endpoint.
+
+    flask-limiter passes the endpoint name to a callable scope; ignoring it keeps
+    every route of the category (both audio routes) in one shared bucket.
+    """
+    return f"api-{category}"
+
+
+# One per-key budget shared by every /v1 route that generates (chat, completions
+# and Anthropic messages), so a key gets the chat limit once in total rather than
+# once per route. Embeddings and audio each get a separate per-key bucket, so
+# indexing a large document cannot starve chat and vice versa (#756).
 api_generation_limit = limiter.shared_limit(_api_limit, scope="api", key_func=_api_key_id)
+api_embedding_limit = limiter.shared_limit(
+    lambda: _category_limit("embedding"),
+    scope=lambda endpoint: _category_scope(endpoint, "embedding"),
+    key_func=_api_key_id,
+)
+api_audio_limit = limiter.shared_limit(
+    lambda: _category_limit("audio"),
+    scope=lambda endpoint: _category_scope(endpoint, "audio"),
+    key_func=_api_key_id,
+)
 
 
 def _monitor_metrics() -> dict | None:
@@ -314,12 +364,25 @@ def _classify_upstream_error(exc, context: str):
     401/403: those answer Lumen's own backend credential, which the caller has
     already got past with their key and cannot fix. They, and everything else,
     are upstream failures and become a generic 500.
+
+    An unreachable endpoint (``APIConnectionError``, including
+    ``APITimeoutError``) is an operational state, not a bug: it logs one
+    WARNING line with the root cause instead of the chained httpcore -> httpx
+    -> openai traceback, which stays available at DEBUG unless it may quote
+    the request headers (the API key).
     """
     if (isinstance(exc, openai.APIStatusError) and HTTPStatus.BAD_REQUEST <= exc.status_code < HTTPStatus.INTERNAL_SERVER_ERROR
             and exc.status_code not in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN)):
         msg, err_type = _upstream_error_detail(exc)
         logger.warning("%s (upstream %s): %s", context, exc.status_code, msg)
         return msg, err_type or "invalid_request_error", HTTPStatus(exc.status_code)
+    if isinstance(exc, openai.APIConnectionError):
+        logger.warning("%s: endpoint unreachable: %s", context, describe_connection_error(exc))
+        if connection_error_may_hold_credentials(exc):
+            logger.debug("%s: endpoint unreachable, traceback withheld: it may contain the API key", context)
+        else:
+            logger.debug("%s: endpoint unreachable, full chain", context, exc_info=True)
+        return "Upstream error. Please try again.", "api_error", HTTPStatus.INTERNAL_SERVER_ERROR
     logger.exception(context)
     return "Upstream error. Please try again.", "api_error", HTTPStatus.INTERNAL_SERVER_ERROR
 
@@ -564,6 +627,15 @@ def acknowledge_model(model_id):
     # is otherwise permitted to use can be acknowledged.
     if get_model_access_status(entity_id, config.id) == "blocked" or get_pool_limit(entity_id) is None:
         return _err(f"Model '{model_id}' not found", status=HTTPStatus.NOT_FOUND)
+    # An acknowledgement made with a project key binds the whole project, so,
+    # as on the project page, only owners and managers may make it. The key
+    # creator's current role decides, read on every call; a creator who left
+    # the project or a key with no recorded creator cannot acknowledge.
+    if g.entity.entity_type == "project":
+        creator_id = g.api_key.created_by_entity_id
+        if creator_id is None or get_project_role(creator_id, entity_id) not in ("owner", "manager"):
+            return _err("models for this project are acknowledged by a project owner or manager",
+                        "permission_error", HTTPStatus.FORBIDDEN)
 
     row = db.session.execute(select(EntityModelConsent).filter_by(entity_id=entity_id, model_config_id=config.id)).scalar_one_or_none()
     if config.needs_ack or config.early_access:
@@ -1164,14 +1236,14 @@ def _do_audio(kind: str):
 
 @api_bp.route("/audio/transcriptions", methods=["POST"])
 @api_key_required
-@api_generation_limit
+@api_audio_limit
 def audio_transcriptions():
     return _do_audio("transcriptions")
 
 
 @api_bp.route("/audio/translations", methods=["POST"])
 @api_key_required
-@api_generation_limit
+@api_audio_limit
 def audio_translations():
     return _do_audio("translations")
 
@@ -1193,7 +1265,7 @@ def _valid_embedding_input(value) -> bool:
 
 @api_bp.route("/embeddings", methods=["POST"])
 @api_key_required
-@api_generation_limit
+@api_embedding_limit
 def embeddings():
     """OpenAI-compatible embeddings, billed per input token at the input price.
 

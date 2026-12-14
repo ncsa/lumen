@@ -1161,6 +1161,14 @@ def test_help_lists_aliases_flags(home, lumen_server):
     assert b"--no-aliases     Skip alias entries" in r.stdout
 
 
+def test_help_says_ttl_defaults_to_the_servers_default(home, lumen_server):
+    port = lumen_server.server_address[1]
+    r = run_script(home, port, args=["--help"])
+    assert r.returncode == 0, r.stderr
+    assert b"8w (default: the server's default)." in r.stdout
+    assert b"server's maximum" not in r.stdout
+
+
 def _opencode_models(home):
     cfg = json.loads((home / ".config" / "opencode" / "opencode.json").read_text())
     return set(cfg["provider"]["lumen"]["models"])
@@ -1837,3 +1845,441 @@ def test_key_never_on_jq_command_line(home, lumen_server, tmp_path, args):
     else:
         config = json.loads((home / ".config" / "opencode" / "opencode.json").read_text())
         assert config["provider"]["lumen"]["options"]["apiKey"] == "sk_stored_key_000"
+
+
+# --- --project ----------------------------------------------------------------
+
+PROJECT_UUID = "0b9e2c1e-6a4f-4f3e-9d63-0e1c3a7b5d21"
+
+
+def key_projects(home):
+    return home / ".config" / "lumen" / "key_projects.json"
+
+
+def grant(key=TEST_KEY):
+    return (200, {"access_token": key, "token_type": "Bearer", "approved_by": "a@b"})
+
+
+@pytest.mark.parametrize("flag", ["--project", "-p"])
+def test_project_sent_and_recorded(home, lumen_server, flag):
+    port = lumen_server.server_address[1]
+    lumen_server.token_queue = [grant()]
+    r = run_script(home, port, args=["--no-opencode", flag, PROJECT_UUID])
+    assert r.returncode == 0, r.stderr
+    assert lumen_server.auth_forms[0]["project"] == [PROJECT_UUID]
+    assert f"for project {PROJECT_UUID}:" in r.stdout.decode()
+    assert json.loads(key_projects(home).read_text()) == {host_key(port): PROJECT_UUID}
+    assert stat.S_IMODE(key_projects(home).stat().st_mode) == 0o600
+    # keys.json keeps its {host: key} format.
+    assert json.loads(keys_json(home).read_text()) == {host_key(port): TEST_KEY}
+    assert not list(keys_json(home).parent.glob(".keys.tmp.*"))
+
+
+def test_project_record_per_host_and_reused(home, lumen_server):
+    port = lumen_server.server_address[1]
+    server_b = ThreadingHTTPServer(("127.0.0.1", 0), FakeLumen)
+    server_b.hits, server_b.auth_forms, server_b.auth_extra = {}, [], {}
+    server_b.prefix, server_b.token_queue = "", [grant("sk_host_b_key_00000")]
+    thread = threading.Thread(target=server_b.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port_b = server_b.server_address[1]
+        lumen_server.token_queue = [grant()]
+        r = run_script(home, port, args=["--no-opencode", "--project", "Team A"])
+        assert r.returncode == 0, r.stderr
+        r = run_script(home, port_b, args=["--no-opencode"])
+        assert r.returncode == 0, r.stderr
+        assert "project" not in server_b.auth_forms[0]
+    finally:
+        server_b.shutdown()
+        server_b.server_close()
+    assert json.loads(key_projects(home).read_text()) == {
+        host_key(port): "Team A", host_key(port_b): ""}
+    assert json.loads(keys_json(home).read_text()) == {
+        host_key(port): TEST_KEY, host_key(port_b): "sk_host_b_key_00000"}
+    r = run_script(home, port, args=["--no-opencode", "--project", "Team A"])
+    assert r.returncode == 0, r.stderr
+    assert f"LUMEN_API_KEY={TEST_KEY}" in r.stdout.decode()
+    assert lumen_server.hits["/oauth/device_authorization"] == 1
+
+
+@pytest.mark.parametrize("recorded", ["no file", "no entry", "other", "", "Mine"])
+def test_project_requested_with_other_or_no_record_logs_in(home, lumen_server, recorded):
+    """Only the exact project string recorded for the host is reused."""
+    port = lumen_server.server_address[1]
+    store_test_key(home, port)
+    if recorded != "no file":
+        key_projects(home).write_text(json.dumps({} if recorded == "no entry" else {host_key(port): recorded}))
+    lumen_server.token_queue = [grant()]
+    r = run_script(home, port, args=["--no-opencode", "--project", "mine"])
+    assert r.returncode == 0, r.stderr
+    assert lumen_server.auth_forms[0]["project"] == ["mine"]
+    assert json.loads(keys_json(home).read_text())[host_key(port)] == TEST_KEY
+    assert json.loads(key_projects(home).read_text())[host_key(port)] == "mine"
+
+
+def test_project_requested_ignores_inherited_and_embedded_keys(home, lumen_server):
+    port = lumen_server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    write_config(home, base, "sk_embedded_key_000")
+    lumen_server.token_queue = [grant()]
+    r = run_script(home, port, args=["--project", "mine"],
+                   env_extra={"LUMEN_API_KEY": "sk_from_env_00000"})
+    assert r.returncode == 0, r.stderr
+    assert lumen_server.hits["/oauth/device_authorization"] == 1
+    assert lumen_options(home / ".config" / "opencode" / "opencode.json")["apiKey"] == TEST_KEY
+
+
+def test_personal_run_after_project_login_logs_in_again(home, lumen_server):
+    port = lumen_server.server_address[1]
+    store_test_key(home, port)
+    key_projects(home).write_text(json.dumps({host_key(port): "Team A"}))
+    lumen_server.token_queue = [grant()]
+    r = run_script(home, port, args=["--no-opencode"])
+    assert r.returncode == 0, r.stderr
+    assert "project" not in lumen_server.auth_forms[0]
+    assert "for project" not in r.stdout.decode()
+    assert json.loads(key_projects(home).read_text()) == {host_key(port): ""}
+    assert json.loads(keys_json(home).read_text())[host_key(port)] == TEST_KEY
+
+
+@pytest.mark.parametrize("record", [None, ""])
+def test_personal_run_reuses_personal_or_unrecorded_key(home, lumen_server, record):
+    port = lumen_server.server_address[1]
+    store_test_key(home, port)
+    if record is not None:
+        key_projects(home).write_text(json.dumps({host_key(port): record}))
+    r = run_script(home, port, args=["--no-opencode"])
+    assert r.returncode == 0, r.stderr
+    assert "sk_stored_key_000" in r.stdout.decode()
+    assert "/oauth/device_authorization" not in lumen_server.hits
+
+
+def test_access_denied_prints_description(home, lumen_server):
+    port = lumen_server.server_address[1]
+    reason = "the approving account is not a member of project 'x', or the project does not exist or is inactive"
+    lumen_server.token_queue = [(400, {"error": "access_denied", "error_description": reason + "\u001b[31m"})]
+    r = run_script(home, port, args=["--no-opencode", "--project", "x"])
+    assert r.returncode != 0
+    assert f"authorization denied: {reason}[31m".encode() in r.stderr
+    assert b"\x1b" not in r.stderr
+    assert not keys_json(home).exists()
+
+
+def test_access_denied_without_description(home, lumen_server):
+    port = lumen_server.server_address[1]
+    lumen_server.token_queue = [(400, {"error": "access_denied"})]
+    r = run_script(home, port, args=["--no-opencode"])
+    assert r.returncode != 0
+    assert r.stderr.decode().strip().endswith("authorization denied")
+
+
+def test_help_lists_project(home, lumen_server):
+    r = run_script(home, args=["--help"])
+    assert r.returncode == 0
+    assert b"-p, --project PROJECT" in r.stdout
+
+
+def bearers(server):
+    return [a.removeprefix("Bearer ") for a in server.auths]
+
+
+def test_project_runs_with_inherited_personal_key_use_the_project_key(home, lumen_server):
+    """The calling shell keeps its personal key exported; every --project run
+    must still send the saved project key, not the inherited one."""
+    port = lumen_server.server_address[1]
+    env = {"LUMEN_API_KEY": "sk_personal_env_00"}
+    lumen_server.token_queue = [grant()]
+    for _ in range(2):
+        r = run_script(home, port, args=["--project", "mine"], env_extra=env)
+        assert r.returncode == 0, r.stderr
+    assert lumen_server.hits["/oauth/device_authorization"] == 1
+    assert bearers(lumen_server) == [TEST_KEY, TEST_KEY]
+    assert not (home / ".config" / "lumen" / ".keys.lock").exists()
+
+
+def test_personal_runs_with_inherited_project_key_use_the_personal_key(home, lumen_server):
+    """The reverse switch: the shell still exports the project key after a
+    personal login, and later personal runs must not send it."""
+    port = lumen_server.server_address[1]
+    keys = keys_json(home)
+    keys.parent.mkdir(parents=True)
+    keys.write_text(json.dumps({host_key(port): "sk_project_key_000"}))
+    key_projects(home).write_text(json.dumps({host_key(port): "mine"}))
+    env = {"LUMEN_API_KEY": "sk_project_key_000"}
+    lumen_server.token_queue = [grant()]
+    for _ in range(2):
+        r = run_script(home, port, env_extra=env)
+        assert r.returncode == 0, r.stderr
+    assert lumen_server.hits["/oauth/device_authorization"] == 1
+    assert "project" not in lumen_server.auth_forms[0]
+    assert bearers(lumen_server) == [TEST_KEY, TEST_KEY]
+    # Back to the project: the saved key is personal now, so a new login runs.
+    lumen_server.token_queue = [grant("sk_project_key_111")]
+    r = run_script(home, port, args=["--project", "mine"], env_extra=env)
+    assert r.returncode == 0, r.stderr
+    assert lumen_server.hits["/oauth/device_authorization"] == 2
+    assert bearers(lumen_server)[-1] == "sk_project_key_111"
+
+
+def test_project_names_differing_by_trailing_newline_are_distinct(home, lumen_server):
+    port = lumen_server.server_address[1]
+    lumen_server.token_queue = [grant(), grant("sk_second_key_0000")]
+    for project in ("x\n", "x"):
+        r = run_script(home, port, args=["--no-opencode", "--project", project])
+        assert r.returncode == 0, r.stderr
+    assert [f["project"] for f in lumen_server.auth_forms] == [["x\n"], ["x"]]
+    assert json.loads(key_projects(home).read_text()) == {host_key(port): "x"}
+
+
+@pytest.mark.parametrize("content", ['{"127.0.0.1:1": "a"', "[]", '{"h": 1}', ""])
+@pytest.mark.parametrize("args", [[], ["--project", "mine"], ["--relogin"]])
+def test_invalid_key_projects_stops_before_any_request(home, lumen_server, content, args):
+    port = lumen_server.server_address[1]
+    store_test_key(home, port)
+    key_projects(home).write_text(content)
+    r = run_script(home, port, args=args)
+    assert r.returncode != 0
+    assert b"cannot read" in r.stderr and b"key_projects.json" in r.stderr
+    assert lumen_server.hits == {}
+    assert json.loads(keys_json(home).read_text()) == {host_key(port): "sk_stored_key_000"}
+    assert not (home / ".config" / "lumen" / ".keys.lock").exists()
+
+
+def test_failed_record_write_saves_neither_file(home, lumen_server, tmp_path):
+    """If key_projects.json cannot be written, keys.json keeps the old key, so
+    the next personal run does not send the new project key."""
+    port = lumen_server.server_address[1]
+    store_test_key(home, port)
+    key_projects(home).write_text("{}")
+    real_jq = shutil.which("jq")
+    bindir = tmp_path / "jqbin"
+    bindir.mkdir()
+    (bindir / "jq").write_text(
+        "#!/bin/sh\n"
+        'case "$*" in *key_projects.json*) case "$*" in *\'$v\'*) exit 5 ;; esac ;; esac\n'
+        f'exec {real_jq} "$@"\n')
+    (bindir / "jq").chmod(0o755)
+    lumen_server.token_queue = [grant()]
+    r = run_script(home, port, args=["--project", "mine"],
+                   env_extra={"PATH": f"{bindir}:{NO_SLEEP_BIN}:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin"})
+    assert r.returncode != 0
+    assert b"the new key was not saved" in r.stderr
+    assert TEST_KEY.encode() not in r.stderr
+    assert json.loads(keys_json(home).read_text()) == {host_key(port): "sk_stored_key_000"}
+    assert json.loads(key_projects(home).read_text()) == {}
+    lumen_dir = home / ".config" / "lumen"
+    assert not list(lumen_dir.glob(".keys.tmp.*"))
+    assert not (lumen_dir / ".keys.lock").exists()
+    r = run_script(home, port)
+    assert r.returncode == 0, r.stderr
+    assert bearers(lumen_server) == ["sk_stored_key_000"]
+
+
+def test_held_lock_stops_run(home, lumen_server):
+    port = lumen_server.server_address[1]
+    store_test_key(home, port)
+    (home / ".config" / "lumen" / ".keys.lock").mkdir()
+    r = run_script(home, port, args=["--project", "mine"])
+    assert r.returncode != 0
+    assert b".keys.lock is held by another lumen.sh run" in r.stderr
+    assert lumen_server.hits == {}
+
+
+def test_failed_second_rename_refuses_reuse_until_a_new_login(home, lumen_server, tmp_path):
+    """keys.json is replaced but key_projects.json is not: the half-saved
+    project key must never be sent as a personal key, and the next run logs
+    in again and saves a consistent pair."""
+    port = lumen_server.server_address[1]
+    store_test_key(home, port)
+    key_projects(home).write_text("{}")
+    real_mv = shutil.which("mv")
+    bindir = tmp_path / "mvbin"
+    bindir.mkdir()
+    (bindir / "mv").write_text(
+        '#!/bin/sh\nfor last; do :; done\n'
+        'case "$last" in *key_projects.json) exit 1 ;; esac\n'
+        f'exec {real_mv} "$@"\n')
+    (bindir / "mv").chmod(0o755)
+    lumen_server.token_queue = [grant()]
+    r = run_script(home, port, args=["--project", "mine"],
+                   env_extra={"PATH": f"{bindir}:{NO_SLEEP_BIN}:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin"})
+    assert r.returncode != 0
+    assert b"was not fully saved" in r.stderr
+    lumen_dir = home / ".config" / "lumen"
+    # The swap happened: keys.json holds the project key, the record is old.
+    assert json.loads(keys_json(home).read_text()) == {host_key(port): TEST_KEY}
+    assert json.loads(key_projects(home).read_text()) == {}
+    assert (lumen_dir / ".keys.pending" / host_key(port)).exists()
+    assert not (lumen_dir / ".keys.lock").exists()
+    assert not list(lumen_dir.glob(".keys.tmp.*"))
+    # Recovery: a plain run refuses the half-saved key and logs in again.
+    lumen_server.token_queue = [grant("sk_personal_new_00")]
+    r = run_script(home, port)
+    assert r.returncode == 0, r.stderr
+    assert b"did not finish saving" in r.stderr
+    assert lumen_server.hits["/oauth/device_authorization"] == 2
+    assert "project" not in lumen_server.auth_forms[1]
+    assert bearers(lumen_server) == ["sk_personal_new_00"]
+    assert not (lumen_dir / ".keys.pending" / host_key(port)).exists()
+    assert json.loads(key_projects(home).read_text()) == {host_key(port): ""}
+    # The repaired pair is reused as usual.
+    r = run_script(home, port)
+    assert r.returncode == 0, r.stderr
+    assert lumen_server.hits["/oauth/device_authorization"] == 2
+    assert bearers(lumen_server) == ["sk_personal_new_00", "sk_personal_new_00"]
+
+
+def test_held_lock_message_is_safe_to_follow(home, lumen_server):
+    """Removing a stale lock after a half-finished save still refuses reuse."""
+    port = lumen_server.server_address[1]
+    store_test_key(home, port)
+    lumen_dir = home / ".config" / "lumen"
+    (lumen_dir / ".keys.lock").mkdir()
+    (lumen_dir / ".keys.pending").mkdir()
+    (lumen_dir / ".keys.pending" / host_key(port)).write_text("")
+    r = run_script(home, port)
+    assert r.returncode != 0
+    assert b"wait for it to finish" in r.stderr
+    (lumen_dir / ".keys.lock").rmdir()
+    lumen_server.token_queue = [grant()]
+    r = run_script(home, port)
+    assert r.returncode == 0, r.stderr
+    assert bearers(lumen_server) == [TEST_KEY]
+
+
+@pytest.mark.parametrize("content", ["", "\n  \n"])
+def test_blank_keys_json_still_saves_the_key(home, lumen_server, content):
+    port = lumen_server.server_address[1]
+    keys = keys_json(home)
+    keys.parent.mkdir(parents=True)
+    keys.write_text(content)
+    lumen_server.token_queue = [grant()]
+    r = run_script(home, port, args=["--project", "mine"])
+    assert r.returncode == 0, r.stderr
+    assert json.loads(keys.read_text()) == {host_key(port): TEST_KEY}
+    assert json.loads(key_projects(home).read_text()) == {host_key(port): "mine"}
+    r = run_script(home, port, args=["--project", "mine"])
+    assert r.returncode == 0, r.stderr
+    assert lumen_server.hits["/oauth/device_authorization"] == 1
+    assert bearers(lumen_server) == [TEST_KEY, TEST_KEY]
+
+
+@pytest.mark.parametrize("content", ['{"a": ', "[]", '{} {}', '"x"'])
+def test_invalid_keys_json_stops_before_any_request(home, lumen_server, content):
+    port = lumen_server.server_address[1]
+    keys = keys_json(home)
+    keys.parent.mkdir(parents=True)
+    keys.write_text(content)
+    r = run_script(home, port, args=["--project", "mine"])
+    assert r.returncode != 0
+    assert b"cannot read" in r.stderr and b"keys.json" in r.stderr
+    assert lumen_server.hits == {}
+    assert keys.read_text() == content
+
+
+def test_json_with_rejects_anything_but_one_object(tmp_path):
+    """The staging helper never yields an empty or multi-document file."""
+    with open(SCRIPT) as f:
+        script = f.read()
+    end = script.index("one_object() {")
+    funcs = script[script.index("json_with() {"):script.index("\n", end) + 1]
+    for content, ok in [("", True), ("{}", True), ('{"a":"b"}', True), ("{} {}", False), ("[]", False), ("{", False)]:
+        f = tmp_path / "f.json"
+        f.write_text(content)
+        r = subprocess.run(["bash", "-c", funcs + 'json_with "$1" h v > "$2" && one_object "$2"', "_", str(f), str(tmp_path / "out")],
+                           capture_output=True)
+        assert (r.returncode == 0) == ok, (content, r.stderr)
+        if ok:
+            assert json.loads((tmp_path / "out").read_text())["h"] == "v"
+
+
+def fail_key_projects_mv(tmp_path):
+    """PATH whose mv fails only the rename onto key_projects.json."""
+    real_mv = shutil.which("mv")
+    bindir = tmp_path / "mvbin"
+    bindir.mkdir(exist_ok=True)
+    (bindir / "mv").write_text(
+        '#!/bin/sh\nfor last; do :; done\n'
+        'case "$last" in *key_projects.json) exit 1 ;; esac\n'
+        f'exec {real_mv} "$@"\n')
+    (bindir / "mv").chmod(0o755)
+    return {"PATH": f"{bindir}:{NO_SLEEP_BIN}:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin"}
+
+
+def second_server():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeLumen)
+    server.hits, server.auth_forms, server.auth_extra, server.auths = {}, [], {}, []
+    server.prefix, server.token_queue, server.models_status = "", [], 200
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_save_on_other_host_keeps_damaged_host_pending(home, lumen_server, tmp_path):
+    """A -> B -> A: a half-saved project key on A stays refused after a
+    normal login on B clears only B's state; A then logs in afresh, sends
+    only the new personal key, and B's pair stays valid."""
+    port_a = lumen_server.server_address[1]
+    server_b = second_server()
+    try:
+        port_b = server_b.server_address[1]
+        store_test_key(home, port_a)
+        key_projects(home).write_text("{}")
+        pending = home / ".config" / "lumen" / ".keys.pending"
+        # A: project login whose second rename fails.
+        lumen_server.token_queue = [grant()]
+        r = run_script(home, port_a, args=["--project", "mine"], env_extra=fail_key_projects_mv(tmp_path))
+        assert r.returncode != 0
+        assert json.loads(keys_json(home).read_text())[host_key(port_a)] == TEST_KEY
+        assert (pending / host_key(port_a)).exists()
+        # B: a normal login saves B's pair and leaves A's mark alone.
+        server_b.token_queue = [grant("sk_host_b_key_00000")]
+        r = run_script(home, port_b, args=["--no-opencode"])
+        assert r.returncode == 0, r.stderr
+        assert (pending / host_key(port_a)).exists()
+        assert not (pending / host_key(port_b)).exists()
+        # A again, personal: a fresh login, and only its key is sent.
+        # (--opencode: B's --no-opencode was remembered in config.ini.)
+        lumen_server.token_queue = [grant("sk_personal_new_00")]
+        r = run_script(home, port_a, args=["--opencode"])
+        assert r.returncode == 0, r.stderr
+        assert lumen_server.hits["/oauth/device_authorization"] == 2
+        assert "project" not in lumen_server.auth_forms[1]
+        assert bearers(lumen_server) == ["sk_personal_new_00"]
+        assert not (pending / host_key(port_a)).exists()
+        assert json.loads(keys_json(home).read_text()) == {
+            host_key(port_a): "sk_personal_new_00", host_key(port_b): "sk_host_b_key_00000"}
+        assert json.loads(key_projects(home).read_text()) == {host_key(port_a): "", host_key(port_b): ""}
+        # B's pair is still valid: reused with no further login.
+        r = run_script(home, port_b, args=["--opencode", "-s", f"http://127.0.0.1:{port_b}"])
+        assert r.returncode == 0, r.stderr
+        assert server_b.hits["/oauth/device_authorization"] == 1
+        assert [a.removeprefix("Bearer ") for a in server_b.auths] == ["sk_host_b_key_00000"]
+    finally:
+        server_b.shutdown()
+        server_b.server_close()
+
+
+def test_several_hosts_can_be_pending_at_once(home, lumen_server, tmp_path):
+    port_a = lumen_server.server_address[1]
+    server_b = second_server()
+    try:
+        port_b = server_b.server_address[1]
+        key_projects(home).parent.mkdir(parents=True)
+        key_projects(home).write_text("{}")
+        env = fail_key_projects_mv(tmp_path)
+        lumen_server.token_queue = [grant()]
+        server_b.token_queue = [grant("sk_host_b_key_00000")]
+        assert run_script(home, port_a, args=["--no-opencode", "--project", "p"], env_extra=env).returncode != 0
+        assert run_script(home, port_b, args=["--no-opencode", "--project", "p"], env_extra=env).returncode != 0
+        pending = home / ".config" / "lumen" / ".keys.pending"
+        assert sorted(f.name for f in pending.iterdir()) == sorted([host_key(port_a), host_key(port_b)])
+        # Repairing A clears only A.
+        lumen_server.token_queue = [grant("sk_repaired_a_0000")]
+        r = run_script(home, port_a, args=["--no-opencode", "--project", "p"])
+        assert r.returncode == 0, r.stderr
+        assert lumen_server.hits["/oauth/device_authorization"] == 2
+        assert [f.name for f in pending.iterdir()] == [host_key(port_b)]
+    finally:
+        server_b.shutdown()
+        server_b.server_close()

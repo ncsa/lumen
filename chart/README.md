@@ -202,14 +202,21 @@ models:
 | `config.configEditor` | `false` | Allow editing config.yaml from the `/admin/config` UI (read-only by default since the chart manages the config) |
 | `config.defaults.models.ackMessage` | `""` | Global acknowledgement message for `needsAck` models without their own |
 | `config.defaults.tokens.max` / `refresh` / `starting` | `0` | Fallback coin pool for entities with no UI-set limit and no group pool |
-| `config.rateLimiting.limit` | `"30 per minute"` | Rate limit per user |
+| `config.rateLimiting.chat` | `""` | Rate limit per key for chat, completions and messages; empty uses the deprecated `limit` if set, else `"30 per minute"`. This and the three keys below must be empty or a flask-limiter rate such as `"120 per minute"` or `"10/second; 500/hour"`, or `helm template` fails |
+| `config.rateLimiting.embedding` | `""` | Rate limit per key for `/v1/embeddings`; empty uses the chat value in its own bucket |
+| `config.rateLimiting.audio` | `""` | Rate limit per key for `/v1/audio/*`; empty uses the chat value in its own bucket |
+| `config.rateLimiting.limit` | `""` | Deprecated (removed in 2.7.0): old name for `chat`, rendered as `chat`; setting both `chat` and `limit` fails |
 | `config.llm.connectTimeout` | `5` | Seconds to establish the connection to a model backend |
 | `config.llm.readTimeout` | `300` | Streaming calls: maximum gap between chunks (not total duration) |
 | `config.llm.requestTimeout` | `600` | Non-streaming calls: bound on the whole generation |
 | `config.llm.maxRetries` | `1` | Retries for non-streaming upstream calls (streaming calls are never retried) |
 | `config.stats.foldInterval` | `60` | Seconds between passes of the job that folds `request_logs` into the usage totals |
 | `config.stats.foldLag` | `300` | Seconds the fold window ends behind now; usage totals lag real time by about `foldLag + foldInterval` |
-| `config.api.keys.ttl` | `"0"` | Maximum and default API key lifetime: `0` (never expire) or e.g. `12h`, `30d`, `8w`; expired keys are revoked |
+| `config.api.keys.maxTtl` | `""` | Maximum lifetime of normal API keys: `0` (no limit) or e.g. `12h`, `30d`, `8w`; empty falls back to `ttl`, else `0`. Expired keys are revoked |
+| `config.api.keys.maxAdminTtl` | `""` | Maximum lifetime of admin keys (`0` = no limit); empty uses the server default of `7d` |
+| `config.api.keys.maxMonitorTtl` | `""` | Maximum lifetime of monitoring keys (`0` = no limit); empty uses the server default of no limit |
+| `config.api.keys.defaultTtl` | `""` | Default lifetime of every key type (`0` = never), lowered to that type's maximum; empty makes each type default to its maximum |
+| `config.api.keys.ttl` | `""` | Deprecated, removed in 2.7: use `maxTtl`. Used as `maxTtl` when that is empty |
 | `oauth2.serverMetadataUrl` | CILogon OIDC URL | OIDC provider metadata URL |
 | `existingSecret` | `""` | Name of pre-existing Secret with credentials |
 | `postgresql.enabled` | `true` | Deploy bundled PostgreSQL |

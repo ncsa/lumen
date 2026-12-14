@@ -1494,3 +1494,150 @@ def test_releasing_a_finished_stream_twice_leaves_the_count_intact(
     state.release(bystander)
     state.release(bystander)
     assert state.inflight == 0
+
+
+def test_chat_stream_unreachable_endpoint_logs_one_short_warning(
+    app, auth_client, test_user, test_model, test_model_endpoint, monkeypatch, caplog,
+):
+    """A connect failure upstream is one WARNING line naming the endpoint and
+    the root cause, with no traceback, and the user sees a "not reachable"
+    message instead of the generic error."""
+    import logging
+
+    import httpx2
+    import openai
+
+    from lumen.blueprints.chat import routes as chat_routes
+    with app.app_context():
+        _grant_unlimited_pool(app, test_user["id"])
+    state = _recording_live_state(monkeypatch, chat_routes)
+    dns_failure = "[Errno -2] Name or service not known"
+
+    def fake_stream(messages, model, entity_id=None, source="chat", effective=None, model_config_id=None, resolved=None):
+        request = httpx2.Request("POST", resolved.url)
+        try:
+            raise httpx2.ConnectError(dns_failure)
+        except httpx2.ConnectError as exc:
+            raise openai.APIConnectionError(request=request) from exc
+        yield  # pragma: no cover - makes this a generator function
+
+    monkeypatch.setattr(chat_routes, "send_message_stream", fake_stream)
+
+    with caplog.at_level(logging.DEBUG, logger=chat_routes.logger.name):
+        resp = _post_stream(auth_client, test_model)
+        body = b"".join(resp.response).decode()
+        resp.close()
+
+    route_records = [r for r in caplog.records if r.name == chat_routes.logger.name]
+    warnings = [r for r in route_records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "endpoint unreachable" in message
+    assert f"endpoint={test_model_endpoint['id']} http://localhost:9999/v1" in message
+    assert dns_failure in message
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING and r.exc_info]
+    # The full chain is still there for anyone running at DEBUG.
+    assert any(r.levelno == logging.DEBUG and r.exc_info for r in route_records)
+
+    assert "The model's endpoint is not reachable right now. Please try again later." in body
+    assert "An error occurred" not in body
+    assert state.admits == 1
+    assert state.releases == 1
+    assert state.inflight == 0
+
+
+def test_chat_stream_other_upstream_errors_still_log_a_traceback(
+    app, auth_client, test_user, test_model, test_model_endpoint, monkeypatch, caplog,
+):
+    """Anything that is not a connection failure keeps the ERROR traceback and
+    the generic message."""
+    import logging
+
+    from lumen.blueprints.chat import routes as chat_routes
+    with app.app_context():
+        _grant_unlimited_pool(app, test_user["id"])
+
+    def fake_stream(messages, model, entity_id=None, source="chat", effective=None, model_config_id=None, resolved=None):
+        raise RuntimeError("something else broke")
+        yield  # pragma: no cover - makes this a generator function
+
+    monkeypatch.setattr(chat_routes, "send_message_stream", fake_stream)
+
+    with caplog.at_level(logging.WARNING, logger=chat_routes.logger.name):
+        resp = _post_stream(auth_client, test_model)
+        body = b"".join(resp.response).decode()
+        resp.close()
+
+    errors = [r for r in caplog.records if r.name == chat_routes.logger.name and r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert "chat_stream error" in errors[0].getMessage()
+    assert errors[0].exc_info and errors[0].exc_info[0] is RuntimeError
+    assert "An error occurred. Please try again." in body
+    assert "not reachable" not in body
+
+
+def test_chat_stream_unreachable_endpoint_never_logs_the_api_key(
+    app, auth_client, test_user, test_model, test_model_endpoint, monkeypatch, caplog,
+):
+    """An API key the HTTP stack refuses to send (trailing space) fails as
+    ``Illegal header value b'Bearer <key>'`` wrapped in APIConnectionError.
+    Neither the WARNING nor anything at DEBUG may carry the key, and the
+    endpoint URL is logged without its credentials and query values."""
+    import logging
+    import socket
+
+    import openai
+
+    from lumen.blueprints.chat import routes as chat_routes
+    from lumen.extensions import db
+    from lumen.models.model_endpoint import ModelEndpoint
+
+    sentinel = "SENTINEL-api-key-7f3a"
+    with app.app_context():
+        _grant_unlimited_pool(app, test_user["id"])
+        ep = db.session.get(ModelEndpoint, test_model_endpoint["id"])
+        ep.url = f"http://user:{sentinel}@localhost:9999/v1?api-key={sentinel}"
+        ep.api_key = f"{sentinel} "
+        db.session.commit()
+    state = _recording_live_state(monkeypatch, chat_routes)
+
+    def fake_stream(messages, model, entity_id=None, source="chat", effective=None, model_config_id=None, resolved=None):
+        # The real SDK against a listener that never answers: the request is
+        # refused while its headers are built, before anything is sent.
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            with openai.OpenAI(base_url=f"http://127.0.0.1:{port}/v1", api_key=resolved.api_key, max_retries=0) as client:
+                client.chat.completions.create(model="m", messages=[{"role": "user", "content": "hi"}])
+        yield  # pragma: no cover - makes this a generator function
+
+    monkeypatch.setattr(chat_routes, "send_message_stream", fake_stream)
+
+    # Lumen's own loggers and the openai SDK's, at DEBUG. Third-party
+    # transport trace loggers (httpcore2.*) and SQLAlchemy's echo are not
+    # Lumen's to word and stay at their configured levels.
+    with caplog.at_level(logging.DEBUG, logger="lumen"), caplog.at_level(logging.DEBUG, logger="openai"):
+        caplog.clear()  # drop the setup UPDATE that SQLAlchemy's echo logged above
+        resp = _post_stream(auth_client, test_model)
+        body = b"".join(resp.response).decode()
+        resp.close()
+
+    formatter = logging.Formatter("%(name)s %(levelname)s %(message)s")
+    formatted = [formatter.format(r) for r in caplog.records]
+    assert any(r.name == chat_routes.logger.name and r.levelno == logging.DEBUG for r in caplog.records)
+    assert not [line for line in formatted if sentinel in line]
+
+    warnings = [r for r in caplog.records if r.name == chat_routes.logger.name and r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "endpoint unreachable" in message
+    assert f"endpoint={test_model_endpoint['id']} http://localhost:9999/v1?api-key=***" in message
+    assert "invalid request header" in message
+    assert not [r for r in caplog.records if r.name == chat_routes.logger.name and r.exc_info]
+
+    assert "The model's endpoint is not reachable right now. Please try again later." in body
+    assert sentinel not in body
+    assert state.admits == 1
+    assert state.releases == 1
+    assert state.inflight == 0

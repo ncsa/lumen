@@ -303,18 +303,34 @@ def test_non_ascii_monitor_token_in_config_does_not_break_keys(
     with caplog.at_level(logging.WARNING, logger="lumen.services.config_watcher"):
         apply_hot_config(app, yaml_data)
     warnings = [r.getMessage() for r in caplog.records if "api.monitoring.token" in r.getMessage()]
-    assert len(warnings) == 1
-    assert "mönitor-secret" not in warnings[0]
+    non_ascii = [m for m in warnings if "non-ASCII" in m]
+    assert len(non_ascii) == 1
+    assert len([m for m in warnings if "deprecated and removed in 2.7" in m]) == 1
+    assert all("mönitor-secret" not in m for m in warnings)
 
     resp = client.get("/v1/models", headers={"Authorization": f"Bearer {token}"})
     assert resp.status_code == HTTPStatus.OK
     assert test_model["model_name"] in [m["id"] for m in resp.get_json()["data"]]
 
 
-def test_ascii_monitor_token_has_no_warning(app, caplog):
+def test_ascii_monitor_token_logs_deprecation_warning(app, caplog):
     from lumen.services.config_watcher import apply_hot_config
 
     yaml_data = {**app.config.get("YAML_DATA", {}), "api": {"monitoring": {"token": "monitor-secret"}}}
+    with caplog.at_level(logging.WARNING, logger="lumen.services.config_watcher"):
+        apply_hot_config(app, yaml_data)
+    warnings = [r.getMessage() for r in caplog.records if "api.monitoring.token" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "api.monitoring.token is deprecated and removed in 2.7" in warnings[0]
+    assert not [m for m in warnings if "non-ASCII" in m]
+    assert "monitor-secret" not in caplog.text
+
+
+@pytest.mark.parametrize("monitoring", [{}, {"token": None}, {"token": ""}], ids=["unset", "null", "empty"])
+def test_inactive_monitor_token_has_no_warning(app, caplog, monitoring):
+    from lumen.services.config_watcher import apply_hot_config
+
+    yaml_data = {**app.config.get("YAML_DATA", {}), "api": {"monitoring": monitoring}}
     with caplog.at_level(logging.WARNING, logger="lumen.services.config_watcher"):
         apply_hot_config(app, yaml_data)
     assert not [r for r in caplog.records if "api.monitoring.token" in r.getMessage()]
@@ -1685,6 +1701,114 @@ def test_classify_upstream_error_only_4xx_passes_through(status, passes_through)
     else:
         assert (msg, err_type, http_status) == (
             "Upstream error. Please try again.", "api_error", HTTPStatus.INTERNAL_SERVER_ERROR)
+
+
+def _connection_error(cause):
+    """APIConnectionError chained from ``cause``, the way the openai client raises it."""
+    import httpx2
+    import openai
+    req = httpx2.Request("POST", "http://unresolvable.invalid/v1/chat/completions")
+    try:
+        try:
+            raise cause
+        except Exception as inner:
+            raise openai.APIConnectionError(request=req) from inner
+    except openai.APIConnectionError as exc:
+        return exc
+
+
+def test_classify_upstream_error_connection_error_logs_one_short_warning(caplog):
+    """An unreachable endpoint logs one WARNING with the root cause and no
+    traceback, and the /v1 response stays the generic 500. The full chain is
+    logged at DEBUG."""
+    import httpx2
+    import openai
+
+    from lumen.blueprints.api.routes import _classify_upstream_error
+    exc = _connection_error(httpx2.ConnectError("[Errno -2] Name or service not known"))
+    # Call the classifier inside an except block, as every production caller
+    # does: outside one, exc_info=True records an empty (None, None, None).
+    with caplog.at_level(logging.DEBUG, logger="lumen.blueprints.api.routes"):
+        try:
+            raise exc
+        except openai.APIConnectionError as raised:
+            result = _classify_upstream_error(raised, "upstream LLM error (endpoint=7 http://h/v1 model=m)")
+
+    assert result == ("Upstream error. Please try again.", "api_error", HTTPStatus.INTERNAL_SERVER_ERROR)
+    loud = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(loud) == 1
+    record = loud[0]
+    assert record.levelno == logging.WARNING
+    assert record.getMessage() == (
+        "upstream LLM error (endpoint=7 http://h/v1 model=m): endpoint unreachable: "
+        "[Errno -2] Name or service not known")
+    assert record.exc_info is None
+
+    debug = [r for r in caplog.records if r.levelno == logging.DEBUG]
+    assert len(debug) == 1
+    exc_type, exc_value, exc_tb = debug[0].exc_info
+    assert exc_value is exc
+    assert exc_type is type(exc)
+    assert exc_tb is not None
+    assert isinstance(exc_value.__cause__, httpx2.ConnectError)
+    assert str(exc_value.__cause__) == "[Errno -2] Name or service not known"
+
+
+def test_classify_upstream_error_timeout_is_endpoint_unreachable(caplog):
+    """APITimeoutError is an APIConnectionError: same short warning, 'timed out'."""
+    import httpx2
+    import openai
+
+    from lumen.blueprints.api.routes import _classify_upstream_error
+    exc = openai.APITimeoutError(request=httpx2.Request("POST", "http://h/v1/chat/completions"))
+    with caplog.at_level(logging.WARNING, logger="lumen.blueprints.api.routes"):
+        result = _classify_upstream_error(exc, "ctx")
+
+    assert result == ("Upstream error. Please try again.", "api_error", HTTPStatus.INTERNAL_SERVER_ERROR)
+    assert [(r.levelno, r.getMessage(), r.exc_info) for r in caplog.records] == [
+        (logging.WARNING, "ctx: endpoint unreachable: timed out", None)]
+
+
+def test_classify_upstream_error_connection_error_never_logs_credential_chain(caplog):
+    """A chain that quotes the request headers (an illegal API key) is never
+    logged, not even as a DEBUG traceback."""
+    from lumen.blueprints.api.routes import _classify_upstream_error
+
+    class LocalProtocolError(Exception):
+        pass
+
+    exc = _connection_error(LocalProtocolError("Illegal header value b'Bearer sk-secret '"))
+    with caplog.at_level(logging.DEBUG, logger="lumen.blueprints.api.routes"):
+        _classify_upstream_error(exc, "ctx")
+
+    assert all(r.exc_info is None for r in caplog.records)
+    assert "sk-secret" not in caplog.text
+
+
+def _upstream_503():
+    import openai
+    return _make_openai_error(openai.InternalServerError, 503,
+                              {"error": {"message": "overloaded", "type": "server_error"}})
+
+
+@pytest.mark.parametrize("exc_factory", [
+    _upstream_503,
+    lambda: RuntimeError("backend exploded"),
+])
+def test_classify_upstream_error_other_failures_keep_traceback(caplog, exc_factory):
+    """A 5xx or any other exception still logs at ERROR with the traceback."""
+    from lumen.blueprints.api.routes import _classify_upstream_error
+    exc = exc_factory()
+    try:
+        raise exc
+    except Exception as raised:
+        with caplog.at_level(logging.WARNING, logger="lumen.blueprints.api.routes"):
+            result = _classify_upstream_error(raised, "ctx")
+
+    assert result == ("Upstream error. Please try again.", "api_error", HTTPStatus.INTERNAL_SERVER_ERROR)
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.ERROR
+    assert caplog.records[0].exc_info is not None
 
 
 def test_chat_completions_streaming_error_emits_done(
@@ -3069,3 +3193,192 @@ def test_list_models_is_not_rate_limited(app, client, test_user, test_model, api
     for _ in range(40):
         assert client.get("/v1/models", headers=headers).status_code == HTTPStatus.OK
         assert client.get(f"/v1/models/{test_model['model_name']}", headers=headers).status_code != HTTPStatus.TOO_MANY_REQUESTS
+
+
+# ---------------------------------------------------------------------------
+# Project keys: every key uses only approved models and sees the same listing;
+# only keys created by an owner or manager can acknowledge (#760).
+# ---------------------------------------------------------------------------
+
+_ROLE_MODELS = ("free-model", "acked-model", "unacked-model")
+
+
+def _call_messages(client, token, model_name):
+    return client.post(
+        "/v1/messages",
+        headers={"x-api-key": token, "anthropic-version": "2023-06-01"},
+        json={"model": model_name, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]},
+    )
+
+
+_ROLE_ENDPOINTS = {**_ENDPOINTS, "messages": _call_messages}
+
+
+def _add_member(user_id, project_id, role):
+    from lumen.extensions import db
+    from lumen.models.entity_manager import EntityManager
+    db.session.add(EntityManager(user_entity_id=user_id, project_entity_id=project_id, role=role))
+    db.session.commit()
+
+
+def _set_member_role(user_id, project_id, role):
+    from lumen.extensions import db
+    from lumen.models.entity_manager import EntityManager
+    db.session.execute(select(EntityManager).filter_by(
+        user_entity_id=user_id, project_entity_id=project_id)).scalar_one().role = role
+    db.session.commit()
+
+
+def _project_consents(project_id, model_id):
+    from lumen.extensions import db
+    from lumen.models.entity_model_consent import EntityModelConsent
+    return db.session.scalar(select(func.count()).select_from(EntityModelConsent).filter_by(
+        entity_id=project_id, model_config_id=model_id))
+
+
+@pytest.fixture
+def role_project(app, test_user, upstream_ok):
+    """A project with three models and one key each from its owner, a manager and a user-role member.
+
+    free-model needs no acknowledgement, acked-model needs one the project has
+    given, unacked-model needs one it has not.
+    """
+    from lumen.extensions import db
+    from lumen.models.api_key import APIKey
+    from lumen.models.entity import Entity
+    from lumen.models.model_config import ModelConfig
+    from lumen.models.model_endpoint import ModelEndpoint
+    from lumen.services.crypto import hash_api_key
+    from tests.conftest import make_project
+    with app.app_context():
+        project = make_project("Role Project", owner_id=test_user["id"])
+        manager = Entity(entity_type="user", email="manager@example.com", name="Manager", active=True)
+        member = Entity(entity_type="user", email="member@example.com", name="Member", active=True)
+        db.session.add_all([manager, member])
+        db.session.commit()
+        _add_member(manager.id, project.id, "manager")
+        _add_member(member.id, project.id, "user")
+        _grant_unlimited_pool(app, project.id)
+
+        models = {}
+        for name in _ROLE_MODELS:
+            mc = ModelConfig(model_name=name, input_cost_per_million=1.0, output_cost_per_million=2.0,
+                             input_modalities=["audio"], needs_ack=name != "free-model", ack_message="Be good.")
+            db.session.add(mc)
+            db.session.flush()
+            db.session.add(ModelEndpoint(model_config_id=mc.id, url="http://localhost:9999/v1",
+                                         api_key="k", model_name="dummy", healthy=True))
+            models[name] = mc.id
+        db.session.commit()
+        _record_consent(project.id, models["acked-model"])
+
+        users = {"owner": test_user["id"], "manager": manager.id, "user": member.id}
+        tokens = {}
+        for role, user_id in users.items():
+            tokens[role] = f"lk_role_{role}"
+            db.session.add(APIKey(entity_id=project.id, name=f"{role}-key", key_hash=hash_api_key(tokens[role]),
+                                  created_by_entity_id=user_id))
+        db.session.commit()
+        project_id = project.id
+    model_cache.clear()
+    return SimpleNamespace(id=project_id, models=models, users=users, tokens=tokens)
+
+
+def _ack(client, token, model_name):
+    return client.post(f"/v1/models/{model_name}/acknowledge", headers={"Authorization": f"Bearer {token}"})
+
+
+@pytest.mark.parametrize("endpoint", [e for e in _ROLE_ENDPOINTS if e not in ("list", "detail")])
+@pytest.mark.parametrize("role", ["owner", "manager", "user"])
+def test_project_keys_use_only_approved_models(client, role_project, fresh_rate_limit, role, endpoint):
+    token = role_project.tokens[role]
+    call = _ROLE_ENDPOINTS[endpoint]
+    for name in ("free-model", "acked-model"):
+        resp = call(client, token, name)
+        assert resp.status_code == HTTPStatus.OK, (name, resp.get_data(as_text=True))
+    resp = call(client, token, "unacked-model")
+    assert resp.status_code == HTTPStatus.FORBIDDEN
+    error = resp.get_json()["error"]
+    if endpoint == "messages":
+        # The Anthropic envelope has no code; the message carries the remedy.
+        assert error["type"] == "permission_error"
+        assert "/acknowledge" in error["message"]
+    else:
+        assert error["code"] == "consent_required"
+
+
+def test_project_key_listing_is_the_same_for_every_role(client, role_project, fresh_rate_limit):
+    def view(token):
+        default = sorted(m["id"] for m in _list(client, token) if m["id"] in _ROLE_MODELS)
+        opt_in = {m["id"]: m for m in _list(client, token, include_unacknowledged=True) if m["id"] in _ROLE_MODELS}
+        detail = _call_detail(client, token, "unacked-model")
+        assert detail.status_code == HTTPStatus.OK
+        return default, opt_in, detail.get_json()
+
+    default, opt_in, detail = view(role_project.tokens["owner"])
+    assert default == ["acked-model", "free-model"]
+    assert set(opt_in) == set(_ROLE_MODELS)
+    assert opt_in["unacked-model"]["tags"] and "Be good." in opt_in["unacked-model"]["notice"]
+    assert detail["tags"] and "Be good." in detail["notice"]
+    for role in ("manager", "user"):
+        assert view(role_project.tokens[role]) == (default, opt_in, detail)
+
+
+def test_user_role_project_key_cannot_acknowledge(app, client, role_project, fresh_rate_limit):
+    resp = _ack(client, role_project.tokens["user"], "unacked-model")
+    assert resp.status_code == HTTPStatus.FORBIDDEN
+    assert resp.get_json()["error"] == {
+        "message": "models for this project are acknowledged by a project owner or manager",
+        "type": "permission_error",
+    }
+    with app.app_context():
+        assert _project_consents(role_project.id, role_project.models["unacked-model"]) == 0
+
+
+@pytest.mark.parametrize("role", ["owner", "manager"])
+def test_owner_or_manager_project_key_acknowledges_for_the_project(
+    app, client, role_project, fresh_rate_limit, role,
+):
+    resp = _ack(client, role_project.tokens[role], "unacked-model")
+    assert resp.status_code == HTTPStatus.OK
+    assert resp.get_json()["tags"] == []
+    with app.app_context():
+        assert _project_consents(role_project.id, role_project.models["unacked-model"]) == 1
+    for token in role_project.tokens.values():
+        assert _call_chat(client, token, "unacked-model").status_code == HTTPStatus.OK
+
+
+def test_acknowledge_follows_the_creators_current_role(app, client, role_project, fresh_rate_limit):
+    with app.app_context():
+        _set_member_role(role_project.users["manager"], role_project.id, "user")
+        _set_member_role(role_project.users["user"], role_project.id, "manager")
+
+    assert _ack(client, role_project.tokens["manager"], "unacked-model").status_code == HTTPStatus.FORBIDDEN
+    with app.app_context():
+        assert _project_consents(role_project.id, role_project.models["unacked-model"]) == 0
+    assert _ack(client, role_project.tokens["user"], "unacked-model").status_code == HTTPStatus.OK
+    with app.app_context():
+        assert _project_consents(role_project.id, role_project.models["unacked-model"]) == 1
+
+
+def test_acknowledge_refused_for_removed_creator(app, client, role_project, fresh_rate_limit):
+    from lumen.extensions import db
+    from lumen.models.entity_manager import EntityManager
+    with app.app_context():
+        db.session.delete(db.session.execute(select(EntityManager).filter_by(
+            user_entity_id=role_project.users["manager"], project_entity_id=role_project.id)).scalar_one())
+        db.session.commit()
+
+    assert _ack(client, role_project.tokens["manager"], "unacked-model").status_code == HTTPStatus.FORBIDDEN
+    with app.app_context():
+        assert _project_consents(role_project.id, role_project.models["unacked-model"]) == 0
+
+
+def test_acknowledge_refused_for_project_key_without_creator(app, client, role_project, fresh_rate_limit):
+    token = "lk_role_legacy"
+    with app.app_context():
+        _add_api_key(role_project.id, token)
+
+    assert _ack(client, token, "unacked-model").status_code == HTTPStatus.FORBIDDEN
+    with app.app_context():
+        assert _project_consents(role_project.id, role_project.models["unacked-model"]) == 0

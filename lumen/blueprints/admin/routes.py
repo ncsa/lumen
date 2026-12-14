@@ -18,6 +18,7 @@ from lumen.blueprints.profile.routes import (
 from lumen.commands import write_config_yaml
 from lumen.decorators import admin_required
 from lumen.extensions import db
+from lumen.models.api_key import KEY_TYPE_ADMIN, KEY_TYPE_MONITORING, KEY_TYPE_NORMAL
 from lumen.models.entity import Entity
 from lumen.models.entity_balance import EntityBalance
 from lumen.models.entity_limit import EntityLimit
@@ -35,6 +36,7 @@ from lumen.services.config_watcher import (
     restore_config_secrets,
     validate_config_structure,
 )
+from lumen.services.key_expiry import ADMIN_KEY_MAX_TTL, count_keys_over_cap, parse_key_ttl
 from lumen.services.llm import best_group_pool_limit, entity_has_unlimited_pool, get_pool_limit
 from lumen.timeutils import utcnow
 
@@ -580,6 +582,38 @@ def config_api_get():
         return jsonify({"error": str(e)}), HTTPStatus.INTERNAL_SERVER_ERROR
     mask_config_secrets(data)
     return jsonify(data)
+
+
+# api.keys maximum TTL setting -> (key type, cap when the setting is blank).
+_KEY_MAX_TTL_SETTINGS = {
+    "max_ttl": (KEY_TYPE_NORMAL, 0),
+    "max_admin_ttl": (KEY_TYPE_ADMIN, ADMIN_KEY_MAX_TTL),
+    "max_monitor_ttl": (KEY_TYPE_MONITORING, 0),
+}
+
+
+@admin_bp.route("/api/config/key-clamp-count")
+@admin_required
+def config_key_clamp_count():
+    """Live keys a proposed api.keys maximum TTL would shorten, per setting given.
+
+    Query parameters are any of max_ttl, max_admin_ttl and max_monitor_ttl, in
+    the config format; blank means the setting's unset default. The config
+    editor asks this before saving a lowered maximum.
+    """
+    if not current_app.config.get("CONFIG_EDITOR", True):
+        return jsonify({"error": "Config editor is disabled"}), HTTPStatus.FORBIDDEN
+    caps = {}
+    for name, (key_type, unset) in _KEY_MAX_TTL_SETTINGS.items():
+        if name not in request.args:
+            continue
+        value = request.args[name].strip()
+        try:
+            caps[name] = (key_type, parse_key_ttl(value) if value else unset)
+        except ValueError as e:
+            return jsonify({"error": f"api.keys.{name}: {e}"}), HTTPStatus.BAD_REQUEST
+    counts = count_keys_over_cap({key_type: cap for key_type, cap in caps.values()})
+    return jsonify({name: counts[key_type] for name, (key_type, _) in caps.items()})
 
 
 @admin_bp.route("/api/users/search")

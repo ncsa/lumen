@@ -217,7 +217,9 @@
   <h2 class="mb-0">API Keys</h2>
   <div class="d-flex gap-2">
     <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('connect.index') }}">Usage examples</a>
-    {% if key_limit_reached %}
+    {% if not can_create_keys %}
+    {# Only members create keys; a non-member who can see this page is an admin. #}
+    {% elif key_limit_reached %}
     <button class="btn btn-sm btn-primary" disabled aria-describedby="key-limit-note">+ New API Key</button>
     {% else %}
     <button class="btn btn-sm btn-primary" data-bs-toggle="modal" data-bs-target="#apiKeyModal"
@@ -225,7 +227,11 @@
     {% endif %}
   </div>
 </div>
-{% if key_limit_reached %}
+{% if not can_create_keys %}
+<p id="key-join-note" class="text-muted small mt-2 mb-0">
+  Join this project to create a key. Administrators can revoke keys here without joining.
+</p>
+{% elif key_limit_reached %}
 <p id="key-limit-note" class="text-muted small mt-2 mb-0">
   You already have an API key for this project. Users can have only one active key; revoke it to create a new one.
 </p>
@@ -302,6 +308,7 @@
 </div>
 
 
+{% if can_create_keys %}
 <!-- New API Key Modal -->
 <div class="modal fade" id="apiKeyModal" tabindex="-1" aria-labelledby="apiKeyModalLabel">
   <div class="modal-dialog">
@@ -336,6 +343,7 @@
     </div>
   </div>
 </div>
+{% endif %}
 
 {% include '_rotated_key_modal.html' %}
 {% include '_key_ttl_modal.html' %}
@@ -686,6 +694,7 @@ document.getElementById('model-search').addEventListener('input', e => {
 });
 renderModels();
 
+{% if can_create_keys %}
 // API Key modal — generate key on open
 const apiKeyModal = document.getElementById("apiKeyModal");
 apiKeyModal.addEventListener("show.bs.modal", async function () {
@@ -729,6 +738,7 @@ document.getElementById("save-key-btn").addEventListener("click", async function
     appAlert("Error: " + (data.error || "Unknown"));
   }
 });
+{% endif %}
 
 
 {% if can_add_members %}

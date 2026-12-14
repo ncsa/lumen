@@ -63,7 +63,7 @@ Click **Make Owner** on a manager's row and confirm. The button appears only on 
 |--------|------|---------|-------|-------|
 | View the project, its usage and model access | ✓ | ✓ | ✓ | ✓ |
 | Grant model consent for this project | — | ✓ | ✓ | ✓ |
-| Create API keys | One at a time | ✓ | ✓ | ✓ |
+| Create API keys | One at a time | ✓ | ✓ | Join first (see below) |
 | See and revoke API keys | Own keys only | All | All | All |
 | Rotate API keys or edit their expiry: creator only | ✓ | ✓ | ✓ | ✓ |
 | Add / remove users | — | ✓ | ✓ | ✓ |
@@ -71,6 +71,8 @@ Click **Make Owner** on a manager's row and confirm. The button appears only on 
 | Transfer ownership | — | — | ✓ | ✓ |
 | Activate / deactivate or rename the project | — | — | ✓ | ✓ |
 | Change the coin pool (Max Coins / Refill Rate) | — | — | — | ✓ |
+
+Admin rights do not cover creating keys: only members of a project can create keys in it, through this page or an [OAuth key request](../guides/oauth-clients.md). An admin who is not a member sees **Join this project to create a key** instead of **+ New API Key**. To create a key, the admin adds themselves to the project first, and the role they join with then decides, as for anyone else: an admin who joins as a **user** can hold one active key at a time. Every other admin action, including revoking keys, works without joining.
 
 ## API Keys
 
@@ -83,10 +85,12 @@ Managers, the owner and admins see every key in the project. A **user** sees onl
 1. Click **+ New API Key**.
 2. The key is generated and shown **once** in a dialog — copy it immediately.
 3. Give the key a descriptive name (e.g., `production`, `staging`, `ci-runner`).
-4. Choose how long the key lasts in **Expires after**. The choices, and the default, follow the maximum key lifetime the same way as [on the Profile page](../guides/profile.md#key-expiry); the maximum applies to managers, the owner and admins too.
+4. Choose how long the key lasts in **Expires after**. The choices, and the default, follow the maximum and default key lifetimes the same way as [on the Profile page](../guides/profile.md#key-expiry); the maximum applies to managers, the owner and admins too.
 5. Click **Save Key**.
 
 If you are a **user** and already have an active key, **+ New API Key** is disabled and the page explains why. Revoke your key to create a new one.
+
+Only members can create keys. Admins who are not members of the project see **Join this project to create a key** instead of the button; see [What Each Role Can Do](#what-each-role-can-do).
 
 Keys follow the same `sk_...` format as personal API keys. Use them exactly the same way in code:
 
@@ -131,3 +135,5 @@ Click **Edit expiry** to give a key a new lifetime, counted from now. Like **Rot
 This table shows which models this project can use and how much it has consumed on each. Models awaiting acknowledgment remain visible; models blocked for the project and disabled, expired, or deleted models are omitted without exposing their metadata. The columns and access badges are the same as on the [Profile page](../guides/profile.md#model-access).
 
 If a model shows **Needs consent**, the owner or a manager (or an admin) can click it to grant acknowledgment on behalf of the project, making the model available to all API keys associated with this project. Users see **Needs consent: ask a project manager** instead, and need a manager or the owner to acknowledge the model.
+
+Project API keys only use the project's approved models: models that need no acknowledgment, and those the project has acknowledged. Any project key can list the others with `GET /v1/models?include_unacknowledged=true` to read their notices, but only the owner and managers approve them, here or through the API: [`POST /v1/models/<id>/acknowledge`](../guides/api-reference.md#acknowledge-a-model) succeeds only for keys created by the owner or a manager, and answers `403` for keys created by a `user`-role member.

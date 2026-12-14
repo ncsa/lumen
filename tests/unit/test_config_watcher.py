@@ -144,6 +144,12 @@ def test_watcher_reloads_config_on_mtime_change(app, tmp_path, restore_config):
     ({"version": 2, "app": {"name": "OldVersion"}}, "version: 3"),
     ({"version": 3, "groups": {}, "app": {"name": "RemovedPolicy"}}, "groups:"),
     ({"version": 3, "api": {"consent": False}, "app": {"name": "RemovedConsent"}}, "api.consent"),
+    ({"version": 3, "rate_limiting": {"chat": "5 per minute", "limit": "5 per minute"},
+      "app": {"name": "ChatAndLimit"}}, "not both"),
+    ({"version": 3, "rate_limiting": {"chat": "lots per minute"},
+      "app": {"name": "BadChat"}}, "rate_limiting.chat"),
+    ({"version": 3, "rate_limiting": {"limit": "30 per minnute"},
+      "app": {"name": "BadLimit"}}, "rate_limiting.limit"),
 ])
 def test_watcher_skips_invalid_config(
     app, tmp_path, restore_config, caplog, bad_data, expected_error,
@@ -962,6 +968,47 @@ def test_validate_config_accepts_model_without_endpoints():
     from lumen.services.config_watcher import validate_config_structure
     cfg = _valid_config()
     del cfg["models"][0]["endpoints"]
+    assert validate_config_structure(cfg) == []
+
+
+def test_validate_config_rejects_both_chat_and_limit():
+    from lumen.services.config_watcher import RATE_LIMIT_CHAT_AND_LIMIT_ERROR, validate_config_structure
+    cfg = _valid_config()
+    cfg["rate_limiting"] = {"chat": "5 per minute", "limit": "5 per minute"}
+    assert RATE_LIMIT_CHAT_AND_LIMIT_ERROR in validate_config_structure(cfg)
+    assert "2.7.0" in RATE_LIMIT_CHAT_AND_LIMIT_ERROR
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("chat", "lots per minute"),
+    ("chat", "30 per minnute"),
+    ("chat", ""),
+    ("chat", 30),
+    ("limit", "lots per minute"),
+    ("limit", None),
+])
+def test_validate_config_rejects_unparseable_chat_or_limit(key, value):
+    """flask-limiter drops a limit it cannot parse, leaving chat uncapped, so it is rejected."""
+    from lumen.services.config_watcher import validate_config_structure
+    cfg = _valid_config()
+    cfg["rate_limiting"] = {key: value}
+    errors = validate_config_structure(cfg)
+    assert len(errors) == 1
+    assert f"rate_limiting.{key}" in errors[0]
+    assert "not a valid rate limit" in errors[0]
+
+
+@pytest.mark.parametrize("rate_limiting", [
+    {"chat": "5 per minute"},
+    {"chat": "5/minute;100/hour"},
+    {"limit": "5 per minute"},
+    {"chat": "5 per minute", "embedding": "50 per minute", "audio": "2 per minute"},
+    None,
+])
+def test_validate_config_accepts_chat_or_limit_alone(rate_limiting):
+    from lumen.services.config_watcher import validate_config_structure
+    cfg = _valid_config()
+    cfg["rate_limiting"] = rate_limiting
     assert validate_config_structure(cfg) == []
 
 

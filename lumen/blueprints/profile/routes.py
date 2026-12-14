@@ -569,8 +569,11 @@ def set_key_ttl(api_key: APIKey):
     """Set api_key's expiry to now + the request's ``ttl`` (seconds; 0 = never). Commits.
 
     A revoked or overdue key gets 409; a ttl not allowed for the key's type
-    (see resolve_key_ttl) gets 400.
+    (see resolve_key_ttl) gets 400. The expiry of an admin or monitoring key
+    can only be changed by an admin in admin mode, as when it is created.
     """
+    if api_key.key_type != KEY_TYPE_NORMAL and not _is_admin(g.entity):
+        return jsonify({"error": "Only admins in admin mode can change this key type"}), HTTPStatus.FORBIDDEN
     if api_key.revoked_at is not None or revoke_if_expired(api_key):
         return jsonify({"error": "Key is revoked"}), HTTPStatus.CONFLICT
 

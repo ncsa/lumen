@@ -4,18 +4,36 @@ All notable changes to Lumen will be documented in this file.
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-13
+
+**Upgrade:** API keys that expire later than now plus their type's maximum TTL (`api.keys.max_ttl`, or the deprecated `api.keys.ttl`), Never keys included, are shortened to that within a minute of startup and whenever a maximum is lowered; the config editor shows how many keys a change shortens. Admins must join a project to create keys in it. `POST /v1/models/<id>/acknowledge` with a project key returns 403 unless a project owner or manager created the key. An unparseable `rate_limiting.limit` stops Lumen from starting and is rejected on save and reload (2.5.0 ran the routes without a limit), and the Helm chart rejects unknown keys under `config.rateLimiting`. (#756, #758, #760, #829, #845)
+
 ### Added
 
-- `lumen.sh` adds `--aliases` and remembers the `--aliases`/`--no-aliases` choice in `config.ini` as `aliases = true/false`. (#734)
-- Add admin (sk_admin_, max 1-week TTL) and monitoring (sk_monitor_) API key types for admins; api.monitoring.token is deprecated (#737)
-- Read-only admin API with admin keys: GET /v1/organization/users and /v1/organization/users/{user_id} (#736)
-- OpenAPI spec for the `/v1/` API, served at `GET /v1/openapi.yaml` and in the docs, listing which key types may call each endpoint. (#762)
+- `lumen.sh` adds `--aliases` and remembers the `--aliases`/`--no-aliases` choice in `config.ini`. (#734)
+- Admin (`sk_admin_`) and monitoring (`sk_monitor_`) API key types for admins, listed in their own Profile table with a use count. (#737, #759)
+- Read-only admin API for admin keys: `GET /v1/organization/users` and `/v1/organization/users/{user_id}`. (#736)
+- OpenAPI spec for `/v1/`, served at `GET /v1/openapi.yaml` and in the docs, listing which key types may call each endpoint. (#762)
+- OAuth key requests accept `project` (UUID or name) to mint a project key for project members; `user`-role members get one key, and project keys use only approved models. `lumen.sh` adds `--project`. (#760)
+- Per-type key lifetimes: `api.keys.default_ttl`, `api.keys.max_ttl`, `api.keys.max_admin_ttl` (default 7d) and `api.keys.max_monitor_ttl` (default no limit). (#758)
+- `rate_limiting.chat`, `rate_limiting.embedding` and `rate_limiting.audio` give chat, `/v1/embeddings` and `/v1/audio/*` separate per-key buckets; unset `embedding`/`audio` use `chat`. (#756)
 - The API Reference endpoint table marks each `/v1/` endpoint as OpenAI-compatible, Anthropic-compatible or Lumen only.
-
+- 
 ### Changed
 
-- Profile lists admin and monitoring keys in their own table with purpose, created, last used, expiry and use count; each use of these keys is now counted. (#759)
-- Embedding models always have an output price of 0: the config editor locks the field, and the models page and the model detail page show `—`. (#741)
+- Embedding models always have an output price of 0; the config editor locks the field and the models pages show `—`. (#741)
+- Chat and `/v1` log one warning line naming the endpoint and the cause when an upstream endpoint is unreachable, instead of a traceback; chat users see "The model's endpoint is not reachable right now". (#806)
+- Shorten the key-reuse rules in step 2 of the `lumen.sh` guide. (#827)
+
+### Deprecated
+
+- `api.keys.ttl`: use `api.keys.max_ttl`; removed in 2.7. (#758, #845)
+- `rate_limiting.limit`: use `rate_limiting.chat`; removed in 2.7. (#756, #845)
+- `api.monitoring.token`: use a monitoring key; removed in 2.7. (#737, #845)
+
+### Contributors
+
+- <img src="https://github.com/robkooper.png?size=20" width="20" height="20" alt=""> [Rob Kooper](https://github.com/robkooper)
 
 ## [2.5.0] - 2026-11-21
 
