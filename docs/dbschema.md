@@ -45,6 +45,14 @@ erDiagram
         int revoked_by_entity_id FK
     }
 
+    audit_logs {
+        int id PK
+        datetime created_at
+        int actor_entity_id FK
+        string category
+        text message
+    }
+
     auth_requests {
         int id PK
         uuid uuid UK
@@ -286,6 +294,7 @@ erDiagram
     entities ||--o{ api_keys : "owns"
     entities |o--o{ api_keys : "created"
     entities |o--o{ api_keys : "revoked"
+    entities |o--o{ audit_logs : "made change"
     entities |o--o{ auth_requests : "approves"
     entities |o--o{ auth_requests : "project key for"
     api_keys |o--o{ auth_requests : "minted at claim"
@@ -340,6 +349,7 @@ erDiagram
 - [conversations](#conversations)
 - [messages](#messages)
 - [request\_logs](#request_logs)
+- [audit\_logs](#audit_logs)
 - [request\_counts\_hourly](#request_counts_hourly) *(continuous aggregate)*
 - [request\_counts\_hourly\_by\_entity](#request_counts_hourly_by_entity) *(continuous aggregate)*
 - [request\_counts\_daily](#request_counts_daily) *(continuous aggregate)*
@@ -827,6 +837,27 @@ Append-only log of every proxied request. On PostgreSQL this table is converted 
 
 ---
 
+## audit_logs
+
+Append-only log of every change to Lumen's configuration (users, groups, projects, keys, coins, models, `config.yaml`) and of users' chat deletions: who made it, when, a category and a message. Rows are written by `record_audit` in `lumen/services/audit.py`, in the same transaction as the change they record, so a rolled-back change leaves no row. Rows are never updated or deleted, except that `flask erase-entity` moves an erased user's rows to the ghost.
+
+| Column | Type | Nullable | Description |
+|--------|------|----------|-------------|
+| `id` | Integer | NO | Primary key |
+| `created_at` | DateTime | NO | UTC timestamp when the change was made |
+| `actor_entity_id` | Integer (FK → entities) | YES | Entity that made the change; NULL when the system made it (startup, config watcher, background jobs, CLI). `SET NULL` on delete |
+| `category` | String(32) | NO | Kind of change: `user`, `group`, `project`, `key`, `coins`, `model`, `config` or `chat` |
+| `message` | Text | NO | What changed; users appear only as `[user:<uuid>]` tokens, never by name or email |
+
+**Constraints:** `ck_audit_logs_category` — `CHECK (category IN ('user', 'group', 'project', 'key', 'coins', 'model', 'config', 'chat'))`; index `ix_audit_logs_created_at` on (`created_at`); index `ix_audit_logs_actor_entity_id_created_at` on (`actor_entity_id`, `created_at`)
+
+**Notes:**
+- **Users are recorded by UUID only.** A message names a user with the token `[user:<uuid>]` (`user_ref`), never by name or email; the name is looked up when the log is viewed. Groups and projects appear as their name at the time plus a `[group:<uuid>]` / `[project:<uuid>]` token. After erasure a user's token resolves to nothing, so the old messages keep no trace of the person.
+- **Rows have no `uuid`:** they are never addressed one by one.
+- **`SET NULL` is only a safety net.** A row that loses its actor would read as made by the system, so `flask erase-entity` moves the user's rows to the ghost before it deletes the user.
+
+---
+
 ## Continuous aggregates
 
 PostgreSQL only. TimescaleDB continuous aggregates over `request_logs`, refreshed by
@@ -1107,6 +1138,8 @@ missed silently.
   share of the pooled history. Other entities' keys only lose `created_by_entity_id` /
   `revoked_by_entity_id` where those point at the user; another user's `auth_requests.api_key_id`
   keeps pointing at the (now ghost) key.
+- `audit_logs` the user made: `actor_entity_id` is re-pointed at the ghost, so they read "Erased
+  user" rather than "System". Messages name users only by UUID, so nothing in them is rewritten.
 
 **Groups can lose their owner.** A group the user owned survives with no owner (`get_group_owner`
 returns None) until an admin sets one; the command lists those groups.
@@ -1149,7 +1182,8 @@ model_configs ──< model_endpoints├──< model_stats
      │                           ├──< conversations ──< messages
      ├──> entities (owner_entity_id, SET NULL)
      ├──< model_aliases          ├──< auth_requests (approves)
-     │                           └──< request_logs
+     │                           ├──< request_logs
+     │                           └──< audit_logs (actor, SET NULL)
      └──< model_stats / request_logs
 ```
 

@@ -138,6 +138,7 @@ def _seed_world(pg_app):
     """
     from lumen.extensions import db
     from lumen.models.api_key import APIKey
+    from lumen.models.audit_log import AuditLog
     from lumen.models.auth_request import AuthRequest
     from lumen.models.conversation import Conversation
     from lumen.models.entity import Entity
@@ -209,6 +210,7 @@ def _seed_world(pg_app):
             GroupMember(group_id=owned.id, entity_id=other.id),
             GroupMember(group_id=member.id, entity_id=user.id),
             GroupMember(group_id=member.id, entity_id=other.id, is_owner=True),
+            AuditLog(category="user", actor_entity_id=user.id, message=f"[user:{user.uuid}] joined"),
         ])
         db.session.commit()
         return {
@@ -474,6 +476,7 @@ def test_no_dependent_row_remains_and_keys_are_anonymised(pg_app, engine):
                  "entity_balances deleted: 1", "entity_limits deleted: 1",
                  "entity_model_consents deleted: 1", "group_members deleted: 2",
                  "entity_managers deleted: 1", "api_keys revoked, anonymised and moved to the ghost: 2",
+                 "audit_logs moved to the ghost: 1",
                  f"group left without an owner: erin-owned-{world['tag']}", f"user {world['user_uuid']} deleted"):
         assert line in result.output
 
@@ -494,6 +497,10 @@ def test_no_dependent_row_remains_and_keys_are_anonymised(pg_app, engine):
                 f"{table}.{column} still references the erased user"
         assert conn.execute(text("SELECT count(*) FROM messages WHERE conversation_id = :c"),
                             {"c": world["conv"]}).scalar() == 0
+
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT actor_entity_id FROM audit_logs WHERE message = :m"),
+                            {"m": f"[user:{world['user_uuid']}] joined"}).scalar_one() == _ghost_id(engine)
 
     with pg_app.app_context():
         ghost = _ghost_id(engine)

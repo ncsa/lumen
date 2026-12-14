@@ -177,3 +177,49 @@ def test_callback_allows_verified_email(client, email_verified, email):
     resp = _callback_with_userinfo(client, {"email": email, "email_verified": email_verified, "name": "U"})
     assert resp.status_code == HTTPStatus.FOUND
     assert "/chat" in resp.headers["Location"]
+
+
+# ---------------------------------------------------------------------------
+# Audit log: a new user writes one "joined" row; a plain login writes none
+# ---------------------------------------------------------------------------
+
+def _user_by_email(email):
+    return db.session.execute(select(Entity).filter_by(email=email, entity_type="user")).scalar_one()
+
+
+def test_devlogin_first_login_writes_one_joined_row(app, client):
+    from lumen.services.audit import user_ref
+    from tests.conftest import assert_audit_names_no_one, audit_rows
+
+    client.get("/devlogin")
+    client.get("/logout")
+    client.get("/devlogin")
+
+    with app.app_context():
+        user = _user_by_email("testuser@example.com")
+        assert audit_rows() == [("user", user.id, f"{user_ref(user)} joined")]
+        assert_audit_names_no_one(user)
+
+
+def test_callback_first_login_writes_one_joined_row_and_repeat_writes_none(app, client):
+    from lumen.services.audit import user_ref
+    from tests.conftest import assert_audit_names_no_one, audit_rows
+
+    userinfo = {"email": "joiner.jones@example.com", "name": "Joiner Jones"}
+    assert _callback_with_userinfo(client, userinfo).status_code == HTTPStatus.FOUND
+    client.get("/logout")
+    assert _callback_with_userinfo(client, userinfo).status_code == HTTPStatus.FOUND
+
+    with app.app_context():
+        user = _user_by_email("joiner.jones@example.com")
+        assert audit_rows() == [("user", user.id, f"{user_ref(user)} joined")]
+        assert_audit_names_no_one(user)
+
+
+def test_callback_refused_login_writes_nothing(app, client):
+    from tests.conftest import audit_rows
+
+    resp = _callback_with_userinfo(client, {"email": "nope@example.com", "email_verified": False, "name": "Nope"})
+    assert resp.status_code == HTTPStatus.FORBIDDEN
+    with app.app_context():
+        assert audit_rows() == []

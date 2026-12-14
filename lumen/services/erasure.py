@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 
 from lumen.extensions import db
 from lumen.models.api_key import APIKey
+from lumen.models.audit_log import AuditLog
 from lumen.models.auth_request import AuthRequest
 from lumen.models.conversation import Conversation
 from lumen.models.entity import Entity
@@ -147,6 +148,19 @@ def _ghost_keys(user_id, ghost_id):
     db.session.execute(update(APIKey).where(APIKey.revoked_by_entity_id == user_id)
                        .values(revoked_by_entity_id=None))
     return len(keys)
+
+
+def move_audit_actor(user_id, ghost_id):
+    """Move the audit rows the user made to the ghost, so they read "Erased user".
+
+    Left to ON DELETE SET NULL they would read as made by the system instead.
+    The messages themselves name users only by UUID, so nothing in them is
+    rewritten. Returns the number of rows moved. Does not commit.
+    """
+    return db.session.execute(
+        update(AuditLog).where(AuditLog.actor_entity_id == user_id).values(actor_entity_id=ghost_id)
+        .execution_options(synchronize_session=False)
+    ).rowcount
 
 
 def groups_losing_owner(user_id):

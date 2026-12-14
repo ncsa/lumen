@@ -1,4 +1,5 @@
 from .api_key import APIKey
+from .audit_log import AuditLog
 from .auth_request import AuthRequest
 from .conversation import Conversation
 from .entity import Entity
@@ -23,6 +24,7 @@ __all__ = [
     "Entity",
     "EntityManager",
     "APIKey",
+    "AuditLog",
     "AuthRequest",
     "ModelConfig",
     "ModelEndpoint",

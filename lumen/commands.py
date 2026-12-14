@@ -25,6 +25,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.pool import NullPool
 
 from lumen.models.api_key import APIKey
+from lumen.models.audit_log import AuditLog
 from lumen.models.entity import Entity
 from lumen.models.entity_stat import EntityStat
 from lumen.models.model_alias import ModelAlias
@@ -32,7 +33,14 @@ from lumen.models.model_config import ModelConfig, is_embedding_model
 from lumen.models.model_endpoint import ModelEndpoint
 from lumen.models.model_stat import ModelStat
 from lumen.models.request_log import RequestLog
-from lumen.services.erasure import _erase_dependents, _ghost_keys, get_or_create_ghost, groups_losing_owner, merge_stats_into
+from lumen.services.erasure import (
+    _erase_dependents,
+    _ghost_keys,
+    get_or_create_ghost,
+    groups_losing_owner,
+    merge_stats_into,
+    move_audit_actor,
+)
 from lumen.services.llm import _bump
 from lumen.services.stats_cutover import lock_fold_state
 from lumen.services.stats_fold import TOTALS, fold_increments, window_sums
@@ -1045,6 +1053,7 @@ def _erase_entity(entity_uuid, yes):
                        f"    Only its owner, the inactive ghost, can use it. Remove it from config.yaml.")
 
     click.echo(f"  api_keys revoked, anonymised and moved to the ghost: {_ghost_keys(entity_id, ghost_id)}")
+    click.echo(f"  audit_logs moved to the ghost: {move_audit_actor(entity_id, ghost_id)}")
 
     counts, orphaned = _erase_dependents(entity_id)
     for table, count in counts.items():
@@ -1059,6 +1068,8 @@ def _erase_entity(entity_uuid, yes):
                                               .where(RequestLog.entity_id == entity_id)),
             "api_keys": db.session.scalar(select(func.count()).select_from(APIKey)
                                           .where(APIKey.entity_id == entity_id)),
+            "audit_logs": db.session.scalar(select(func.count()).select_from(AuditLog)
+                                            .where(AuditLog.actor_entity_id == entity_id)),
         }
         if any(left.values()):
             db.session.rollback()

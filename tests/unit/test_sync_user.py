@@ -94,13 +94,13 @@ def test_sync_keeps_manual_membership(app, user):
 
 def test_sync_rule_contains_match(app, user):
     with app.app_context():
-        g = _make_group("uiuc", auto_join=True, rules=[("eppn", "contains", "@illinois.edu")])
+        g = _make_group("uiuc", auto_join=True, rules=[("eppn", "contains", "illinois.edu")])
         assert g.id in _sync(app, user, userinfo={"eppn": "testuser@illinois.edu"})
 
 
 def test_sync_rule_no_match_does_not_assign(app, user):
     with app.app_context():
-        g = _make_group("uiuc", auto_join=True, rules=[("eppn", "contains", "@illinois.edu")])
+        g = _make_group("uiuc", auto_join=True, rules=[("eppn", "contains", "illinois.edu")])
         assert g.id not in _sync(app, user, userinfo={"eppn": "testuser@other.edu"})
 
 
@@ -140,7 +140,7 @@ def test_sync_auto_join_without_rules_fails_closed(app, user):
 def test_sync_removal_when_rules_stop_matching(app, user):
     """A rule-assigned membership is removed at the next login that no longer matches."""
     with app.app_context():
-        g = _make_group("uiuc", auto_join=True, rules=[("eppn", "contains", "@illinois.edu")])
+        g = _make_group("uiuc", auto_join=True, rules=[("eppn", "contains", "illinois.edu")])
         assert g.id in _sync(app, user, userinfo={"eppn": "x@illinois.edu"})
         assert g.id not in _sync(app, user, userinfo={"eppn": "x@other.edu"})
 
@@ -201,7 +201,7 @@ def _no_match_warnings(caplog):
 
 def test_sync_warns_when_no_rule_group_matches(app, user, caplog):
     with app.app_context():
-        _make_group("uiuc", auto_join=True, rules=[("eppn", "contains", "@illinois.edu")])
+        _make_group("uiuc", auto_join=True, rules=[("eppn", "contains", "illinois.edu")])
         caplog.set_level(logging.WARNING, logger=LOGGER)
         _sync(app, user, userinfo={"email": "a@x.edu", "affiliation": "student", "idp": "https://idp.x.edu"})
         records = _no_match_warnings(caplog)
@@ -214,7 +214,7 @@ def test_sync_warns_when_no_rule_group_matches(app, user, caplog):
 
 def test_sync_no_warning_when_rule_group_matches(app, user, caplog):
     with app.app_context():
-        _make_group("uiuc", auto_join=True, rules=[("eppn", "contains", "@illinois.edu")])
+        _make_group("uiuc", auto_join=True, rules=[("eppn", "contains", "illinois.edu")])
         caplog.set_level(logging.WARNING, logger=LOGGER)
         _sync(app, user, userinfo={"email": "a@illinois.edu", "eppn": "a@illinois.edu"})
         assert _no_match_warnings(caplog) == []
@@ -254,3 +254,44 @@ def test_sync_warns_even_with_manual_membership(app, user, caplog):
         caplog.set_level(logging.WARNING, logger=LOGGER)
         assert manual.id in _sync(app, user, userinfo={"email": "a@x.edu"})
         assert len(_no_match_warnings(caplog)) == 1
+
+
+def test_auto_join_changes_write_group_rows(app, user):
+    """Each auto-join add or remove writes one group row with the user as actor; no change writes none."""
+    from lumen.extensions import db
+    from lumen.models.entity import Entity
+    from lumen.services.audit import group_ref, user_ref
+    from tests.conftest import assert_audit_names_no_one, audit_rows
+
+    with app.app_context():
+        staff = _make_group("Staff Auto", auto_join=True, rules=[("eppn", "contains", "illinois.edu")])
+        lab = _make_group("Lab Auto", auto_join=True, rules=[("eppn", "contains", "@lab.illinois.edu")])
+        entity = db.session.get(Entity, user)
+        u = user_ref(entity)
+
+        _sync(app, user, userinfo={"eppn": "sync@lab.illinois.edu"})
+        # Added in group id order: staff was created first.
+        assert audit_rows() == [
+            ("group", user, f"{u} added to {group_ref(staff)} (auto-join)"),
+            ("group", user, f"{u} added to {group_ref(lab)} (auto-join)"),
+        ]
+
+        _sync(app, user, userinfo={"eppn": "sync@lab.illinois.edu"})
+        assert len(audit_rows()) == 2
+
+        _sync(app, user, userinfo={"eppn": "sync@illinois.edu"})
+        assert audit_rows()[2:] == [("group", user, f"{u} removed from {group_ref(lab)} (auto-join)")]
+        assert_audit_names_no_one(db.session.get(Entity, user))
+
+
+def test_manual_membership_is_not_reconciled_or_audited(app, user):
+    from lumen.extensions import db
+    from lumen.models.group_member import GroupMember
+    from tests.conftest import audit_rows
+
+    with app.app_context():
+        manual = _make_group("Manual Only")
+        db.session.add(GroupMember(group_id=manual.id, entity_id=user, config_managed=False))
+        db.session.commit()
+        assert manual.id in _sync(app, user)
+        assert audit_rows() == []
