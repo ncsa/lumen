@@ -4,6 +4,9 @@ All notable changes to Lumen will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- The API Reference endpoint table marks each `/v1/` endpoint as OpenAI-compatible, Anthropic-compatible or Lumen only.
+
 ## [2.5.1] - 2026-12-13
 
 **Upgrade:** API keys that expire later than now plus their type's maximum TTL (`api.keys.max_ttl`, or the deprecated `api.keys.ttl`), Never keys included, are shortened to that within a minute of startup and whenever a maximum is lowered; the config editor shows how many keys a change shortens. Admins must join a project to create keys in it. `POST /v1/models/<id>/acknowledge` with a project key returns 403 unless a project owner or manager created the key. An unparseable `rate_limiting.limit` stops Lumen from starting and is rejected on save and reload (2.5.0 ran the routes without a limit), and the Helm chart rejects unknown keys under `config.rateLimiting`. (#756, #758, #760, #829, #845)
@@ -17,7 +20,6 @@ All notable changes to Lumen will be documented in this file.
 - OAuth key requests accept `project` (UUID or name) to mint a project key for project members; `user`-role members get one key, and project keys use only approved models. `lumen.sh` adds `--project`. (#760)
 - Per-type key lifetimes: `api.keys.default_ttl`, `api.keys.max_ttl`, `api.keys.max_admin_ttl` (default 7d) and `api.keys.max_monitor_ttl` (default no limit). (#758)
 - `rate_limiting.chat`, `rate_limiting.embedding` and `rate_limiting.audio` give chat, `/v1/embeddings` and `/v1/audio/*` separate per-key buckets; unset `embedding`/`audio` use `chat`. (#756)
-- The API Reference endpoint table marks each `/v1/` endpoint as OpenAI-compatible, Anthropic-compatible or Lumen only.
 
 ### Changed
 
