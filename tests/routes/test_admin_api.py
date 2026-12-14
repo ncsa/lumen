@@ -285,6 +285,17 @@ def test_unlimited_pool_with_stale_refresh_rate_has_no_reset(app, client, target
     assert coins["next_reset_at"] is None
 
 
+def test_zero_refresh_pool_has_no_reset(app, client, target):
+    # A bounded pool with a refresh rate of 0 never refills, so it has no next reset
+    # even though its balance row records a last refill.
+    with app.app_context():
+        db.session.add(EntityLimit(entity_id=target["id"], max_coins=100, refresh_coins=0, starting_coins=50))
+        db.session.add(EntityBalance(entity_id=target["id"], coins_left=12.5, last_refill_at=datetime(2024, 11, 22, 17, 0)))
+        db.session.commit()
+    coins = _get(client, _user_url(target["uuid"])).get_json()["lumen"]["coins"]
+    assert coins == {"balance": 12.5, "allocation": 100, "per_hour": 0, "next_reset_at": None}
+
+
 def test_blocked_pool_is_null(app, client, target):
     with app.app_context():
         db.session.add(EntityLimit(entity_id=target["id"], max_coins=0, refresh_coins=0, starting_coins=0))
