@@ -36,9 +36,9 @@ nullable columns freely. The residual cost is I/O, not capability: servicing an
 is a reason to prefer settling schema first, not a reason to defer this.
 
 **No retention policy is created here, or anywhere else in the migration
-chain.** The image entrypoint (``lumen/entrypoint.py``) runs ``flask db
-upgrade`` at container start, so a migration calling ``add_retention_policy``
-would begin deleting production data automatically on the next deploy — which
+chain.** Every deploy runs the migrations through the upgrade step (the
+``upgrade`` mode of the image entrypoint, ``lumen/entrypoint.py``), so a
+migration calling ``add_retention_policy`` would begin deleting production data automatically on the next deploy — which
 makes the phase's exit gate ("retention is enabled only after a dry run on a
 copy of production shows no per-user chart changes") unenforceable by
 construction. Compression stays a migration precisely because it is the
