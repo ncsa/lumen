@@ -8,21 +8,19 @@ All notable changes to Lumen will be documented in this file.
 
 ### Added
 
-- `lumen.sh` adds `--aliases` and remembers the `--aliases`/`--no-aliases` choice in `config.ini` as `aliases = true/false`. (#734)
-- Add admin (sk_admin_, default max 1-week TTL, `api.keys.max_admin_ttl`) and monitoring (sk_monitor_) API key types for admins (#737)
-- Read-only admin API with admin keys: GET /v1/organization/users and /v1/organization/users/{user_id} (#736)
-- OpenAPI spec for the `/v1/` API, served at `GET /v1/openapi.yaml` and in the docs, listing which key types may call each endpoint. (#762)
-- OAuth key requests accept `project` (UUID or name) to mint a project key; non-members get 403, and `user`-role members are limited to one key. Project keys only use approved models. `lumen.sh` adds `--project`. (#760)
-- API key lifetimes per type: api.keys.default_ttl (default for all keys, lowered to each type's maximum), api.keys.max_ttl, api.keys.max_admin_ttl (default 7d) and api.keys.max_monitor_ttl (default no limit). (#758)
-- `rate_limiting.chat`, `rate_limiting.embedding` and `rate_limiting.audio` give chat, `/v1/embeddings` and `/v1/audio/*` separate per-key buckets; unset `embedding`/`audio` use the `chat` value. (#756)
+- `lumen.sh` adds `--aliases` and remembers the `--aliases`/`--no-aliases` choice in `config.ini`. (#734)
+- Admin (`sk_admin_`) and monitoring (`sk_monitor_`) API key types for admins, listed in their own Profile table with a use count. (#737, #759)
+- Read-only admin API for admin keys: `GET /v1/organization/users` and `/v1/organization/users/{user_id}`. (#736)
+- OpenAPI spec for `/v1/`, served at `GET /v1/openapi.yaml` and in the docs, listing which key types may call each endpoint. (#762)
+- OAuth key requests accept `project` (UUID or name) to mint a project key for project members; `user`-role members get one key, and project keys use only approved models. `lumen.sh` adds `--project`. (#760)
+- Per-type key lifetimes: `api.keys.default_ttl`, `api.keys.max_ttl`, `api.keys.max_admin_ttl` (default 7d) and `api.keys.max_monitor_ttl` (default no limit). (#758)
+- `rate_limiting.chat`, `rate_limiting.embedding` and `rate_limiting.audio` give chat, `/v1/embeddings` and `/v1/audio/*` separate per-key buckets; unset `embedding`/`audio` use `chat`. (#756)
 
 ### Changed
 
-- Profile lists admin and monitoring keys in their own table with purpose, created, last used, expiry and use count; each use of these keys is now counted. (#759)
-- Embedding models always have an output price of 0: the config editor locks the field, and the models page and the model detail page show `—`. (#741)
-- Chat and `/v1` log one warning line naming the endpoint and the cause when an upstream endpoint is unreachable, instead of the full connection traceback; chat users see "The model's endpoint is not reachable right now". (#806)
+- Embedding models always have an output price of 0; the config editor locks the field and the models pages show `—`. (#741)
+- Chat and `/v1` log one warning line naming the endpoint and the cause when an upstream endpoint is unreachable, instead of a traceback; chat users see "The model's endpoint is not reachable right now". (#806)
 - Shorten the key-reuse rules in step 2 of the `lumen.sh` guide. (#827)
-- Editing the expiry of an admin or monitoring key now needs admin mode, like creating and rotating one. (#828)
 
 ### Deprecated
 
