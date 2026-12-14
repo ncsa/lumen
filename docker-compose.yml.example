@@ -1,6 +1,7 @@
 # The lumen image runs as UID/GID 65532. lumen and lumen-upgrade write ./lumen
 # (config.yaml and config.yaml.bak from the config editor and project creation), so
-# the directory must be writable by that user. Before pulling the image, run:
+# the directory must be writable by that user, on a fresh install too. Before
+# starting (or, when upgrading, before pulling the image), run:
 #   sudo chown -R 65532:65532 ./lumen
 # Or keep running as UID 1000 by adding `user: "1000:1000"` to both lumen and
 # lumen-upgrade.
