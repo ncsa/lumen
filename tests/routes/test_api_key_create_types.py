@@ -387,6 +387,16 @@ def test_type_select_renders_in_admin_mode(admin_client):
     assert soup.find(id=select_el["aria-describedby"]) is not None
 
 
+def test_type_help_states_no_fixed_lifetime(admin_client):
+    # Admin and monitoring lifetimes are configurable (api.keys.max_admin_ttl /
+    # max_monitor_ttl); the Expires after select shows the real limits.
+    soup = BeautifulSoup(admin_client.get("/profile").data, "html.parser")
+    items = [li.get_text(" ", strip=True) for li in soup.find(id="key-type-help").find_all("li")]
+    assert len(items) == 3
+    for text in items:
+        assert "expire" not in text.lower(), text
+
+
 @pytest.mark.parametrize("client_fixture", ["auth_client", "admin_client_no_mode"])
 def test_type_select_hidden_outside_admin_mode(request, client_fixture):
     client = request.getfixturevalue(client_fixture)
