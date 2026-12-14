@@ -1213,6 +1213,32 @@ def test_profile_admin_with_group_renders_memberships(app, admin_client, admin_u
     ]
 
 
+def test_admin_view_of_user_without_groups_renders_empty_memberships(admin_client, test_user):
+    resp = admin_client.get(f"/admin/users/{test_user['uuid']}/profile")
+    assert resp.status_code == HTTPStatus.OK
+    body = resp.get_data(as_text=True)
+    assert 'id="editUserModal"' in body
+    assert _user_memberships(body) == []
+
+
+def test_admin_view_of_user_with_group_renders_memberships(app, admin_client, test_user):
+    with app.app_context():
+        from lumen.extensions import db
+        from lumen.models.group import Group
+        from lumen.models.group_member import GroupMember
+        group = Group(name="user-group")
+        db.session.add(group)
+        db.session.flush()
+        db.session.add(GroupMember(group_id=group.id, entity_id=test_user["id"]))
+        db.session.commit()
+        group_uuid = str(group.uuid)
+    resp = admin_client.get(f"/admin/users/{test_user['uuid']}/profile")
+    assert resp.status_code == HTTPStatus.OK
+    assert _user_memberships(resp.get_data(as_text=True)) == [
+        {"id": group_uuid, "name": "user-group", "auto_join": False, "is_owner": False}
+    ]
+
+
 # ---------------------------------------------------------------------------
 # purge_conversations / set_store_conversations
 # ---------------------------------------------------------------------------
