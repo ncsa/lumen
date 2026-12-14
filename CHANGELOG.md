@@ -4,6 +4,8 @@ All notable changes to Lumen will be documented in this file.
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-13
+
 **Upgrade:** API keys that expire later than now plus their type's maximum TTL (`api.keys.max_ttl`, or the deprecated `api.keys.ttl`), Never keys included, are shortened to that within a minute of startup and whenever a maximum is lowered; the config editor shows how many keys a change shortens. Admins must join a project to create keys in it. `POST /v1/models/<id>/acknowledge` with a project key returns 403 unless a project owner or manager created the key. An unparseable `rate_limiting.limit` stops Lumen from starting and is rejected on save and reload (2.5.0 ran the routes without a limit), and the Helm chart rejects unknown keys under `config.rateLimiting`. (#756, #758, #760, #829, #845)
 
 ### Added
@@ -27,6 +29,10 @@ All notable changes to Lumen will be documented in this file.
 - `api.keys.ttl`: use `api.keys.max_ttl`; removed in 2.7. (#758, #845)
 - `rate_limiting.limit`: use `rate_limiting.chat`; removed in 2.7. (#756, #845)
 - `api.monitoring.token`: use a monitoring key; removed in 2.7. (#737, #845)
+
+### Contributors
+
+- <img src="https://github.com/robkooper.png?size=20" width="20" height="20" alt=""> [Rob Kooper](https://github.com/robkooper)
 
 ## [2.5.0] - 2026-11-21
 

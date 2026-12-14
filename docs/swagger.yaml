@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Lumen API
-  version: 2.5.0
+  version: 2.5.1
   description: |
     The official Lumen API under `/v1/`: OpenAI-compatible endpoints, the
     Anthropic Messages endpoints and the read-only admin API.
