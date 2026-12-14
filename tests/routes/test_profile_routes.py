@@ -862,6 +862,45 @@ def test_profile_page_with_coin_pool(app, auth_client, test_user):
     assert resp.status_code == HTTPStatus.OK
 
 
+def _set_coin_pool(entity_id, refresh_coins, last_refill_at):
+    from lumen.extensions import db
+    from lumen.models.entity_balance import EntityBalance
+    from lumen.models.entity_limit import EntityLimit
+    db.session.add(EntityLimit(
+        entity_id=entity_id,
+        max_coins=100,
+        refresh_coins=refresh_coins,
+        starting_coins=50,
+    ))
+    db.session.add(EntityBalance(
+        entity_id=entity_id,
+        coins_left=12.5,
+        last_refill_at=last_refill_at,
+    ))
+    db.session.commit()
+
+
+def test_build_coin_pool_zero_refresh_has_no_next_refill(app, test_user):
+    """A pool with a refresh rate of 0 never refills, so it reports no next refill."""
+    from lumen.blueprints.profile.routes import _build_coin_pool
+    with app.app_context():
+        _set_coin_pool(test_user["id"], refresh_coins=0, last_refill_at=datetime(2024, 11, 22, 17, 0))
+        pool = _build_coin_pool(test_user["id"])
+    assert pool["coins_per_hour"] == 0
+    assert pool["next_refill"] is None
+
+
+def test_build_coin_pool_next_refill_is_an_hour_after_last_refill(app, test_user):
+    """A refilling pool reports its next refill one hour after the last one."""
+    from lumen.blueprints.profile.routes import _build_coin_pool
+    last_refill_at = datetime(2024, 11, 22, 17, 0)
+    with app.app_context():
+        _set_coin_pool(test_user["id"], refresh_coins=10, last_refill_at=last_refill_at)
+        pool = _build_coin_pool(test_user["id"])
+    assert pool["coins_per_hour"] == 10
+    assert pool["next_refill"] == last_refill_at + timedelta(hours=1)
+
+
 # ---------------------------------------------------------------------------
 # Hidden models with past usage
 # ---------------------------------------------------------------------------
