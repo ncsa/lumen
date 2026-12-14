@@ -371,15 +371,12 @@ def test_entrypoint_multiproc_files_survive_a_failed_gate(run_entrypoint, tmp_pa
     assert (tmp_path / "counter_1.db").exists()
 
 
-def test_entrypoint_bash_opens_only_a_shell(run_entrypoint):
-    """`docker run <image> bash` must give a shell without touching the database.
-
-    `bash` is checked before the generic flask dispatch; if it were not, it would run
-    `flask --app run bash`, or serve after the migration gate, instead of a shell.
-    """
+def test_entrypoint_has_no_shell_mode(run_entrypoint):
+    """The `bash` mode is gone (published images have no shell): `bash` is just an
+    unknown flask command, which flask rejects, never a shell."""
     status, calls = run_entrypoint("bash")
     assert status is None
-    assert calls == [(["bash"], "unset")]
+    assert calls == [(["flask", "--app", "run", "bash"], "10")]
 
 
 @pytest.mark.parametrize(
@@ -436,3 +433,23 @@ def test_dockerfile_runs_as_uid_gid_65532():
     assert re.search(r"^\s*HOME=/tmp\b", runtime, re.MULTILINE)
     assert "useradd" not in instructions
     assert not re.search(r"(?<!\d)1000(?!\d)", instructions)
+
+
+def test_dockerfile_bases_are_build_args_with_slim_defaults():
+    """Local builds default to python:<ver>-slim; CI passes the hardened pair. The
+    runtime stage has no RUN (the hardened runtime image has no shell) and the
+    builder never lets uv download its own Python, so the venv links to the base
+    image's interpreter."""
+    dockerfile = (REPO / "Dockerfile").read_text()
+    instructions = "\n".join(
+        line for line in dockerfile.splitlines() if not line.lstrip().startswith("#")
+    )
+    defaults = dict(re.findall(r"^ARG\s+(BUILD_BASE|RUNTIME_BASE)=(\S+)\s*$", instructions, re.MULTILINE))
+    assert defaults == {"BUILD_BASE": "python:3.14-slim", "RUNTIME_BASE": "python:3.14-slim"}
+    assert re.findall(r"^FROM\s+(.+?)\s*$", instructions, re.MULTILINE) == [
+        "${BUILD_BASE} AS builder",
+        "${RUNTIME_BASE}",
+    ]
+    builder, runtime = instructions.split("\nFROM ", 2)[1:]
+    assert re.search(r"^\s*UV_PYTHON_DOWNLOADS=never\b", builder, re.MULTILINE)
+    assert not re.search(r"^RUN\b", runtime, re.MULTILINE)

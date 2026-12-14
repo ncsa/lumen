@@ -2,14 +2,14 @@
 
 The first argument picks the mode:
 
-* ``bash`` opens a shell, with no database wait.
-* Any other first argument that is not an option runs that flask command, e.g.
+* Any first argument that is not an option runs that flask command, e.g.
   ``upgrade``, ``wait-for-migrations --timeout 30``, ``check-stats --fix`` or
   ``db current``.
 * No arguments, or a leading option such as ``--workers N``, serves.
 
 Every mode replaces this process (``os.execvp``), so the command's exit status and
-signals reach the container directly.
+signals reach the container directly. There is no shell mode: published images have
+no shell; use ``docker debug`` or ``kubectl debug`` instead.
 """
 import glob
 import os
@@ -28,9 +28,6 @@ def _connect_timeout() -> str:
 
 
 def main(argv: list[str]) -> None:
-    if argv[:1] == ["bash"]:
-        os.execvp("bash", ["bash"])
-
     if argv and argv[0] and not argv[0].startswith("-"):
         os.environ["PGCONNECT_TIMEOUT"] = _connect_timeout()
         os.execvp("flask", ["flask", "--app", "run", *argv])
