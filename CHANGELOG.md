@@ -18,7 +18,7 @@ All notable changes to Lumen will be documented in this file.
 - Per-type key lifetimes: `api.keys.default_ttl`, `api.keys.max_ttl`, `api.keys.max_admin_ttl` (default 7d) and `api.keys.max_monitor_ttl` (default no limit). (#758)
 - `rate_limiting.chat`, `rate_limiting.embedding` and `rate_limiting.audio` give chat, `/v1/embeddings` and `/v1/audio/*` separate per-key buckets; unset `embedding`/`audio` use `chat`. (#756)
 - The API Reference endpoint table marks each `/v1/` endpoint as OpenAI-compatible, Anthropic-compatible or Lumen only.
-- 
+
 ### Changed
 
 - Embedding models always have an output price of 0; the config editor locks the field and the models pages show `—`. (#741)
