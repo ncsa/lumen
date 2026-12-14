@@ -31,22 +31,32 @@ Admin keys **cannot chat**: they are for monitoring and the [admin API](#admin-a
 
 ## Endpoints
 
-| Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/v1/models` | List available models |
-| `GET` | `/v1/models/<id>` | Retrieve details for a single model |
-| `POST` | `/v1/models/<id>/acknowledge` | Acknowledge a model that requires consent |
-| `GET` | `/v1/usage` | Get cumulative usage for the bearer API key |
-| `POST` | `/v1/chat/completions` | Send a chat message and receive a reply |
-| `POST` | `/v1/completions` | Legacy text-completion endpoint (prefer `/v1/chat/completions`) |
-| `POST` | `/v1/audio/transcriptions` | Transcribe audio to text (speech-to-text) |
-| `POST` | `/v1/audio/translations` | Translate audio into English text |
-| `POST` | `/v1/embeddings` | Turn text or token ids into embedding vectors |
-| `POST` | `/v1/messages` | Anthropic Messages API, see [Anthropic API](anthropic.md) |
-| `POST` | `/v1/messages/count_tokens` | Estimate the prompt tokens of a Messages request |
-| `GET` | `/v1/organization/users` | Admin API: list users (admin key only) |
-| `GET` | `/v1/organization/users/<user_id>` | Admin API: one user's details (admin key only) |
-| `GET` | `/v1/openapi.yaml` | The OpenAPI spec of this API (public, no key) |
+Lumen's REST API endpoints, and which provider's API each one follows.
+
+✓ = the endpoint follows that provider's official API, so that provider's SDKs and tools can call it; a ✓ under **Lumen only** marks an endpoint that exists only in Lumen.
+
+| Method | Path | Description | OpenAI-compatible | Anthropic-compatible | Lumen only |
+|--------|------|-------------|:------:|:---------:|:----------:|
+| `GET` | `/v1/models` | List available models | ✓ | | |
+| `GET` | `/v1/models/<id>` | Retrieve details for a single model | ✓ | | |
+| `POST` | `/v1/models/<id>/acknowledge` | Acknowledge a model that requires consent | | | ✓ |
+| `GET` | `/v1/usage` | Get cumulative usage for the bearer API key | | | ✓ |
+| `POST` | `/v1/chat/completions` | Send a chat message and receive a reply | ✓ | | |
+| `POST` | `/v1/completions` | Legacy text-completion endpoint (prefer `/v1/chat/completions`) | ✓ (legacy) | | |
+| `POST` | `/v1/audio/transcriptions` | Transcribe audio to text (speech-to-text) | ✓ | | |
+| `POST` | `/v1/audio/translations` | Translate audio into English text | ✓ | | |
+| `POST` | `/v1/embeddings` | Turn text or token ids into embedding vectors | ✓ | | |
+| `POST` | `/v1/messages` | Anthropic Messages API, see [Anthropic API](anthropic.md) | | ✓ | |
+| `POST` | `/v1/messages/count_tokens` | Estimate the prompt tokens of a Messages request | | ✓ | |
+| `GET` | `/v1/organization/users` | Admin API: list users (admin key only) | ✓ (Admin API) | | |
+| `GET` | `/v1/organization/users/<user_id>` | Admin API: one user's details (admin key only) | ✓ (Admin API) | | |
+| `GET` | `/v1/openapi.yaml` | The OpenAPI spec of this API (public, no key) | | | ✓ |
+
+A few differences from those official APIs:
+
+- `/v1/models` returns OpenAI's shape (`{"object": "list", "data": [...]}`), not Anthropic's (`data`, `has_more`, `first_id`, `last_id`).
+- `/v1/organization/users` matches the path of OpenAI's Admin API (Anthropic's is `/v1/organizations/users`). Lumen's version is read-only and adds a `sort_by` parameter (`created_at`, `last_active`, `email`).
+- `/v1/usage` reports usage for the calling key. OpenAI (`/v1/organization/usage/...`) and Anthropic (`/v1/organizations/usage_report/...`) report organization usage instead, with an admin key.
 
 The full OpenAPI spec, with the key types each endpoint accepts, is served without a key at `https://lumen.example.com/v1/openapi.yaml` and rendered on the [API Spec (OpenAPI)](https://ncsa.github.io/lumen/guides/api-spec/) page.
 
