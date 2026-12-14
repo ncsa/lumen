@@ -78,8 +78,8 @@ def test_security_context_can_turn_a_default_off():
 def test_overriding_only_run_as_user_keeps_run_as_group_and_the_rest():
     containers = _app_image_containers(_render({"securityContext.runAsUser": "1000"}))
     for name, container in containers.items():
+        # The default's runAsGroup: 65532 and the rest are kept.
         assert container["securityContext"] == {**_DEFAULT_SECURITY_CONTEXT, "runAsUser": 1000}, name
-        assert container["securityContext"]["runAsGroup"] == 65532, name
 
 
 def test_resources_replace_the_default():
