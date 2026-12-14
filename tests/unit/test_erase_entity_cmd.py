@@ -17,6 +17,7 @@ from sqlalchemy import func, select
 from lumen.commands import check_stats_cmd, erase_entity_cmd
 from lumen.extensions import db
 from lumen.models.api_key import APIKey
+from lumen.models.audit_log import AuditLog
 from lumen.models.auth_request import AuthRequest
 from lumen.models.conversation import Conversation
 from lumen.models.entity import Entity
@@ -130,6 +131,13 @@ def world(app):
             GroupMember(group_id=owned.id, entity_id=other.id),
             GroupMember(group_id=member.id, entity_id=user_id),
             GroupMember(group_id=member.id, entity_id=other.id, is_owner=True),
+        ])
+        erin = db.session.get(Entity, user_id)
+        db.session.add_all([
+            AuditLog(category="user", actor_entity_id=user_id, message=f"[user:{erin.uuid}] joined"),
+            AuditLog(category="key", actor_entity_id=user_id, message="created a key"),
+            AuditLog(category="group", actor_entity_id=other.id,
+                     message=f"added [user:{erin.uuid}] to erin-member [group:{member.uuid}]"),
         ])
         db.session.commit()
         bill_request(other.id, model_id, "chat", 7, 3, 0.125, effective=None)
@@ -410,7 +418,7 @@ def test_erasure_deletes_every_personal_row(app, world):
             (ModelStat, ModelStat.entity_id), (EntityStat, EntityStat.entity_id),
             (RequestLog, RequestLog.entity_id), (APIKey, APIKey.entity_id),
             (APIKey, APIKey.created_by_entity_id), (APIKey, APIKey.revoked_by_entity_id),
-            (ModelConfig, ModelConfig.owner_entity_id),
+            (ModelConfig, ModelConfig.owner_entity_id), (AuditLog, AuditLog.actor_entity_id),
         ]:
             assert db.session.scalar(select(func.count()).select_from(model).where(column == u)) == 0, column
         assert db.session.scalar(select(func.count()).select_from(Message)
@@ -515,6 +523,35 @@ def test_erasure_moves_history_stats_and_models_to_the_ghost(app, world):
         assert (ghost_entity.requests, ghost_entity.cost, ghost_entity.conversations) == user_entity
         private = db.session.execute(select(ModelConfig).filter_by(model_name="erin-private")).scalar_one()
         assert private.disabled is True and private.owner_entity_id == ghost_id
+
+
+def test_erasure_moves_audit_rows_to_the_ghost(app, world):
+    """The user's audit rows read "Erased user" (the ghost), not "System"; messages are untouched."""
+    with app.app_context():
+        before = {row.id: row.message for row in db.session.execute(select(AuditLog)).scalars()}
+
+    result = _erase(app, world["user"], "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert "audit_logs moved to the ghost: 2" in result.output
+    with app.app_context():
+        ghost_id = _ghost_id()
+        rows = db.session.execute(select(AuditLog).order_by(AuditLog.id)).scalars().all()
+        assert [row.actor_entity_id for row in rows] == [ghost_id, ghost_id, world["other"]]
+        assert {row.id: row.message for row in rows} == before
+
+
+def test_refuses_to_delete_while_audit_rows_still_reference_the_user(app, world, monkeypatch):
+    from lumen import commands
+
+    monkeypatch.setattr(commands, "move_audit_actor", lambda user_id, ghost_id: 0)
+    result = _erase(app, world["user"], "--yes")
+
+    assert result.exit_code == 1
+    assert "rows still reference user" in result.output
+    assert "'audit_logs': 2" in result.output
+    with app.app_context():
+        assert db.session.get(Entity, world["user"]) is not None
 
 
 def test_model_still_in_config_yaml_gets_a_warning(app, world, monkeypatch):
@@ -697,6 +734,7 @@ HANDLED = {
     ("api_keys", "entity_id"): "_ghost_keys",
     ("api_keys", "created_by_entity_id"): "_ghost_keys",
     ("api_keys", "revoked_by_entity_id"): "_ghost_keys",
+    ("audit_logs", "actor_entity_id"): "move_audit_actor",
     ("auth_requests", "entity_id"): "_erase_dependents",
     # The key survives under the ghost, so the reference stays valid.
     ("auth_requests", "api_key_id"): "no-op",
