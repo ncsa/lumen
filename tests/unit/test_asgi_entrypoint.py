@@ -314,9 +314,16 @@ def test_entrypoint_default_mode_gates_then_serves_with_workers(run_entrypoint):
 
 @pytest.mark.parametrize("args", [(), ("",)])
 def test_entrypoint_no_argument_serves(run_entrypoint, args):
+    """An explicit empty argument serves too, and never reaches uvicorn, which rejects it."""
     status, calls = run_entrypoint(*args)
     assert status is None
-    assert calls == [(_GATE, "10"), ([*_SERVE, *args], "unset")]
+    assert calls == [(_GATE, "10"), (_SERVE, "unset")]
+
+
+def test_entrypoint_empty_first_argument_keeps_later_options(run_entrypoint):
+    status, calls = run_entrypoint("", "--workers", "4")
+    assert status is None
+    assert calls == [(_GATE, "10"), ([*_SERVE, "--workers", "4"], "unset")]
 
 
 def test_entrypoint_default_mode_keeps_an_operator_connect_timeout(run_entrypoint):
@@ -339,6 +346,18 @@ def test_entrypoint_default_mode_clears_stale_multiproc_files(run_entrypoint, tm
     _, calls = run_entrypoint(PROMETHEUS_MULTIPROC_DIR=str(tmp_path))
     assert calls[-1] == (_SERVE, "unset")
     assert sorted(p.name for p in tmp_path.iterdir()) == ["keep.txt"]
+
+
+def test_entrypoint_multiproc_dir_path_is_not_a_pattern(run_entrypoint, tmp_path):
+    """`metrics[1]` must clean only itself, never a sibling `metrics1` it matches as a glob."""
+    configured, sibling = tmp_path / "metrics[1]", tmp_path / "metrics1"
+    for directory in (configured, sibling):
+        directory.mkdir()
+        (directory / "counter.db").write_text("")
+    _, calls = run_entrypoint(PROMETHEUS_MULTIPROC_DIR=str(configured))
+    assert calls[-1] == (_SERVE, "unset")
+    assert list(configured.iterdir()) == []
+    assert [p.name for p in sibling.iterdir()] == ["counter.db"]
 
 
 def test_entrypoint_default_mode_tolerates_a_missing_multiproc_dir(run_entrypoint, tmp_path):

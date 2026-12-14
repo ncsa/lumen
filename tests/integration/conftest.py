@@ -7,9 +7,9 @@ creates the ``request_logs`` hypertable, its continuous aggregate, or any of the
 reaching a query. Anything Timescale-shaped is untested without this.
 
 Migrations run through ``flask db upgrade`` in a subprocess rather than through
-Alembic's Python API, because that is verbatim what the image entrypoint
-(``lumen/entrypoint.py``) does in production: the thing under test is the
-command the container actually runs. Tests that step a database down and back
+Alembic's Python API, because the deploy's upgrade step (the ``upgrade`` mode
+of the image entrypoint, ``lumen/entrypoint.py``) also migrates from a CLI
+process: the thing under test is a command the container actually runs. Tests that step a database down and back
 up use ``migrate_db`` instead, which runs the same Alembic commands in-process,
 as ``flask upgrade`` does, and so skips a CLI start-up per step.
 """

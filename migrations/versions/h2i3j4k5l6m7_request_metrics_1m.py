@@ -53,9 +53,9 @@ accident, and a future caller that asks it a historical question will get a
 confident wrong answer rather than an error.
 
 Created ``WITH NO DATA``, for the reason given in ``g1h2i3j4k5l6``: the refresh
-cannot run inside a transaction block and the image entrypoint
-(``lumen/entrypoint.py``) runs ``flask db upgrade`` on the container start
-path. Unlike the hourly view, this one needs no historical backfill — nothing
+cannot run inside a transaction block and every deploy runs the migrations
+through the upgrade step (the ``upgrade`` mode of the image entrypoint,
+``lumen/entrypoint.py``) before Lumen serves. Unlike the hourly view, this one needs no historical backfill — nothing
 asks it about last March — so the policy filling in its 3-hour window is all it
 ever needs.
 

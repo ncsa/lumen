@@ -15,6 +15,7 @@ import glob
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 #: A database host that accepts connections but never answers must not hang a
 #: command: bound every libpq connection attempt unless the operator already did.
@@ -48,10 +49,14 @@ def main(argv: list[str]) -> None:
 
     multiproc_dir = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
     if multiproc_dir and os.path.isdir(multiproc_dir):
-        for path in glob.glob(os.path.join(multiproc_dir, "*.db")):
-            os.remove(path)
+        # root_dir keeps the directory path literal: only the basename is a pattern.
+        for name in glob.glob("*.db", root_dir=multiproc_dir):
+            Path(multiproc_dir, name).unlink(missing_ok=True)
 
-    os.execvp("uvicorn", ["uvicorn", "asgi:app", "--host", "0.0.0.0", "--port", "5001", *argv])
+    # The shell's unquoted $@ dropped empty arguments (`docker run <image> ""`);
+    # uvicorn rejects them, so drop them too.
+    options = [arg for arg in argv if arg]
+    os.execvp("uvicorn", ["uvicorn", "asgi:app", "--host", "0.0.0.0", "--port", "5001", *options])
 
 
 if __name__ == "__main__":
