@@ -113,12 +113,26 @@ jobs:
           allow-prereleases: true
 
       # The image leg must test the Python the project's Dockerfile ships, in
-      # every stage: at least one python FROM, and none on another version.
+      # every stage, and the base pairs docker.yml builds on must match it.
       - name: Check Dockerfile Python
         if: matrix.image
         run: |
-          grep -q "^FROM python:${{ matrix.python }}-slim" Dockerfile
-          ! grep "^FROM python:" Dockerfile | grep -vF "FROM python:${{ matrix.python }}-slim"
+          ver='${{ matrix.python }}'
+          v=${ver//./\\.}
+          if grep -q '^ARG BUILD_BASE=' Dockerfile; then
+            # Bases are build args: both default to slim, and every FROM uses one.
+            test "$(grep -cE "^ARG (BUILD|RUNTIME)_BASE=python:$v-slim$" Dockerfile)" = 2
+            if grep '^FROM ' Dockerfile | grep -vE '^FROM \$\{(BUILD_BASE\} AS builder|RUNTIME_BASE\})$'; then exit 1; fi
+          else
+            # Plain FROM lines: at least one python FROM, and none on another version.
+            grep -q "^FROM python:$ver-slim" Dockerfile
+            if grep "^FROM python:" Dockerfile | grep -vF "FROM python:$ver-slim"; then exit 1; fi
+          fi
+          wf="$GITHUB_WORKSPACE/.github/workflows/docker.yml"
+          grep -qE "^  SLIM_BUILD_BASE: python:$v-slim$" "$wf"
+          grep -qE "^  SLIM_RUNTIME_BASE: python:$v-slim$" "$wf"
+          grep -qE "^  DHI_BUILD_BASE: dhi\.io/python:$v-debian13-dev(@sha256:[0-9a-f]{64})?$" "$wf"
+          grep -qE "^  DHI_RUNTIME_BASE: dhi\.io/python:$v-debian13(@sha256:[0-9a-f]{64})?$" "$wf"
 
       # The monitor dashboard's page JS tests (tests/js) run with Node under pytest.
       - name: Set up Node

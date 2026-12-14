@@ -11,7 +11,7 @@ All notable changes to Lumen will be documented in this file.
 
 ### Changed
 
-- The Lumen image's entrypoint is a Python module (`python -m lumen.entrypoint`) instead of a shell script; its modes are unchanged. The image runs as UID/GID 65532. (#816)
+- The Lumen image's entrypoint is a Python module (`python -m lumen.entrypoint`) instead of a shell script. The image runs as UID/GID 65532. Published images are built on Docker Hardened Images and have no shell; local builds use `python:3.14-slim`. The entrypoint's `bash` mode is gone: use `docker debug` or `kubectl debug`. (#816)
 
 ## [2.5.1] - 2026-12-13
 
