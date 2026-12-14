@@ -418,3 +418,21 @@ def test_entrypoint_runs_as_a_module(monkeypatch):
 def test_dockerfile_uses_the_python_entrypoint():
     dockerfile = (REPO / "Dockerfile").read_text()
     assert 'ENTRYPOINT ["python", "-m", "lumen.entrypoint"]' in dockerfile
+
+
+def test_dockerfile_runs_as_uid_gid_65532():
+    """The runtime stage runs as the numeric `nonroot` identity of Docker Hardened
+    Images, with no passwd entry and no leftover UID 1000. `docker inspect
+    --format '{{.Config.User}}'` reports the final `USER` line."""
+    dockerfile = (REPO / "Dockerfile").read_text()
+    # Comments may name 1000 as the documented `--user 1000:1000` escape hatch.
+    instructions = "\n".join(
+        line for line in dockerfile.splitlines() if not line.lstrip().startswith("#")
+    )
+    runtime = instructions.rsplit("\nFROM ", 1)[1]
+    (user,) = re.findall(r"^USER\s+(\S+)\s*$", runtime, re.MULTILINE)
+    assert user == "65532:65532"
+    assert "COPY --from=builder --chown=65532:65532 /app /app" in runtime
+    assert re.search(r"^\s*HOME=/tmp\b", runtime, re.MULTILINE)
+    assert "useradd" not in instructions
+    assert not re.search(r"(?<!\d)1000(?!\d)", instructions)

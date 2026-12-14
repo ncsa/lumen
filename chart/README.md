@@ -188,7 +188,7 @@ models:
 | `migration.resources` | `{}` | Resources for the migration container; empty uses the app container's `resources` (by default a 512Mi / 1 CPU limit). Raise it for a large database: an OOM-killed pod uses up a retry, and once `backoffLimit` is spent new pods wait at the gate |
 | `resources` | `{}` | Resources of the app container, the `wait-for-migrations` initContainer, the migration Job and the stats-check CronJob; empty uses the chart default (requests 250m CPU / 512Mi, limits 1 CPU / 512Mi). Setting it replaces that default entirely |
 | `podSecurityContext` | `{}` | Pod securityContext of the app pods (Deployment, migration Job and stats-check CronJob); empty uses the chart default (`seccompProfile.type: RuntimeDefault`). Keys you set (e.g. `fsGroup`) are merged over that default; set `seccompProfile.type` explicitly to change it |
-| `securityContext` | `{}` | Container securityContext of the app container, the `wait-for-migrations` initContainer, the migration Job and the stats-check CronJob; empty uses the chart default (`runAsNonRoot: true`, `runAsUser: 1000`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`). Keys you set are merged over that default; set a key explicitly (e.g. `runAsNonRoot: false`) to turn it off |
+| `securityContext` | `{}` | Container securityContext of the app container, the `wait-for-migrations` initContainer, the migration Job and the stats-check CronJob; empty uses the chart default (`runAsNonRoot: true`, `runAsUser: 65532`, `runAsGroup: 65532`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`). Keys you set are merged over that default; set a key explicitly (e.g. `runAsNonRoot: false`) to turn it off. See [Upgrading from UID 1000](#upgrading-from-uid-1000) |
 | `statsCheck.enabled` | `true` | Run `flask check-stats --fix` as a CronJob — see [Scheduled stats check](#scheduled-stats-check) |
 | `statsCheck.schedule` | `"17 3 * * 0"` | Cron schedule of the stats check (weekly, Sunday 03:17 in the controller manager's time zone, usually UTC) |
 | `statsCheck.ttlSecondsAfterFinished` | `null` | Seconds a finished stats-check Job and its pod logs are kept; `null` keeps the last 3 successful and 3 failed runs |
@@ -235,6 +235,20 @@ models:
 | `serviceMonitor.enabled` | `false` | Create a Prometheus Operator ServiceMonitor scraping `/metrics`. Does **not** carry `api.prometheus.token` as scrape auth — with a token set, scrapes get 401; see the comment in `templates/servicemonitor.yaml` |
 | `serviceMonitor.interval` | `"30s"` | ServiceMonitor scrape interval |
 | `serviceMonitor.scrapeTimeout` | `"10s"` | ServiceMonitor scrape timeout |
+
+### Upgrading from UID 1000
+
+The Lumen image and the chart default run as UID/GID 65532 (earlier releases used UID 1000). The chart owns no persistent volume the app writes to: the config Secret is mounted read-only, and the Prometheus multiproc directory is an `emptyDir`. The one thing to check is the theme PVCs (`config.themes`).
+
+**Before upgrading, check every mounted theme, not only the active one.** At startup Lumen reads the `theme.yaml` of every theme under `/app/themes`, so a single theme file that 65532 cannot read stops the app container (and the `wait-for-migrations` initContainer, which mounts the same PVCs) from starting. UID/GID 65532 needs traverse access to every directory and read access to every file on each theme PVC. Either make the files readable (`chmod -R o+rX` on the theme files), set `podSecurityContext.fsGroup: 65532` where the storage supports it, or keep the old identity as below.
+
+To keep the old identity instead, set both keys; the rest of the hardened default is kept:
+
+```yaml
+securityContext:
+  runAsUser: 1000
+  runAsGroup: 1000
+```
 
 ## Database Migrations
 
