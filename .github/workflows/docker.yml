@@ -180,7 +180,8 @@ jobs:
           echo "/healthz answers"
 
           # docker top reads the host's process table, so it needs nothing in the image.
-          ids=$(docker top lumen-smoke -eo uid,gid | tail -n +2 | awk '{print $1 ":" $2}' | sort -u)
+          # It refuses ps options without a pid column, so pid comes first and is dropped.
+          ids=$(docker top lumen-smoke -eo pid,uid,gid | tail -n +2 | awk '{print $2 ":" $3}' | sort -u)
           echo "Serving processes run as: $ids"
           test "$ids" = "65532:65532"
 
