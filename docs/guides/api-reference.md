@@ -31,6 +31,10 @@ Admin keys **cannot chat**: they are for monitoring and the [admin API](#admin-a
 
 ## Endpoints
 
+Lumen's REST API endpoints, and which provider's API each one follows.
+
+✓ = the endpoint follows that provider's official API, so that provider's SDKs and tools can call it; a ✓ under **Lumen only** marks an endpoint that exists only in Lumen.
+
 | Method | Path | Description | OpenAI | Anthropic | Lumen only |
 |--------|------|-------------|:------:|:---------:|:----------:|
 | `GET` | `/v1/models` | List available models | ✓ | | |
@@ -48,7 +52,7 @@ Admin keys **cannot chat**: they are for monitoring and the [admin API](#admin-a
 | `GET` | `/v1/organization/users/<user_id>` | Admin API: one user's details (admin key only) | ✓ (Admin API) | | |
 | `GET` | `/v1/openapi.yaml` | The OpenAPI spec of this API (public, no key) | | | ✓ |
 
-The OpenAI and Anthropic columns mark endpoints that follow that provider's official API, so that provider's SDKs and tools can call them. A few differences:
+A few differences from those official APIs:
 
 - `/v1/models` returns OpenAI's shape (`{"object": "list", "data": [...]}`), not Anthropic's (`data`, `has_more`, `first_id`, `last_id`).
 - `/v1/organization/users` matches the path of OpenAI's Admin API (Anthropic's is `/v1/organizations/users`). Lumen's version is read-only and adds a `sort_by` parameter (`created_at`, `last_active`, `email`).
