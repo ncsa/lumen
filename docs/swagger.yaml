@@ -77,6 +77,60 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+  /v1/me:
+    get:
+      operationId: getMe
+      tags: [Usage]
+      summary: Your own profile and usage
+      description: |
+        Access: normal key only (a personal key), or the signed-in web session
+        when no `Authorization` header is sent.
+
+        Returns the caller's profile, projects, coins, API keys and per-model
+        usage for one UTC calendar month, the same data as the profile page.
+        Project keys, keys issued through OAuth, monitoring and admin keys and
+        the monitoring token get `403`. A malformed `Authorization` header gets
+        `401`, not the `400` of other endpoints. See the API Reference guide
+        for the response fields.
+      x-access: [normal]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: period
+          in: query
+          required: false
+          description: |
+            A UTC calendar month as `YYYY-MM` (default: the current month), or
+            `all` for lifetime usage.
+          schema:
+            type: string
+            pattern: "^([0-9]{4}-(0[1-9]|1[0-2])|all)$"
+      responses:
+        "200":
+          description: The caller's profile and usage for the period.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Object"
+        "400":
+          description: "`period` is neither `YYYY-MM` nor `all`."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: "A malformed `Authorization` header, an unknown, revoked or expired key, or no credentials at all."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
   /v1/models:
     get:
       operationId: listModels
