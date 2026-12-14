@@ -20,17 +20,19 @@ FROM python:3.14-slim
 
 WORKDIR /app
 
-RUN useradd --no-create-home --uid 1000 lumen
-
-COPY --from=builder --chown=1000:1000 /app /app
+# Runs as UID/GID 65532 (`nonroot` in Docker Hardened Images); no passwd entry is
+# needed. Nothing writes inside /app at run time and files keep their default modes,
+# so the image also runs under another UID (e.g. `--user 1000:1000`).
+COPY --from=builder --chown=65532:65532 /app /app
 
 ARG APP_VERSION=develop
 ARG GIT_COMMIT=N/A
 ENV APP_VERSION=${APP_VERSION} \
     GIT_COMMIT=${GIT_COMMIT} \
+    HOME=/tmp \
     PATH="/app/.venv/bin:$PATH"
 
-USER 1000
+USER 65532:65532
 
 EXPOSE 5001
 

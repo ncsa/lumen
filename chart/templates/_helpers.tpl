@@ -274,7 +274,8 @@ Default container securityContext of the Lumen app container.
 */}}
 {{- define "lumen.appSecurityContextDefault" -}}
 runAsNonRoot: true
-runAsUser: 1000
+runAsUser: 65532
+runAsGroup: 65532
 allowPrivilegeEscalation: false
 capabilities:
   drop: [ALL]
