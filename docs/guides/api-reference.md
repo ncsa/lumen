@@ -541,7 +541,7 @@ A `code: "consent_required"` means the model merely awaits your acknowledgment (
 
 ## Admin API
 
-A read-only, OpenAI-compatible admin API under `/v1/organization`. Only an **admin key** (`sk_admin_…`) may call it; admins create one on their profile page in admin mode (see [Key Types](profile.md#key-types)). Admin keys expire within a week, so scripts that call the admin API must rotate their key. A key stops working when its owner is removed from the `admins` list or deactivated.
+A read-only, OpenAI-compatible admin API under `/v1/organization`. Only an **admin key** (`sk_admin_…`) may call it; admins create one on their profile page in admin mode (see [Key Types](profile.md#key-types)). By default, admin keys expire within a week. The maximum is configurable through [`api.keys.max_admin_ttl`](../admin/config-application.md#apikeys) (0 allows Never). If your script uses an expiring key, replace it or edit its expiry before it expires. A key stops working when its owner is removed from the `admins` list or deactivated.
 
 Errors use the OpenAI shape `{"error": {"message", "type", "code"}}`:
 
