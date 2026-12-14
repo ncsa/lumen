@@ -36,13 +36,14 @@ nullable columns freely. The residual cost is I/O, not capability: servicing an
 is a reason to prefer settling schema first, not a reason to defer this.
 
 **No retention policy is created here, or anywhere else in the migration
-chain.** ``entrypoint.sh`` runs ``flask db upgrade`` at container start, so a
-migration calling ``add_retention_policy`` would begin deleting production data
-automatically on the next deploy — which makes the phase's exit gate ("retention
-is enabled only after a dry run on a copy of production shows no per-user chart
-changes") unenforceable by construction. Compression stays a migration precisely
-because it is the opposite: it destroys nothing and ``downgrade()`` genuinely
-puts the table back. Retention is a deliberate operator command instead.
+chain.** The image entrypoint (``lumen/entrypoint.py``) runs ``flask db
+upgrade`` at container start, so a migration calling ``add_retention_policy``
+would begin deleting production data automatically on the next deploy — which
+makes the phase's exit gate ("retention is enabled only after a dry run on a
+copy of production shows no per-user chart changes") unenforceable by
+construction. Compression stays a migration precisely because it is the
+opposite: it destroys nothing and ``downgrade()`` genuinely puts the table
+back. Retention is a deliberate operator command instead.
 
 ``downgrade()`` decompresses every chunk before turning compression off, because
 disabling it on a hypertable that still has compressed chunks is rejected. That
