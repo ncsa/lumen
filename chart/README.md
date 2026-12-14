@@ -238,7 +238,9 @@ models:
 
 ### Upgrading from UID 1000
 
-The Lumen image and the chart default run as UID/GID 65532 (earlier releases used UID 1000). The chart owns no persistent volume the app writes to: the config Secret is mounted read-only, and the Prometheus multiproc directory is an `emptyDir`. The one thing to check is a theme PVC (`config.themes`) whose files are not readable by other users: the theme then falls back to the default. Either make the files readable (`chmod -R o+rX` on the theme files), or set `podSecurityContext.fsGroup: 65532` where the storage supports it.
+The Lumen image and the chart default run as UID/GID 65532 (earlier releases used UID 1000). The chart owns no persistent volume the app writes to: the config Secret is mounted read-only, and the Prometheus multiproc directory is an `emptyDir`. The one thing to check is the theme PVCs (`config.themes`).
+
+**Before upgrading, check every mounted theme, not only the active one.** At startup Lumen reads the `theme.yaml` of every theme under `/app/themes`, so a single theme file that 65532 cannot read stops the app container (and the `wait-for-migrations` initContainer, which mounts the same PVCs) from starting. UID/GID 65532 needs traverse access to every directory and read access to every file on each theme PVC. Either make the files readable (`chmod -R o+rX` on the theme files), set `podSecurityContext.fsGroup: 65532` where the storage supports it, or keep the old identity as below.
 
 To keep the old identity instead, set both keys; the rest of the hardened default is kept:
 
