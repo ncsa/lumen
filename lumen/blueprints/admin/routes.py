@@ -340,10 +340,14 @@ def users():
 @admin_required
 def toggle_user(eid):
     entity = entity_by_uuid_or_404(eid, "user")
-    entity.active = not entity.active
-    record_audit("user", format_changes({"active": (not entity.active, entity.active)}), target=entity)
+    # Flipped in SQL and the new value read back in the same statement, so two
+    # concurrent toggles apply (and record) opposite transitions.
+    active = db.session.execute(
+        update(Entity).where(Entity.id == entity.id).values(active=~Entity.active).returning(Entity.active)
+    ).scalar_one()
+    record_audit("user", format_changes({"active": (not active, active)}), target=entity)
     db.session.commit()
-    return jsonify({"active": entity.active})
+    return jsonify({"active": active})
 
 
 def _parse_group_ids(raw, key):
