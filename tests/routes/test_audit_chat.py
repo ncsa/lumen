@@ -10,10 +10,12 @@ from http import HTTPStatus
 import pytest
 from sqlalchemy import func, select
 
+from lumen.blueprints.chat import routes as chat_routes
 from lumen.commands import erase_entity_cmd
 from lumen.extensions import db, limiter
 from lumen.models.conversation import Conversation
 from lumen.models.entity import Entity
+from lumen.models.entity_limit import EntityLimit
 from lumen.models.message import Message
 from tests.conftest import assert_audit_free_of, audit_rows
 
@@ -94,19 +96,24 @@ def test_delete_writes_one_row_without_the_title_or_text(app, auth_client, test_
 
 def test_rejected_deletes_write_nothing(app, client, auth_client, test_user, second_user):
     (theirs,) = _conversations(app, second_user["id"])
-    assert auth_client.delete(f"/chat/conversations/{theirs}").status_code == HTTPStatus.NOT_FOUND
-    assert auth_client.delete(f"/chat/conversations/{uuid.uuid4()}").status_code == HTTPStatus.NOT_FOUND
+    resp = auth_client.delete(f"/chat/conversations/{theirs}")
+    assert resp.status_code == HTTPStatus.NOT_FOUND
+    resp = auth_client.delete(f"/chat/conversations/{uuid.uuid4()}")
+    assert resp.status_code == HTTPStatus.NOT_FOUND
     with client.session_transaction() as sess:
         sess.clear()
-    assert client.delete(f"/chat/conversations/{theirs}").status_code != HTTPStatus.OK
+    resp = client.delete(f"/chat/conversations/{theirs}")
+    assert resp.status_code != HTTPStatus.OK
     assert _count(app, second_user["id"]) == 1
     assert _rows(app) == []
 
 
 def test_a_second_delete_of_the_same_conversation_writes_nothing(app, auth_client, test_user):
     (cid,) = _conversations(app, test_user["id"])
-    assert auth_client.delete(f"/chat/conversations/{cid}").status_code == HTTPStatus.OK
-    assert auth_client.delete(f"/chat/conversations/{cid}").status_code == HTTPStatus.NOT_FOUND
+    resp = auth_client.delete(f"/chat/conversations/{cid}")
+    assert resp.status_code == HTTPStatus.OK
+    resp = auth_client.delete(f"/chat/conversations/{cid}")
+    assert resp.status_code == HTTPStatus.NOT_FOUND
     assert _rows(app) == [_row(test_user, "deleted a conversation")]
 
 
@@ -133,7 +140,8 @@ def test_clear_all_with_nothing_to_delete_writes_nothing(app, auth_client):
 
 def test_clear_all_when_logged_out_writes_nothing(app, client, test_user):
     _conversations(app, test_user["id"], 2)
-    assert client.delete("/profile/conversations").status_code != HTTPStatus.OK
+    resp = client.delete("/profile/conversations")
+    assert resp.status_code != HTTPStatus.OK
     assert _count(app, test_user["id"]) == 2
     assert _rows(app) == []
 
@@ -185,9 +193,60 @@ def test_rejected_toggles_write_nothing(app, auth_client, test_user, payload):
 
 def test_toggle_when_logged_out_writes_nothing(app, client, test_user):
     _conversations(app, test_user["id"], 2)
-    assert _set_store(client, False).status_code != HTTPStatus.OK
+    resp = _set_store(client, False)
+    assert resp.status_code != HTTPStatus.OK
     assert _count(app, test_user["id"]) == 2
     assert _rows(app) == []
+
+
+def _fake_stream(messages, model, **kwargs):
+    """A model reply of one chunk, then the final tuple, as send_message_stream yields them."""
+    yield "Hello", None, None
+    yield None, None, {
+        "reply": "Hello", "model": "test-model", "input_tokens": 1, "output_tokens": 1, "thinking": None,
+        "thinking_tokens": None, "cost": 0.0, "duration": 0.1, "time_to_first_token": 0.05, "output_speed": 10.0,
+    }
+
+
+def test_a_repeat_disable_that_purges_a_late_saved_chat_records_the_purge(
+    app, auth_client, test_user, test_model, test_model_endpoint, monkeypatch,
+):
+    """A chat stream started while storing was on saves its conversation after storing was turned off.
+
+    The flag does not change on the second disable, but its purge deletes that
+    conversation, so it writes one row for the deletion and nothing about the flag.
+    """
+    with app.app_context():
+        db.session.add(EntityLimit(entity_id=test_user["id"], max_coins=-2, refresh_coins=0, starting_coins=0))
+        db.session.commit()
+    monkeypatch.setattr(chat_routes, "send_message_stream", _fake_stream)
+
+    stream = auth_client.post("/chat/stream", json={
+        "messages": [{"role": "user", "content": TEXT}], "model": test_model["model_name"],
+    })
+    assert stream.status_code == HTTPStatus.OK
+    assert stream.is_streamed
+    try:
+        body = iter(stream.response)
+        first = next(body)
+        assert b'"chunk"' in first
+        # The stream is paused after its first chunk while storing is turned off.
+        resp = _set_store(auth_client, False)
+        assert resp.get_json() == {"store_conversations": False, "deleted": 0}
+        rest = b"".join(body)
+        assert b'"conversation_id"' in rest
+    finally:
+        stream.close()
+    assert _count(app, test_user["id"]) == 1
+
+    resp = _set_store(auth_client, False)
+
+    assert resp.get_json() == {"store_conversations": False, "deleted": 1}
+    assert _count(app, test_user["id"]) == 0
+    assert _rows(app) == [
+        _row(test_user, "store_conversations: on → off (0 deleted)"),
+        _row(test_user, "deleted all conversations (1)"),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -199,11 +258,15 @@ def test_erasing_a_user_removes_all_their_chat_rows(app, client, test_user, seco
     with client.session_transaction() as sess:
         sess["entity_uuid"] = second_user["uuid"]
     cid, _ = _conversations(app, second_user["id"], 2)
-    assert client.delete(f"/chat/conversations/{cid}").status_code == HTTPStatus.OK
-    assert client.delete("/profile/conversations").status_code == HTTPStatus.OK
+    resp = client.delete(f"/chat/conversations/{cid}")
+    assert resp.status_code == HTTPStatus.OK
+    resp = client.delete("/profile/conversations")
+    assert resp.status_code == HTTPStatus.OK
     _conversations(app, second_user["id"], 1)
-    assert _set_store(client, False).status_code == HTTPStatus.OK
-    assert _set_store(client, True).status_code == HTTPStatus.OK
+    resp = _set_store(client, False)
+    assert resp.status_code == HTTPStatus.OK
+    resp = _set_store(client, True)
+    assert resp.status_code == HTTPStatus.OK
     assert _rows(app) == [
         _row(second_user, "deleted a conversation"),
         _row(second_user, "deleted all conversations (1)"),

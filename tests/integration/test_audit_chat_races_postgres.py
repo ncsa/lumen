@@ -147,7 +147,7 @@ def test_two_concurrent_clear_alls_record_the_conversations_once(pg_app, wait_be
 
 
 def test_two_concurrent_store_off_toggles_record_one_change(pg_app, wait_before):
-    """Both requests have loaded the user (storing on) before either writes; only the one that turned it off records it."""
+    """Both requests reach the guarded UPDATE with storing on; only the one that turned it off records it."""
     user_id, user_uuid, _ = _user_with_conversations(pg_app, 3)
     wait_before("UPDATE ENTITIES SET STORE_CONVERSATIONS")
     clients = [_client_as(pg_app, user_id) for _ in range(2)]

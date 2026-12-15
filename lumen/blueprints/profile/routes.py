@@ -756,6 +756,10 @@ def set_store_conversations():
     if changed:
         message = format_changes({"store_conversations": (not enabled, enabled)})
         record_audit("chat", message if enabled else f"{message} ({deleted} deleted)", target=g.entity)
+    elif deleted:
+        # Storing was already off, but a chat stream that started while it was on
+        # saved a conversation after the switch; this repeat disable deleted it.
+        record_audit("chat", f"deleted all conversations ({deleted})", target=g.entity)
     db.session.commit()
     return jsonify({"store_conversations": enabled, "deleted": deleted})
 
