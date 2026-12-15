@@ -722,7 +722,13 @@ def _mint(req: AuthRequest, polled_at=None):
     # No session user here (the CLI polls the token endpoint), so the approver is the actor.
     approver = db.session.get(Entity, req.entity_id)
     target, duplicates = (existing[0], existing[1:]) if existing else (None, [])
-    old_expires_at = target.expires_at if target is not None else None
+    # The expiry it replaces is read again under a row lock: the key was read before
+    # the approved TTL was resolved, and a TTL edit committed since must show up as
+    # the old value, so the key's audit rows chain. The lock holds a later edit off
+    # until this commit.
+    old_expires_at = db.session.scalar(
+        select(APIKey.expires_at).where(APIKey.id == target.id).with_for_update()
+    ) if target is not None else None
     if target is not None and set_key_secret(target.id, key, expires_at=expires_at, **provenance):
         req.api_key_id = target.id
         record_audit("key", join_changes("rotated via OAuth", format_changes({

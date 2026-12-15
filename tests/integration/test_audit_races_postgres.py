@@ -1,0 +1,250 @@
+"""Concurrent config changes on PostgreSQL leave an audit trail that matches the data (#862).
+
+Each test runs two real requests on threads against one database, so each has
+its own session and connection: the second writer's UPDATE waits on the first
+one's row lock and then runs against the row as the first one left it.
+"""
+import threading
+import uuid
+from datetime import timedelta
+from http import HTTPStatus
+
+import pytest
+from sqlalchemy import select
+
+from lumen.blueprints.oauth import routes as oauth_routes
+from lumen.blueprints.projects import routes as projects_routes
+from lumen.extensions import db
+from lumen.models.api_key import APIKey
+from lumen.models.audit_log import AuditLog
+from lumen.models.auth_request import AuthRequest
+from lumen.models.entity import Entity
+from lumen.models.entity_manager import EntityManager
+from lumen.services.crypto import hash_api_key
+from lumen.timeutils import utcnow
+from tests.conftest import entity_uuid
+
+from .conftest import pg_app as make_pg_app
+
+pytestmark = pytest.mark.postgres
+
+
+@pytest.fixture(scope="module")
+def pg_app(pg_migrated_isolated):
+    with make_pg_app(pg_migrated_isolated[0]) as application:
+        application.config["TESTING"] = True
+        application.config["WTF_CSRF_ENABLED"] = False
+        with application.app_context():
+            assert db.engine.dialect.name == "postgresql", "the test app is not on PostgreSQL"
+        yield application
+
+
+def _owned_project(app):
+    """A project and its owner; returns ``(owner id, project id, project uuid string)``."""
+    with app.app_context():
+        owner = Entity(entity_type="user", email=f"{uuid.uuid4().hex[:10]}@example.invalid", name="Owner",
+                       initials="OW", active=True)
+        db.session.add(owner)
+        db.session.flush()
+        project = Entity(entity_type="project", name=f"proj-{uuid.uuid4().hex[:10]}", initials="PR",
+                         active=True, owner_entity_id=owner.id)
+        db.session.add(project)
+        db.session.flush()
+        db.session.add(EntityManager(user_entity_id=owner.id, project_entity_id=project.id))
+        db.session.commit()
+        return owner.id, project.id, str(project.uuid)
+
+
+def _client_as(app, user_id, admin=False):
+    client = app.test_client()
+    with client.session_transaction() as sess:
+        sess["entity_uuid"] = entity_uuid(app, user_id)
+        if admin:
+            sess["admin_mode"] = True
+    return client
+
+
+def _admin(app):
+    """Id of the configured admin user, created on first use."""
+    with app.app_context():
+        admin = db.session.execute(select(Entity).where(Entity.email == "admin@example.com")).scalar_one_or_none()
+        if admin is None:
+            admin = Entity(entity_type="user", email="admin@example.com", name="Admin", initials="AD", active=True)
+            db.session.add(admin)
+            db.session.commit()
+        return admin.id
+
+
+def _project_messages(app, project_uuid):
+    with app.app_context():
+        return db.session.execute(
+            select(AuditLog.message).where(AuditLog.target_type == "project", AuditLog.target_ref == project_uuid)
+            .order_by(AuditLog.id)
+        ).scalars().all()
+
+
+def _run_together(requests):
+    """Run each zero-argument callable on its own thread; returns their results in order."""
+    results = [None] * len(requests)
+
+    def run(i):
+        results[i] = requests[i]()
+
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(len(requests))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert not any(thread.is_alive() for thread in threads), "a request never finished"
+    return results
+
+
+def _wait_after_loading_the_project(monkeypatch):
+    """Make both requests load the project before either of them writes."""
+    barrier = threading.Barrier(2, timeout=30)
+    real_lookup = projects_routes._project_or_404
+
+    def lookup_then_wait(sid):
+        project = real_lookup(sid)
+        barrier.wait()
+        return project
+
+    monkeypatch.setattr(projects_routes, "_project_or_404", lookup_then_wait)
+
+
+def test_two_concurrent_toggles_record_opposite_transitions(pg_app, monkeypatch):
+    """Both requests have loaded the project (active) before either writes.
+
+    The barrier sits in the authorization check, which runs after the project was
+    loaded and before the flip, so both requests reach their write having read
+    "on". A flip computed from that read would make both write "off" and record
+    "on → off" twice; the flip done in SQL makes the second one write "on".
+    """
+    owner_id, project_id, project_uuid = _owned_project(pg_app)
+    barrier = threading.Barrier(2, timeout=30)
+    real_check = projects_routes._require_project_admin
+
+    def check_then_wait(*args):
+        real_check(*args)
+        barrier.wait()
+
+    monkeypatch.setattr(projects_routes, "_require_project_admin", check_then_wait)
+    clients = [_client_as(pg_app, owner_id) for _ in range(2)]
+    responses = [None, None]
+
+    def toggle(i):
+        responses[i] = clients[i].post(f"/projects/{project_uuid}/toggle")
+
+    threads = [threading.Thread(target=toggle, args=(i,)) for i in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert not any(thread.is_alive() for thread in threads), "a toggle never finished"
+
+    assert sorted(r.status_code for r in responses) == [HTTPStatus.OK, HTTPStatus.OK]
+    assert sorted(r.get_json()["active"] for r in responses) == [False, True]
+    with pg_app.app_context():
+        messages = db.session.execute(
+            select(AuditLog.message).where(AuditLog.target_type == "project", AuditLog.target_ref == project_uuid)
+            .order_by(AuditLog.id)
+        ).scalars().all()
+        assert messages == ["active: on → off", "active: off → on"]
+        assert db.session.get(Entity, project_id).active is True
+
+
+def test_two_concurrent_deactivations_record_one_transition(pg_app, monkeypatch):
+    """Both PATCHes read the project as active; only the one that switches it off records it."""
+    owner_id, project_id, project_uuid = _owned_project(pg_app)
+    _wait_after_loading_the_project(monkeypatch)
+    clients = [_client_as(pg_app, owner_id) for _ in range(2)]
+
+    responses = _run_together([
+        lambda c=c: c.patch(f"/projects/{project_uuid}", json={"active": False}) for c in clients
+    ])
+
+    assert [r.status_code for r in responses] == [HTTPStatus.OK, HTTPStatus.OK]
+    assert [r.get_json()["active"] for r in responses] == [False, False]
+    assert _project_messages(pg_app, project_uuid) == ["active: on → off"]
+    with pg_app.app_context():
+        assert db.session.get(Entity, project_id).active is False
+
+
+def test_two_concurrent_renames_to_the_same_name_record_one_change(pg_app, monkeypatch):
+    owner_id, project_id, project_uuid = _owned_project(pg_app)
+    _wait_after_loading_the_project(monkeypatch)
+    clients = [_client_as(pg_app, owner_id) for _ in range(2)]
+    new_name = f"renamed-{uuid.uuid4().hex[:10]}"
+
+    responses = _run_together([
+        lambda c=c: c.patch(f"/projects/{project_uuid}", json={"name": new_name}) for c in clients
+    ])
+
+    assert [r.status_code for r in responses] == [HTTPStatus.OK, HTTPStatus.OK]
+    assert _project_messages(pg_app, project_uuid) == ["name: (changed)"]
+    with pg_app.app_context():
+        assert db.session.get(Entity, project_id).name == new_name
+
+
+def test_two_concurrent_deletes_record_one_deletion(pg_app, monkeypatch):
+    owner_id, project_id, project_uuid = _owned_project(pg_app)
+    admin_id = _admin(pg_app)
+    _wait_after_loading_the_project(monkeypatch)
+    clients = [_client_as(pg_app, admin_id, admin=True) for _ in range(2)]
+
+    responses = _run_together([lambda c=c: c.delete(f"/projects/{project_uuid}") for c in clients])
+
+    assert [r.status_code for r in responses] == [HTTPStatus.NO_CONTENT, HTTPStatus.NO_CONTENT]
+    assert _project_messages(pg_app, project_uuid) == [
+        f"deleted (owner [user:{entity_uuid(pg_app, owner_id)}])"
+    ]
+    with pg_app.app_context():
+        assert db.session.get(Entity, project_id).active is False
+
+
+def test_oauth_overwrite_records_an_expiry_set_while_it_was_minting(pg_app, monkeypatch):
+    """A TTL edit commits after the mint read the key and before it overwrites it.
+
+    The approved overwrite never expires (TTL 0), the key had no expiry, and the
+    edit gives it one. The mint must record removing the expiry the edit set, so
+    replaying the key's audit rows gives the expiry the key really has.
+    """
+    owner_id, _, _ = _owned_project(pg_app)
+    name = f"key-{uuid.uuid4().hex[:10]}"
+    with pg_app.app_context():
+        key = APIKey(entity_id=owner_id, created_by_entity_id=owner_id, name=name,
+                     key_hash=hash_api_key("sk_" + uuid.uuid4().hex), expires_at=None)
+        db.session.add(key)
+        req = AuthRequest(flow="device", client_id="lumen-cli", requested_name=name, status="approved",
+                          expires_at=utcnow() + timedelta(minutes=10), entity_id=owner_id,
+                          overwrite=True, ttl=0, approved_at=utcnow())
+        db.session.add(req)
+        db.session.commit()
+        key_id, key_uuid, req_id = key.id, str(key.uuid), req.id
+
+    edit = []
+    real_expiry = oauth_routes.key_expires_at
+
+    def edit_ttl_first(ttl):
+        # Runs after the mint has read the keys it may overwrite, before it writes.
+        if not edit:
+            client = _client_as(pg_app, owner_id)
+            edit.extend(_run_together([lambda: client.post(f"/profile/keys/{key_uuid}/ttl", json={"ttl": 86400})]))
+        return real_expiry(ttl)
+
+    monkeypatch.setattr(oauth_routes, "key_expires_at", edit_ttl_first)
+    with pg_app.test_request_context():
+        response, status = oauth_routes._mint(db.session.get(AuthRequest, req_id))
+        assert status == HTTPStatus.OK, response.get_json()
+
+    assert [r.status_code for r in edit] == [HTTPStatus.OK]
+    with pg_app.app_context():
+        assert db.session.get(APIKey, key_id).expires_at is None
+        messages = db.session.execute(
+            select(AuditLog.message).where(AuditLog.target_type == "key", AuditLog.target_ref == key_uuid)
+            .order_by(AuditLog.id)
+        ).scalars().all()
+    assert len(messages) == 2
+    edited = messages[0].removeprefix("expires_at: — → ")
+    assert edited != messages[0], messages
+    assert messages[1] == f"rotated via OAuth; expires_at: {edited} → —"
