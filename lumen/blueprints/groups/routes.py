@@ -130,9 +130,23 @@ def _parse_rules(raw):
     return rows, None
 
 
-def _rules_text(rules):
-    """A group's rules as short text for the audit log: ``field=value`` (equals) or ``field~value`` (contains)."""
-    return [f"{r.field}{'=' if r.match == 'equals' else '~'}{r.value}" for r in rules]
+def _rules_change(old_rules, new_rules):
+    """The ``rules: … → …`` part of an audit message, or "" when the rule set is unchanged.
+
+    A rule's value is an identity-provider claim value: an email, a name or a secret
+    may be typed there, and erasure only scrubs tokens, so values are never written.
+    Each rule shows as ``field match``. The full rules (values included) are compared,
+    ignoring order, so a change to a value alone still records ``rules: (changed)``.
+    """
+    def full(rules):
+        return sorted((r.field, r.match, r.value) for r in rules)
+
+    if full(old_rules) == full(new_rules):
+        return ""
+    old_text, new_text = ([f"{f} {m}" for f, m, _ in full(rules)] for rules in (old_rules, new_rules))
+    if old_text == new_text:
+        return "rules: (changed)"
+    return format_changes({"rules": (old_text, new_text)})
 
 
 def _member_count_sq(group_ids=None):
@@ -417,14 +431,14 @@ def create_group():
         if owner_user:
             db.session.add(GroupMember(group_id=group.id, entity_id=owner_user.id, is_owner=True))
         # Fields still at their default (no owner, auto-join off, no rules) are left out.
-        record_audit("group", "created: " + format_changes({
+        created = [format_changes({
             "name": (None, group.name),
             "description": (None, group.description),
             "active": (None, group.active),
             "owner": (None, owner_user),
             "auto_join": (False, auto_join),
-            "rules": ([], _rules_text(rules)),
-        }), target=group)
+        }), _rules_change([], rules)]
+        record_audit("group", "created: " + "; ".join(p for p in created if p), target=group)
 
         error = apply_group_coin_pool_edit(group.id, data)
         if error:
@@ -491,10 +505,10 @@ def set_group_rules(gid):
             .values(config_managed=False)
         )
 
-    changes = format_changes({
-        "auto_join": (group.auto_join, auto_join),
-        "rules": (_rules_text(group.rules), _rules_text(rules)),
-    })
+    changes = "; ".join(p for p in (
+        format_changes({"auto_join": (group.auto_join, auto_join)}),
+        _rules_change(group.rules, rules),
+    ) if p)
     group.rules = rules
     group.auto_join = auto_join
     if changes:
