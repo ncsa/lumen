@@ -4,7 +4,7 @@ Kept apart from the admin routes so the append-only guard (tests/unit/test_audit
 which follows every name bound from AuditLog through a module, has only read paths to follow here.
 """
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from uuid import UUID
 
 from flask import url_for
@@ -38,14 +38,44 @@ def _uuid_or_none(value):
         return None
 
 
+_DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
 def _audit_datetime(value, end):
-    """Naive-UTC bound for the from/to filters: an ISO datetime, or a date (``to`` then covers the whole day)."""
+    """Naive-UTC bound for the from/to filters, or None when ``to`` is past the last representable day.
+
+    A bare date (YYYY-MM-DD) is a whole day, so as ``to`` it ends at the next midnight;
+    anything else is an exact ISO timestamp, converted to UTC when it has an offset.
+    Raises ValueError for a malformed or unrepresentable value.
+    """
+    if _DATE_ONLY.fullmatch(value):
+        parsed = datetime.combine(date.fromisoformat(value), time())
+        if not end:
+            return parsed
+        try:
+            return parsed + timedelta(days=1)
+        except OverflowError:
+            return None  # to=9999-12-31: no upper bound
     parsed = datetime.fromisoformat(value)
     if parsed.tzinfo is not None:
-        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
-    if end and "T" not in value:
-        parsed += timedelta(days=1)
+        try:
+            parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        except OverflowError as e:
+            raise ValueError(f"{value!r} is out of range") from e
     return parsed
+
+
+def _user_uuid(value):
+    """The canonical uuid string of the user ``value`` names, or None for anything else.
+
+    An erased or unknown user names nobody, so filtering by them gives an empty
+    page even where a stale reference to their uuid is stored.
+    """
+    user_uuid = _uuid_or_none(value)
+    if user_uuid is None:
+        return None
+    existing = db.session.scalar(select(Entity.uuid).where(Entity.uuid == user_uuid, Entity.entity_type == "user"))
+    return str(existing) if existing else None
 
 
 def _filters(args):
@@ -71,13 +101,16 @@ def _filters(args):
     if target := args.get("target", "").strip():
         if target_type == "config":
             clauses.append(AuditLog.target_ref.startswith(target, autoescape=True))
+        elif target_type == "user":
+            target_user = _user_uuid(target)
+            clauses.append(AuditLog.target_ref == target_user if target_user else false())
         elif target_type in _AUDIT_UUID_TYPES:
             target_uuid = _uuid_or_none(target)
             clauses.append(AuditLog.target_ref == str(target_uuid) if target_uuid else false())
         else:
             clauses.append(AuditLog.target_ref == target)
     if involves := args.get("involves", "").strip():
-        involves_uuid = _uuid_or_none(involves)
+        involves_uuid = _user_uuid(involves)
         clauses.append(
             AuditLog.message.contains(f"[user:{involves_uuid}]", autoescape=True) if involves_uuid else false()
         )
@@ -85,8 +118,8 @@ def _filters(args):
         clauses.append(AuditLog.message.icontains(q, autoescape=True))
     if start := args.get("from", "").strip():
         clauses.append(AuditLog.created_at >= _audit_datetime(start, end=False))
-    if stop := args.get("to", "").strip():
-        clauses.append(AuditLog.created_at < _audit_datetime(stop, end=True))
+    if (stop := args.get("to", "").strip()) and (stop_at := _audit_datetime(stop, end=True)) is not None:
+        clauses.append(AuditLog.created_at < stop_at)
     return clauses
 
 
@@ -171,7 +204,9 @@ def audit_page(args, page, per_page, order):
     else:
         stmt = stmt.order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
     total = db.session.scalar(select(func.count()).select_from(AuditLog).where(*clauses))
-    rows = db.session.execute(stmt.offset((page - 1) * per_page).limit(per_page)).all()
+    # A page past the last one is empty; the offset never reaches SQL, where a huge one overflows.
+    offset = (page - 1) * per_page
+    rows = db.session.execute(stmt.offset(offset).limit(per_page)).all() if offset < total else []
 
     wanted = set()
     entries = []
