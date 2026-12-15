@@ -809,9 +809,11 @@ def audit_targets_api():
     if len(q) < 2 or kind not in ("project", "group"):
         return jsonify({"users": []})
     if kind == "project":
-        stmt = select(Entity.uuid, Entity.name).where(Entity.entity_type == "project", Entity.name.icontains(q, autoescape=True))
+        stmt = (select(Entity.uuid, Entity.name)
+                .where(Entity.entity_type == "project", Entity.name.icontains(q, autoescape=True))
+                .order_by(Entity.name))
     else:
-        stmt = select(Group.uuid, Group.name).where(Group.name.icontains(q, autoescape=True))
-    matches = db.session.execute(stmt.order_by("name").limit(10)).all()
+        stmt = select(Group.uuid, Group.name).where(Group.name.icontains(q, autoescape=True)).order_by(Group.name)
+    matches = db.session.execute(stmt.limit(10)).all()
     # Shaped like /admin/api/users/search so user-search.js can show it.
     return jsonify({"users": [{"id": str(uid), "name": name} for uid, name in matches]})

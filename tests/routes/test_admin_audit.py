@@ -49,6 +49,7 @@ def log(app, admin_user, test_user, test_model):
         _row(9, "user", "a user was erased", None, "user", None)
         _row(10, "group", f"added to {group_ref(group)}", admin.id, "user", unknown_user)
         _row(11, "project", "deleted (name gone)", admin.id, "project", str(uuid.uuid4()))
+        _row(12, "group", f"owner: [user:{unknown_user}] → —", admin.id, "group", str(group.uuid))
         db.session.commit()
         return {
             "admin": str(admin.uuid), "user": str(user.uuid), "project": str(project.uuid),
@@ -102,8 +103,8 @@ def test_user_profile_links_to_the_log_as_actor_and_as_target(admin_client, test
 def test_newest_first_by_default_and_order_flips(admin_client, log):
     data = _get(admin_client)
     assert data["order"] == "desc"
-    assert _days(data) == list(range(11, -1, -1))
-    assert _days(_get(admin_client, order="asc")) == list(range(12))
+    assert _days(data) == list(range(12, -1, -1))
+    assert _days(_get(admin_client, order="asc")) == list(range(13))
 
 
 @pytest.mark.parametrize("per_page", ["7", "abc", "0"])
@@ -120,6 +121,17 @@ def test_paging(app, admin_client):
     assert data["total"] == 30 and data["page"] == 2
     assert _days(data) == [4, 3, 2, 1, 0]
     assert len(_get(admin_client, per_page=50)["entries"]) == 30
+
+
+@pytest.mark.parametrize("page", ["3", "9999999999999999999", str(2 ** 200)])
+def test_a_page_past_the_last_is_empty_without_an_overflow(app, admin_client, page):
+    with app.app_context():
+        for n in range(30):
+            _row(n, "config", f"change {n}", None, "config", "app")
+        db.session.commit()
+    data = _get(admin_client, page=page, per_page=25)
+    assert data["entries"] == [] and data["refs"] == {}
+    assert data["total"] == 30 and data["page"] == int(page)
 
 
 # --------------------------------------------------------------------------- #
@@ -147,7 +159,7 @@ def test_target_model_combined_with_category(admin_client, log):
 
 def test_target_project_group_and_key(admin_client, log):
     assert _days(_get(admin_client, target_type="project", target=log["project"])) == [6]
-    assert _days(_get(admin_client, target_type="group", target=log["group"])) == [8, 5]
+    assert _days(_get(admin_client, target_type="group", target=log["group"])) == [12, 8, 5]
     assert _days(_get(admin_client, target_type="key", target=log["key"].upper())) == [7]
 
 
@@ -182,9 +194,26 @@ def test_dates(admin_client, log):
     assert _days(combined) == [7]
 
 
-def test_malformed_date_is_a_bad_request(admin_client):
-    resp = admin_client.get("/admin/api/audit?from=yesterday")
+@pytest.mark.parametrize("query", [
+    "from=yesterday", "to=2026-13-01", "from=9999-12-31T23:00:00-05:00", "to=0001-01-01T00:00:00+01:00",
+])
+def test_malformed_or_unrepresentable_date_is_a_bad_request(admin_client, query):
+    resp = admin_client.get(f"/admin/api/audit?{query}")
     assert resp.status_code == HTTPStatus.BAD_REQUEST
+    assert resp.get_json() == {"error": "from and to must be ISO dates"}
+
+
+def test_a_timestamp_bound_is_exact_and_only_a_bare_date_is_a_whole_day(admin_client, log):
+    # Row 2 is at 2026-12-03 12:00; a space-separated timestamp before it excludes it.
+    assert _days(_get(admin_client, **{"from": "2026-12-03", "to": "2026-12-03 11:00:00"})) == []
+    assert _days(_get(admin_client, **{"from": "2026-12-03", "to": "2026-12-03 12:00:01"})) == [2]
+    assert _days(_get(admin_client, **{"from": "2026-12-03", "to": "2026-12-03"})) == [2]
+    assert _days(_get(admin_client, **{"from": "2026-12-03 12:00:01", "to": "2026-12-04"})) == [3]
+
+
+def test_the_last_representable_day_as_to_means_no_upper_bound(admin_client, log):
+    assert _get(admin_client, to="9999-12-31")["total"] == 13
+    assert _get(admin_client, **{"from": "9999-12-31", "to": "9999-12-31"})["total"] == 0
 
 
 @pytest.mark.parametrize("field", ["actor", "target", "involves"])
@@ -194,6 +223,27 @@ def test_unknown_or_malformed_uuid_gives_an_empty_result(admin_client, log, fiel
     params = {field: value, "target_type": "user"} if field == "target" else {field: value}
     data = _get(admin_client, **params)
     assert data["entries"] == [] and data["total"] == 0
+
+
+@pytest.mark.parametrize("params", [
+    {"target_type": "user", "target": "unknown_user"},
+    {"involves": "unknown_user"},
+    {"actor": "unknown_user"},
+])
+def test_a_stored_uuid_of_no_user_matches_nothing(admin_client, log, params):
+    """Row 10 targets, and row 12 names, a user uuid that resolves to no user (an erased one, say)."""
+    params = {k: log[v] if v == "unknown_user" else v for k, v in params.items()}
+    data = _get(admin_client, **params)
+    assert data["entries"] == [] and data["total"] == 0
+    # Unfiltered, both rows are still listed, showing "Erased user".
+    by_day = dict(zip(_days(_get(admin_client)), _get(admin_client)["entries"]))
+    assert by_day[10]["target"] == f"user:{log['unknown_user']}"
+    assert f"[user:{log['unknown_user']}]" in by_day[12]["message"]
+
+
+def test_a_project_uuid_is_not_a_user(admin_client, log):
+    assert _get(admin_client, target_type="user", target=log["project"])["total"] == 0
+    assert _get(admin_client, involves=log["project"])["total"] == 0
 
 
 def test_ghost_uuid_as_actor_names_nobody(app, admin_client, log):

@@ -141,6 +141,8 @@
   let perPage = parseInt(params.get('per_page') || '25') || 25;
   let order = params.get('order') === 'asc' ? 'asc' : 'desc';
   let labelsFilled = false;
+  // Only the newest request may draw the table: an older one that answers late is dropped.
+  let loadSeq = 0;
 
   const $ = id => document.getElementById(id);
   const tbody = $('auditBody');
@@ -388,21 +390,24 @@
     timeHeader.classList.toggle('sort-asc', order === 'asc');
     timeHeader.classList.toggle('sort-desc', order === 'desc');
     timeHeader.setAttribute('aria-sort', order === 'asc' ? 'ascending' : 'descending');
+    const seq = ++loadSeq;
     fetch('/admin/api/audit?' + p.toString())
       .then(r => r.ok ? r.json() : Promise.reject(r))
       .then(data => {
+        if (seq !== loadSeq) return;
         perPage = data.per_page;
         $('perPage').value = String(perPage);
         const first = (data.page - 1) * data.per_page + 1;
         const last = Math.min(data.page * data.per_page, data.total);
-        rangeLabel.textContent = data.total
-          ? `Showing ${first.toLocaleString()} to ${last.toLocaleString()} of ${data.total.toLocaleString()} entries`
-          : 'No entries found';
+        rangeLabel.textContent = !data.total ? 'No entries found'
+          : !data.entries.length ? `Page ${data.page.toLocaleString()} is past the last of ${data.total.toLocaleString()} entries`
+          : `Showing ${first.toLocaleString()} to ${last.toLocaleString()} of ${data.total.toLocaleString()} entries`;
         fillPickerLabels(data.refs);
         renderRows(data);
         renderPagination(data.total);
       })
       .catch(() => {
+        if (seq !== loadSeq) return;
         rangeLabel.textContent = 'Failed to load the audit log.';
         tbody.replaceChildren();
       });

@@ -42,6 +42,12 @@ def audit_page(app, admin_client, browser, admin_user, test_user):
         ids = {"user": str(user.uuid), "key": str(key.uuid)}
 
     requests = []
+    # While hold["on"] is set, audit API requests wait in hold["routes"] until a test releases them.
+    hold = {"on": False, "routes": []}
+
+    def fulfill(route, path, method):
+        with admin_client.open(path, method=method) as resp:
+            route.fulfill(status=resp.status_code, content_type=resp.content_type, body=resp.get_data())
 
     def handle(route, request):
         url = urlsplit(request.url)
@@ -52,11 +58,13 @@ def audit_page(app, admin_client, browser, admin_user, test_user):
         if f"{url.scheme}://{url.netloc}" != ORIGIN:
             route.abort()  # other CDN assets: keep the test hermetic
             return
+        path = url.path + (f"?{url.query}" if url.query else "")
         if url.path == "/admin/api/audit":
             requests.append(parse_qs(url.query))
-        path = url.path + (f"?{url.query}" if url.query else "")
-        with admin_client.open(path, method=request.method) as resp:
-            route.fulfill(status=resp.status_code, content_type=resp.content_type, body=resp.get_data())
+            if hold["on"]:
+                hold["routes"].append(lambda: fulfill(route, path, request.method))
+                return
+        fulfill(route, path, request.method)
 
     context = browser.new_context(timezone_id="America/Chicago", locale="en-US")
     page = context.new_page()
@@ -66,7 +74,7 @@ def audit_page(app, admin_client, browser, admin_user, test_user):
     page.route("**/*", handle)
     page.goto(f"{ORIGIN}/admin/audit")
     page.wait_for_selector("#auditBody tr .badge")
-    yield page, errors, requests, ids
+    yield page, errors, requests, ids, hold
     context.close()
 
 
@@ -82,7 +90,7 @@ def _rows(page):
 
 
 def test_names_render_as_text_never_html(audit_page):
-    page, errors, _, _ = audit_page
+    page, errors, _, _, _ = audit_page
     row = _rows(page).nth(2)  # the key row, newest first
     assert EVIL in row.locator("td").nth(2).inner_text()
     assert EVIL in row.locator("td").nth(4).inner_text()
@@ -92,7 +100,7 @@ def test_names_render_as_text_never_html(audit_page):
 
 
 def test_tokens_and_actors_resolve(audit_page):
-    page, errors, _, ids = audit_page
+    page, errors, _, ids, _ = audit_page
     rows = _rows(page)
     assert rows.count() == 4
     # "a user was erased": System, and an erased user as target with no link.
@@ -114,7 +122,7 @@ def test_tokens_and_actors_resolve(audit_page):
 
 
 def test_time_header_flips_the_order(audit_page):
-    page, errors, requests, _ = audit_page
+    page, errors, requests, _, _ = audit_page
     header = page.locator("#timeHeader")
     assert header.get_attribute("aria-sort") == "descending"
     header.click()
@@ -129,7 +137,7 @@ def test_time_header_flips_the_order(audit_page):
 
 
 def test_clicking_a_target_filters_by_it(audit_page):
-    page, errors, requests, ids = audit_page
+    page, errors, requests, ids, _ = audit_page
     page.get_by_role("button", name="Show changes to user Test User").click()
     page.wait_for_function("document.querySelectorAll('#auditBody tr').length === 1")
     assert requests[-1]["target_type"] == ["user"] and requests[-1]["target"] == [ids["user"]]
@@ -144,7 +152,7 @@ def test_clicking_a_target_filters_by_it(audit_page):
 
 
 def test_filters_from_the_url_and_the_form(audit_page):
-    page, errors, requests, ids = audit_page
+    page, errors, requests, ids, _ = audit_page
     page.goto(f"{ORIGIN}/admin/audit?actor={ids['user']}&from=2026-12-02&to=2026-12-02")
     page.wait_for_function("document.querySelector('#f-actor').value === 'testuser@example.com'")
     assert _rows(page).count() == 1
@@ -179,7 +187,7 @@ def test_filters_from_the_url_and_the_form(audit_page):
 
 
 def test_model_and_config_targets(audit_page):
-    page, errors, requests, _ = audit_page
+    page, errors, requests, _, _ = audit_page
     page.select_option("#f-target-type", "config")
     assert page.locator("#f-target-label").inner_text() == "Config path prefix"
     assert page.locator("#f-model-box").is_hidden()
@@ -193,4 +201,39 @@ def test_model_and_config_targets(audit_page):
     _submit(page)
     assert page.locator("#rangeLabel").inner_text() == "No entries found"
     assert requests[-1]["target_type"] == ["model"] and requests[-1]["category"] == ["model"]
+    assert not errors
+
+
+def test_a_late_answer_never_replaces_newer_results(audit_page):
+    """Responses that come back in reverse order: the table keeps the newest filter's rows."""
+    page, errors, requests, _, hold = audit_page
+    hold["on"] = True
+    page.select_option("#f-category", "group")
+    page.click("#auditFilters button[type=submit]")
+    page.wait_for_function("window.location.search.includes('category=group')")
+    hold["on"] = False
+    page.select_option("#f-category", "key")
+    with page.expect_response(lambda r: "category=key" in r.url):
+        page.click("#auditFilters button[type=submit]")
+    page.wait_for_function("document.querySelector('#rangeLabel').textContent === 'Showing 1 to 1 of 1 entries'")
+    assert _rows(page).count() == 1
+    assert _rows(page).nth(0).locator(".badge").inner_text() == "key"
+    # Now the older (group) request answers.
+    assert len(hold["routes"]) == 1 and requests[-2]["category"] == ["group"]
+    with page.expect_response(lambda r: "category=group" in r.url):
+        hold["routes"].pop()()
+    # Give the late answer time to (wrongly) draw its group row.
+    page.wait_for_timeout(500)
+    assert _rows(page).count() == 1
+    assert _rows(page).nth(0).locator(".badge").inner_text() == "key"
+    assert page.locator("#rangeLabel").inner_text() == "Showing 1 to 1 of 1 entries"
+    assert "category=key" in page.url and page.locator("#f-category").input_value() == "key"
+    assert not errors
+
+
+def test_a_page_past_the_last_says_so(audit_page):
+    page, errors, *_ = audit_page
+    page.goto(f"{ORIGIN}/admin/audit?page=9999999999999999999")
+    page.wait_for_function("document.querySelector('#rangeLabel').textContent.startsWith('Page')")
+    assert page.locator("#rangeLabel").inner_text() == "Page 10,000,000,000,000,000,000 is past the last of 4 entries"
     assert not errors
