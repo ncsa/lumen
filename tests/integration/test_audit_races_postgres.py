@@ -10,6 +10,7 @@ from datetime import timedelta
 from http import HTTPStatus
 
 import pytest
+from flask import request
 from sqlalchemy import select
 
 from lumen.blueprints.oauth import routes as oauth_routes
@@ -248,3 +249,51 @@ def test_oauth_overwrite_records_an_expiry_set_while_it_was_minting(pg_app, monk
     edited = messages[0].removeprefix("expires_at: — → ")
     assert edited != messages[0], messages
     assert messages[1] == f"rotated via OAuth; expires_at: {edited} → —"
+
+
+def test_delete_names_the_owner_a_concurrent_transfer_installed(pg_app, monkeypatch):
+    """An ownership transfer commits after the DELETE loaded the project, before it deactivates it."""
+    owner_id, project_id, project_uuid = _owned_project(pg_app)
+    admin_id = _admin(pg_app)
+    with pg_app.app_context():
+        manager = Entity(entity_type="user", email=f"{uuid.uuid4().hex[:10]}@example.invalid", name="Manager",
+                         initials="MA", active=True)
+        db.session.add(manager)
+        db.session.flush()
+        db.session.add(EntityManager(user_entity_id=manager.id, project_entity_id=project_id, role="manager"))
+        db.session.commit()
+        manager_id, manager_uuid = manager.id, str(manager.uuid)
+
+    loaded, resume = threading.Event(), threading.Event()
+    real_lookup = projects_routes._project_or_404
+
+    def lookup_then_pause_the_delete(sid):
+        project = real_lookup(sid)
+        if request.method == "DELETE":
+            loaded.set()
+            assert resume.wait(timeout=30)
+        return project
+
+    monkeypatch.setattr(projects_routes, "_project_or_404", lookup_then_pause_the_delete)
+    admin_client = _client_as(pg_app, admin_id, admin=True)
+    deletion = []
+    delete_thread = threading.Thread(target=lambda: deletion.append(admin_client.delete(f"/projects/{project_uuid}")))
+    delete_thread.start()
+    try:
+        assert loaded.wait(timeout=30), "the delete never loaded the project"
+        transfer = _client_as(pg_app, owner_id).post(f"/projects/{project_uuid}/owner", json={"user_id": manager_uuid})
+        assert transfer.status_code == HTTPStatus.OK, transfer.get_json()
+    finally:
+        resume.set()
+        delete_thread.join(timeout=60)
+    assert not delete_thread.is_alive(), "the delete never finished"
+
+    assert [r.status_code for r in deletion] == [HTTPStatus.NO_CONTENT]
+    owner_ref, manager_ref = entity_uuid(pg_app, owner_id), manager_uuid
+    assert _project_messages(pg_app, project_uuid) == [
+        f"owner: [user:{owner_ref}] → [user:{manager_ref}]",
+        f"deleted (owner [user:{manager_ref}])",
+    ]
+    with pg_app.app_context():
+        project = db.session.get(Entity, project_id)
+        assert (project.active, project.owner_entity_id) == (False, manager_id)
