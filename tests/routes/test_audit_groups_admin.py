@@ -1,0 +1,466 @@
+"""Audit rows written by the groups pages and the admin edits (#862).
+
+Each audited path writes exactly one row per kind of change, naming users only by
+token; a no-op save and a rejected request write nothing.
+"""
+from datetime import timedelta
+from http import HTTPStatus
+
+import pytest
+from sqlalchemy import select
+
+from lumen.commands import erase_entity_cmd
+from lumen.extensions import db
+from lumen.models.entity import Entity
+from lumen.models.entity_balance import EntityBalance
+from lumen.models.entity_limit import EntityLimit
+from lumen.models.group import Group
+from lumen.models.group_member import GroupMember
+from lumen.models.model_config import ModelConfig
+from lumen.services.audit import ERASED_USER_TOKEN
+from lumen.services.token_refill import refill_coin_balances
+from lumen.timeutils import utcnow
+from tests.conftest import assert_audit_free_of, audit_rows, make_project
+
+
+def _rows(app):
+    """Every audit row, after checking that none holds a user's name or email."""
+    with app.app_context():
+        users = db.session.execute(select(Entity).where(Entity.entity_type == "user")).scalars().all()
+        assert_audit_free_of(*users)
+        return audit_rows()
+
+
+def _group(app, name="staff", owner_id=None, members=(), auto_join=False):
+    """A group; returns ``(id, uuid string)``."""
+    with app.app_context():
+        group = Group(name=name, active=True, auto_join=auto_join)
+        db.session.add(group)
+        db.session.flush()
+        if owner_id:
+            db.session.add(GroupMember(group_id=group.id, entity_id=owner_id, is_owner=True))
+        for member_id in members:
+            db.session.add(GroupMember(group_id=group.id, entity_id=member_id))
+        db.session.commit()
+        return group.id, str(group.uuid)
+
+
+@pytest.fixture
+def second_user(app):
+    with app.app_context():
+        e = Entity(entity_type="user", email="bertha.second@example.com", name="Bertha Second",
+                   initials="BS", active=True)
+        db.session.add(e)
+        db.session.commit()
+        return {"id": e.id, "uuid": str(e.uuid)}
+
+
+@pytest.fixture
+def owner_client(auth_client):
+    """test_user, who owns the groups made with owner_id=test_user["id"]."""
+    return auth_client
+
+
+# ---------------------------------------------------------------------------
+# Groups
+# ---------------------------------------------------------------------------
+
+def test_create_writes_one_row(app, admin_client, admin_user):
+    resp = admin_client.post("/groups", json={"name": "staff"})
+    assert resp.status_code == HTTPStatus.CREATED
+    assert _rows(app) == [
+        ("group", admin_user["id"], "group", resp.get_json()["id"], "created: name: — → staff; active: — → on"),
+    ]
+
+
+def test_create_with_owner_rules_and_pool(app, admin_client, admin_user, test_user):
+    resp = admin_client.post("/groups", json={
+        "name": "lab", "description": "the lab", "owner_email": "testuser@example.com",
+        "rules": [{"field": "affiliation", "match": "equals", "value": "staff"}],
+        "max_coins": 100, "refresh_coins": 10,
+    })
+    assert resp.status_code == HTTPStatus.CREATED
+    gid = resp.get_json()["id"]
+    assert _rows(app) == [
+        ("group", admin_user["id"], "group", gid,
+         f"created: name: — → lab; description: — → the lab; active: — → on; owner: — → [user:{test_user['uuid']}]; "
+         "rules: — → affiliation=staff"),
+        ("coins", admin_user["id"], "group", gid, "max_coins: — → 100; refresh_coins: — → 10"),
+    ]
+
+
+@pytest.mark.parametrize("payload", [
+    {"name": ""},
+    {"name": "x", "rules": "nope"},
+    {"name": "x", "auto_join": True},
+    {"name": "x", "owner_email": "nobody@example.com"},
+    {"name": "x", "max_coins": "lots"},
+])
+def test_rejected_create_writes_nothing(app, admin_client, payload):
+    assert admin_client.post("/groups", json=payload).status_code >= HTTPStatus.BAD_REQUEST
+    assert _rows(app) == []
+
+
+def test_duplicate_create_writes_nothing(app, admin_client):
+    _group(app, "staff")
+    assert admin_client.post("/groups", json={"name": "staff"}).status_code == HTTPStatus.CONFLICT
+    assert _rows(app) == []
+
+
+def test_non_admin_create_writes_nothing(app, auth_client):
+    assert auth_client.post("/groups", json={"name": "staff"}).status_code == HTTPStatus.FORBIDDEN
+    assert _rows(app) == []
+
+
+def test_update_writes_one_row(app, owner_client, test_user):
+    _, guuid = _group(app, "staff", owner_id=test_user["id"])
+    resp = owner_client.patch(f"/groups/{guuid}", json={"name": "staff-2", "active": False})
+    assert resp.status_code == HTTPStatus.OK
+    assert _rows(app) == [("group", test_user["id"], "group", guuid, "name: staff → staff-2; active: on → off")]
+
+
+def test_noop_update_writes_nothing(app, owner_client, test_user):
+    _, guuid = _group(app, "staff", owner_id=test_user["id"])
+    resp = owner_client.patch(f"/groups/{guuid}", json={"name": "staff", "active": True, "description": ""})
+    assert resp.status_code == HTTPStatus.OK
+    assert _rows(app) == []
+
+
+@pytest.mark.parametrize("payload, status", [
+    ({"name": ""}, HTTPStatus.BAD_REQUEST),
+    ({"name": "taken"}, HTTPStatus.CONFLICT),
+    ({"max_coins": 5}, HTTPStatus.FORBIDDEN),
+])
+def test_rejected_update_writes_nothing(app, owner_client, test_user, payload, status):
+    _, guuid = _group(app, "staff", owner_id=test_user["id"])
+    _group(app, "taken")
+    assert owner_client.patch(f"/groups/{guuid}", json=payload).status_code == status
+    assert _rows(app) == []
+
+
+def test_update_by_a_non_owner_writes_nothing(app, auth_client):
+    _, guuid = _group(app, "staff")
+    assert auth_client.patch(f"/groups/{guuid}", json={"name": "x"}).status_code == HTTPStatus.FORBIDDEN
+    assert auth_client.post(f"/groups/{guuid}/toggle").status_code == HTTPStatus.FORBIDDEN
+    assert auth_client.delete(f"/groups/{guuid}").status_code == HTTPStatus.FORBIDDEN
+    assert _rows(app) == []
+
+
+def test_group_pool_edit_and_clear(app, admin_client, admin_user):
+    _, guuid = _group(app, "staff")
+    assert admin_client.patch(f"/groups/{guuid}", json={"max_coins": 100, "refresh_coins": 10}).status_code == 200
+    assert admin_client.patch(f"/groups/{guuid}", json={"max_coins": 200, "refresh_coins": 20}).status_code == 200
+    assert admin_client.patch(f"/groups/{guuid}", json={"max_coins": "200", "refresh_coins": 20}).status_code == 200
+    assert admin_client.patch(f"/groups/{guuid}", json={"max_coins": -2}).status_code == 200
+    assert admin_client.patch(f"/groups/{guuid}", json={"max_coins": ""}).status_code == 200
+    assert admin_client.patch(f"/groups/{guuid}", json={"max_coins": ""}).status_code == 200
+    assert admin_client.patch(f"/groups/{guuid}", json={"max_coins": -5}).status_code == HTTPStatus.BAD_REQUEST
+    row = ("coins", admin_user["id"], "group", guuid)
+    assert _rows(app) == [
+        (*row, "max_coins: — → 100; refresh_coins: — → 10"),
+        (*row, "max_coins: 100 → 200; refresh_coins: 10 → 20"),
+        (*row, "max_coins: 200 → unlimited"),
+        (*row, "max_coins: unlimited → —; refresh_coins: 20 → —"),
+    ]
+
+
+def test_toggle_writes_one_row(app, owner_client, test_user):
+    _, guuid = _group(app, "staff", owner_id=test_user["id"])
+    assert owner_client.post(f"/groups/{guuid}/toggle").status_code == HTTPStatus.OK
+    assert owner_client.post(f"/groups/{guuid}/toggle").status_code == HTTPStatus.OK
+    assert _rows(app) == [
+        ("group", test_user["id"], "group", guuid, "active: on → off"),
+        ("group", test_user["id"], "group", guuid, "active: off → on"),
+    ]
+
+
+def test_delete_keeps_name_and_owner_and_a_repeat_writes_nothing(app, owner_client, test_user):
+    _, guuid = _group(app, "staff", owner_id=test_user["id"])
+    assert owner_client.delete(f"/groups/{guuid}").status_code == HTTPStatus.NO_CONTENT
+    assert owner_client.delete(f"/groups/{guuid}").status_code == HTTPStatus.NO_CONTENT
+    assert _rows(app) == [
+        ("group", test_user["id"], "group", guuid, f"deleted (name staff, owner [user:{test_user['uuid']}])"),
+    ]
+
+
+def test_delete_of_an_ownerless_group(app, admin_client, admin_user):
+    _, guuid = _group(app, "staff")
+    assert admin_client.delete(f"/groups/{guuid}").status_code == HTTPStatus.NO_CONTENT
+    assert _rows(app) == [("group", admin_user["id"], "group", guuid, "deleted (name staff)")]
+
+
+def test_rules_write_one_row_and_a_repeat_writes_nothing(app, admin_client, admin_user):
+    _, guuid = _group(app, "staff")
+    payload = {"auto_join": True, "rules": [
+        {"field": "affiliation", "match": "equals", "value": "staff"},
+        {"field": "email", "match": "contains", "value": "@x.edu"},
+    ]}
+    assert admin_client.put(f"/groups/{guuid}/rules", json=payload).status_code == HTTPStatus.OK
+    assert admin_client.put(f"/groups/{guuid}/rules", json=payload).status_code == HTTPStatus.OK
+    payload["rules"] = payload["rules"][:1]
+    payload["auto_join"] = False
+    assert admin_client.put(f"/groups/{guuid}/rules", json=payload).status_code == HTTPStatus.OK
+    row = ("group", admin_user["id"], "group", guuid)
+    assert _rows(app) == [
+        (*row, "auto_join: off → on; rules: — → affiliation=staff, email~@x.edu"),
+        (*row, "auto_join: on → off; rules: affiliation=staff, email~@x.edu → affiliation=staff"),
+    ]
+
+
+@pytest.mark.parametrize("payload, status", [
+    ({"rules": [{"field": "a", "match": "like", "value": "b"}]}, HTTPStatus.BAD_REQUEST),
+    ({"auto_join": True, "rules": []}, HTTPStatus.BAD_REQUEST),
+    ({"auto_join": True, "rules": [{"field": "a", "match": "equals", "value": "b"}]}, HTTPStatus.CONFLICT),
+])
+def test_rejected_rules_write_nothing(app, admin_client, test_user, payload, status):
+    _, guuid = _group(app, "staff", owner_id=test_user["id"])
+    assert admin_client.put(f"/groups/{guuid}/rules", json=payload).status_code == status
+    assert _rows(app) == []
+
+
+def test_member_add_and_remove_target_the_member(app, owner_client, test_user, second_user):
+    _, guuid = _group(app, "staff", owner_id=test_user["id"])
+    assert owner_client.post(f"/groups/{guuid}/members", json={"entity_id": second_user["uuid"]}).status_code == 201
+    assert owner_client.delete(f"/groups/{guuid}/members/{second_user['uuid']}").status_code == 204
+    row = ("group", test_user["id"], "user", second_user["uuid"])
+    assert _rows(app) == [(*row, f"added to [group:{guuid}]"), (*row, f"removed from [group:{guuid}]")]
+
+
+def test_member_add_of_a_project_targets_the_project(app, owner_client, test_user):
+    _, guuid = _group(app, "staff", owner_id=test_user["id"])
+    with app.app_context():
+        project_uuid = str(make_project("Lab Bot").uuid)
+    assert owner_client.post(f"/groups/{guuid}/members", json={"entity_id": project_uuid}).status_code == 201
+    assert _rows(app) == [("group", test_user["id"], "project", project_uuid, f"added to [group:{guuid}]")]
+
+
+def test_rejected_member_changes_write_nothing(app, owner_client, test_user, second_user):
+    gid, guuid = _group(app, "staff", owner_id=test_user["id"], members=[second_user["id"]])
+    url = f"/groups/{guuid}/members"
+    assert owner_client.post(url, json={}).status_code == HTTPStatus.BAD_REQUEST
+    assert owner_client.post(url, json={"entity_id": "not-a-uuid"}).status_code == HTTPStatus.NOT_FOUND
+    assert owner_client.post(url, json={"entity_id": second_user["uuid"]}).status_code == HTTPStatus.CONFLICT
+    assert owner_client.delete(f"{url}/{test_user['uuid']}").status_code == HTTPStatus.CONFLICT
+    assert owner_client.delete(f"{url}/00000000-0000-0000-0000-000000000000").status_code == 404
+    with app.app_context():
+        db.session.get(Entity, second_user["id"]).active = False
+        db.session.execute(GroupMember.__table__.delete().where(GroupMember.group_id == gid,
+                                                               GroupMember.entity_id == second_user["id"]))
+        db.session.commit()
+    assert owner_client.post(url, json={"entity_id": second_user["uuid"]}).status_code == HTTPStatus.BAD_REQUEST
+    assert _rows(app) == []
+
+
+def test_owner_transfer_writes_both_tokens(app, owner_client, test_user, second_user):
+    _, guuid = _group(app, "staff", owner_id=test_user["id"], members=[second_user["id"]])
+    resp = owner_client.post(f"/groups/{guuid}/owner", json={"entity_id": second_user["uuid"]})
+    assert resp.status_code == HTTPStatus.OK
+    assert _rows(app) == [
+        ("group", test_user["id"], "group", guuid, f"owner: [user:{test_user['uuid']}] → [user:{second_user['uuid']}]"),
+    ]
+
+
+def test_owner_transfer_of_an_ownerless_group(app, admin_client, admin_user, second_user):
+    _, guuid = _group(app, "staff", members=[second_user["id"]])
+    assert admin_client.post(f"/groups/{guuid}/owner", json={"entity_id": second_user["uuid"]}).status_code == 200
+    assert _rows(app) == [("group", admin_user["id"], "group", guuid, f"owner: — → [user:{second_user['uuid']}]")]
+
+
+def test_rejected_owner_transfers_write_nothing(app, owner_client, test_user, second_user):
+    _, guuid = _group(app, "staff", owner_id=test_user["id"])
+    url = f"/groups/{guuid}/owner"
+    assert owner_client.post(url, json={}).status_code == HTTPStatus.BAD_REQUEST
+    assert owner_client.post(url, json={"entity_id": second_user["uuid"]}).status_code == HTTPStatus.BAD_REQUEST
+    assert owner_client.post(url, json={"entity_id": test_user["uuid"]}).status_code == HTTPStatus.CONFLICT
+    assert _rows(app) == []
+
+
+# ---------------------------------------------------------------------------
+# Admin user edits
+# ---------------------------------------------------------------------------
+
+def test_admin_toggle_writes_one_row(app, admin_client, admin_user, test_user):
+    assert admin_client.post(f"/admin/users/{test_user['uuid']}/toggle").status_code == HTTPStatus.OK
+    assert _rows(app) == [("user", admin_user["id"], "user", test_user["uuid"], "active: on → off")]
+
+
+def test_admin_toggle_of_an_unknown_user_writes_nothing(app, admin_client):
+    assert admin_client.post("/admin/users/00000000-0000-0000-0000-000000000000/toggle").status_code == 404
+    assert _rows(app) == []
+
+
+def test_admin_edit_writes_one_row_per_kind_of_change(app, admin_client, admin_user, test_user):
+    g1, g1_uuid = _group(app, "g1", members=[test_user["id"]])
+    _, g2_uuid = _group(app, "g2")
+    _, g3_uuid = _group(app, "g3", members=[test_user["id"]])
+    resp = admin_client.patch(f"/admin/users/{test_user['uuid']}", json={
+        "active": False, "max_coins": 100, "refresh_coins": 5,
+        "add_group_ids": [g2_uuid], "remove_group_ids": [g3_uuid],
+    })
+    assert resp.status_code == HTTPStatus.OK
+    row = (admin_user["id"], "user", test_user["uuid"])
+    assert _rows(app) == [
+        ("coins", *row, "max_coins: — → 100; refresh_coins: — → 5"),
+        ("group", *row, f"groups: [group:{g1_uuid}], [group:{g3_uuid}] → [group:{g1_uuid}], [group:{g2_uuid}]"),
+        ("user", *row, "active: on → off"),
+    ]
+
+
+def test_admin_edit_that_changes_nothing_writes_nothing(app, admin_client, test_user):
+    _, g1_uuid = _group(app, "g1", members=[test_user["id"]])
+    _, g2_uuid = _group(app, "g2")
+    with app.app_context():
+        db.session.add(EntityLimit(entity_id=test_user["id"], max_coins=100, refresh_coins=5, starting_coins=100))
+        db.session.commit()
+    resp = admin_client.patch(f"/admin/users/{test_user['uuid']}", json={
+        "active": True, "max_coins": "100.0", "refresh_coins": 5,
+        "add_group_ids": [g1_uuid], "remove_group_ids": [g2_uuid],
+    })
+    assert resp.status_code == HTTPStatus.OK
+    assert _rows(app) == []
+
+
+def test_admin_clearing_a_user_pool(app, admin_client, admin_user, test_user):
+    with app.app_context():
+        db.session.add(EntityLimit(entity_id=test_user["id"], max_coins=100, refresh_coins=5, starting_coins=100))
+        db.session.commit()
+    assert admin_client.patch(f"/admin/users/{test_user['uuid']}", json={"max_coins": ""}).status_code == 200
+    assert admin_client.patch(f"/admin/users/{test_user['uuid']}", json={"max_coins": ""}).status_code == 200
+    assert _rows(app) == [
+        ("coins", admin_user["id"], "user", test_user["uuid"], "max_coins: 100 → —; refresh_coins: 5 → —"),
+    ]
+
+
+def test_rejected_admin_edits_write_nothing(app, admin_client, test_user, second_user):
+    _, owned_uuid = _group(app, "owned", owner_id=test_user["id"])
+    _, auto_uuid = _group(app, "auto", auto_join=True)
+    url = f"/admin/users/{test_user['uuid']}"
+    for payload, status in [
+        ({"max_coins": "lots"}, HTTPStatus.BAD_REQUEST),
+        ({"active": False, "max_coins": 5, "add_group_ids": ["00000000-0000-0000-0000-000000000000"]},
+         HTTPStatus.BAD_REQUEST),
+        ({"active": False, "max_coins": 5, "remove_group_ids": [owned_uuid]}, HTTPStatus.CONFLICT),
+        ({"add_group_ids": [auto_uuid]}, HTTPStatus.CONFLICT),
+    ]:
+        assert admin_client.patch(url, json=payload).status_code == status, payload
+    assert admin_client.patch("/admin/users/00000000-0000-0000-0000-000000000000", json={"active": False}) \
+        .status_code == HTTPStatus.NOT_FOUND
+    assert _rows(app) == []
+
+
+def test_non_admin_edits_write_nothing(app, auth_client, test_user):
+    assert auth_client.post(f"/admin/users/{test_user['uuid']}/toggle").status_code == HTTPStatus.FORBIDDEN
+    assert auth_client.patch(f"/admin/users/{test_user['uuid']}", json={"active": False}).status_code == 403
+    assert auth_client.post(f"/admin/users/{test_user['uuid']}/reset-tokens").status_code == 403
+    assert _rows(app) == []
+
+
+def test_project_pool_edit_targets_the_project(app, admin_client, admin_user):
+    with app.app_context():
+        project = make_project("Lab Bot")
+        project_uuid = str(project.uuid)
+    assert admin_client.patch(f"/projects/{project_uuid}", json={"max_coins": 50}).status_code == HTTPStatus.OK
+    assert _rows(app) == [("coins", admin_user["id"], "project", project_uuid, "max_coins: — → 50")]
+
+
+# ---------------------------------------------------------------------------
+# Reset coins and the hourly refill
+# ---------------------------------------------------------------------------
+
+def _pool(app, entity_id, coins_left, max_coins=50):
+    with app.app_context():
+        db.session.add(EntityLimit(entity_id=entity_id, max_coins=max_coins, refresh_coins=10,
+                                   starting_coins=max_coins))
+        if coins_left is not None:
+            db.session.add(EntityBalance(entity_id=entity_id, coins_left=coins_left,
+                                         last_refill_at=utcnow() - timedelta(hours=3)))
+        db.session.commit()
+
+
+def test_reset_coins_writes_a_coins_row(app, admin_client, admin_user, test_user):
+    _pool(app, test_user["id"], 12.5)
+    assert admin_client.post(f"/admin/users/{test_user['uuid']}/reset-tokens").status_code == HTTPStatus.OK
+    assert _rows(app) == [("coins", admin_user["id"], "user", test_user["uuid"], "coins_left: 12.5 → 50")]
+
+
+def test_reset_coins_of_a_project_and_without_a_balance(app, admin_client, admin_user):
+    with app.app_context():
+        project = make_project("Lab Bot")
+        project_id, project_uuid = project.id, str(project.uuid)
+    _pool(app, project_id, None)
+    assert admin_client.post(f"/admin/entities/{project_uuid}/reset-tokens").status_code == HTTPStatus.OK
+    assert _rows(app) == [("coins", admin_user["id"], "project", project_uuid, "coins_left: — → 50")]
+
+
+def test_reset_coins_that_changes_nothing_or_is_refused_writes_nothing(app, admin_client, test_user, second_user):
+    _pool(app, test_user["id"], 50)
+    _pool(app, second_user["id"], 1, max_coins=-2)
+    assert admin_client.post(f"/admin/users/{test_user['uuid']}/reset-tokens").status_code == HTTPStatus.OK
+    assert admin_client.post(f"/admin/users/{second_user['uuid']}/reset-tokens").status_code == 400
+    assert admin_client.post("/admin/users/00000000-0000-0000-0000-000000000000/reset-tokens").status_code == 404
+    assert _rows(app) == []
+
+
+def test_an_hourly_refill_pass_writes_nothing(app, test_user):
+    _pool(app, test_user["id"], 1)
+    with app.app_context():
+        assert refill_coin_balances(now=utcnow()) == 1
+    assert _rows(app) == []
+
+
+# ---------------------------------------------------------------------------
+# Model access
+# ---------------------------------------------------------------------------
+
+def test_model_access_edit_writes_one_row(app, admin_client, admin_user, test_user, test_model):
+    url = "/admin/api/models/test-model/access"
+    assert admin_client.patch(url, json={"owner_email": "TestUser@example.com"}).status_code == HTTPStatus.OK
+    assert admin_client.patch(url, json={"owner_email": "testuser@example.com"}).status_code == HTTPStatus.OK
+    assert admin_client.patch(url, json={"owner_email": ""}).status_code == HTTPStatus.OK
+    assert admin_client.patch(url, json={"owner_email": None}).status_code == HTTPStatus.OK
+    assert admin_client.patch(url, json={"group_ids": []}).status_code == HTTPStatus.OK
+    row = ("model", admin_user["id"], "model", "test-model")
+    token = f"[user:{test_user['uuid']}]"
+    assert _rows(app) == [
+        (*row, f"owner: — → {token}; access: public → restricted"),
+        (*row, f"owner: {token} → —; access: restricted → public"),
+    ]
+
+
+def test_rejected_model_access_edits_write_nothing(app, admin_client, test_model):
+    url = "/admin/api/models/test-model/access"
+    assert admin_client.patch(url, json={"owner_email": "nobody@example.com"}).status_code == 400
+    assert admin_client.patch(url, data="[]", content_type="application/json").status_code == 400
+    assert admin_client.patch("/admin/api/models/missing/access", json={"owner_email": ""}).status_code == 404
+    with app.app_context():
+        assert db.session.execute(select(ModelConfig.owner_entity_id).where(
+            ModelConfig.model_name == "test-model")).scalar_one() is None
+    assert _rows(app) == []
+
+
+# ---------------------------------------------------------------------------
+# Erasure
+# ---------------------------------------------------------------------------
+
+def test_erasing_a_user_removes_their_rows_and_scrubs_owner_changes(app, admin_client, admin_user, test_user,
+                                                                     second_user):
+    """Rows targeting the user go; a group owner change that names them shows [user:erased]."""
+    _, guuid = _group(app, "staff", owner_id=test_user["id"], members=[second_user["id"]])
+    _, other_uuid = _group(app, "other")
+    assert admin_client.post(f"/groups/{guuid}/owner", json={"entity_id": second_user["uuid"]}).status_code == 200
+    assert admin_client.post(f"/groups/{other_uuid}/members", json={"entity_id": test_user["uuid"]}).status_code \
+        == 201
+    assert admin_client.post(f"/admin/users/{test_user['uuid']}/toggle").status_code == 200
+    with app.app_context():
+        erased = db.session.get(Entity, test_user["id"])
+        traces = (erased.name, erased.email, test_user["uuid"])
+
+    result = app.test_cli_runner().invoke(erase_entity_cmd, [test_user["uuid"], "--yes"])
+
+    assert result.exit_code == 0, result.output
+    with app.app_context():
+        assert audit_rows() == [
+            ("group", admin_user["id"], "group", guuid, f"owner: {ERASED_USER_TOKEN} → [user:{second_user['uuid']}]"),
+            ("user", None, "user", None, "a user was erased"),
+        ]
+        assert_audit_free_of(*traces)
