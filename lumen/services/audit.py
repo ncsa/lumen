@@ -126,7 +126,9 @@ def key_created_message(api_key, owner, via=""):
 
 
 def _is_secret(field):
-    return field in SECRET_PATHS or field.rsplit(".", 1)[-1] in SECRET_NAMES
+    # A path under a secret one (a mapping where config.yaml expects the secret) is secret too.
+    return (field.rsplit(".", 1)[-1] in SECRET_NAMES
+            or any(field == p or field.startswith((p + ".", p + "[")) for p in SECRET_PATHS))
 
 
 def _render(value):
@@ -190,3 +192,58 @@ def format_changes(changes):
         if old != new:
             parts.append(f"{field}: {old_text} → {new_text}")
     return "; ".join(parts)
+
+
+def _list_key(items):
+    """How config_changes names the items of a list: by ``name``, by ``url``, or by position.
+
+    A list of mappings that all carry a unique ``name`` (models) is keyed by it, one
+    that all carry a unique ``url`` (endpoints) by that, so a reorder is no change and
+    a path names the model or endpoint. Anything else is keyed by position.
+    """
+    for field in ("name", "url"):
+        keys = [item.get(field) if isinstance(item, Mapping) else None for item in items]
+        if all(isinstance(k, str) for k in keys) and len(set(keys)) == len(keys):
+            return keys
+    return [str(i) for i in range(len(items))]
+
+
+def _flatten(value, path, out):
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            _flatten(item, f"{path}.{key}" if path else str(key), out)
+    elif isinstance(value, list) and any(isinstance(item, (Mapping, list)) for item in value):
+        for key, item in zip(_list_key(value), value):
+            _flatten(item, f"{path}[{key}]", out)
+    else:
+        out[path] = value
+    return out
+
+
+def config_changes(old, new):
+    """``{dotted path: (old, new)}`` for every leaf of a config.yaml mapping that differs.
+
+    Nested mappings become dotted paths (``rate_limiting.chat``), lists of mappings
+    are keyed as in ``_list_key`` (``models[m1].endpoints[http://a].api_key``), and
+    lists of plain values stay one value. A leaf only on one side is paired with
+    None. Paths follow the order of ``new``, then those only in ``old``. The result
+    goes to format_changes, which shows a secret path only as "(changed)".
+    """
+    before, after = _flatten(old or {}, "", {}), _flatten(new or {}, "", {})
+    paths = list(after) + [p for p in before if p not in after]
+    return {p: (before.get(p), after.get(p)) for p in paths if before.get(p) != after.get(p)}
+
+
+def record_config_change(old, new, actor=None):
+    """Add one ``config`` audit row for the change from config ``old`` to ``new``; never commits.
+
+    The target is the first changed top-level section and the message lists every
+    changed dotted path as old → new, secrets as "(changed)". Writes nothing when
+    the two are equal. Returns whether a row was added.
+    """
+    changes = config_changes(old, new)
+    if not changes:
+        return False
+    section = next(iter(changes)).split(".", 1)[0].split("[", 1)[0]
+    record_audit("config", format_changes(changes), actor=actor, target=("config", section))
+    return True

@@ -30,16 +30,16 @@ def test_cache_write_rate_syncs_and_clears_when_omitted(app):
     model = {"name": "write-price", "input_cost_per_million": 1.0,
              "output_cost_per_million": 2.0, "cache_write_cost_per_million": 0}
     with app.app_context():
-        sync_models_from_yaml({"models": [model]})
+        sync_models_from_yaml({"models": [model]}, "reload")
         config = db.session.execute(select(ModelConfig).filter_by(model_name="write-price")).scalar_one()
         assert config.cache_write_cost_per_million == 0
 
         model["cache_write_cost_per_million"] = 0.25
-        sync_models_from_yaml({"models": [model]})
+        sync_models_from_yaml({"models": [model]}, "reload")
         db.session.refresh(config)
         assert float(config.cache_write_cost_per_million) == 0.25
 
         model.pop("cache_write_cost_per_million")
-        sync_models_from_yaml({"models": [model]})
+        sync_models_from_yaml({"models": [model]}, "reload")
         db.session.refresh(config)
         assert config.cache_write_cost_per_million is None

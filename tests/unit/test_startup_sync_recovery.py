@@ -45,7 +45,7 @@ def test_startup_recovers_failed_sync_flush_before_metrics_priming(tmp_path, mon
     from lumen.models.model_config import ModelConfig
     from lumen.services import metrics_snapshot
 
-    def failing_sync(data):
+    def failing_sync(data, source):
         # Missing required cost fields: the flush raises IntegrityError.
         db.session.add(ModelConfig(model_name="startup-flush-failure"))
         db.session.flush()

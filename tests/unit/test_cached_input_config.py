@@ -30,16 +30,16 @@ def test_cached_input_rate_syncs_and_clears_when_omitted(app):
     model = {"name": "cached-price", "input_cost_per_million": 1.0,
              "output_cost_per_million": 2.0, "cached_input_cost_per_million": 0}
     with app.app_context():
-        sync_models_from_yaml({"models": [model]})
+        sync_models_from_yaml({"models": [model]}, "reload")
         config = db.session.execute(select(ModelConfig).filter_by(model_name="cached-price")).scalar_one()
         assert config.cached_input_cost_per_million == 0
 
         model["cached_input_cost_per_million"] = 0.25
-        sync_models_from_yaml({"models": [model]})
+        sync_models_from_yaml({"models": [model]}, "reload")
         db.session.refresh(config)
         assert float(config.cached_input_cost_per_million) == 0.25
 
         model.pop("cached_input_cost_per_million")
-        sync_models_from_yaml({"models": [model]})
+        sync_models_from_yaml({"models": [model]}, "reload")
         db.session.refresh(config)
         assert config.cached_input_cost_per_million is None

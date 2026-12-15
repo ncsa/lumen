@@ -1174,7 +1174,7 @@ def test_watcher_backs_off_repeated_sync_failures_and_warns_once(app, tmp_path, 
 
     attempts = []
 
-    def flaky_sync(data):
+    def flaky_sync(data, source):
         attempts.append(len(caplog.records))
         if len(attempts) <= 4:
             raise RuntimeError("db down")
@@ -1218,7 +1218,7 @@ def test_watcher_retry_schedule_spacing(app, tmp_path, restore_config):
         if sleep_count > 17:
             raise SystemExit("stop")
 
-    def always_fail(data):
+    def always_fail(data, source):
         attempt_polls.append(sleep_count)
         raise RuntimeError("db down")
 
@@ -1291,7 +1291,7 @@ def test_watcher_rejected_replacement_drops_pending_candidate(
 
     sync_calls = []
 
-    def flaky_sync(data):
+    def flaky_sync(data, source):
         sync_calls.append(data["app"]["name"])
         if data["app"]["name"] == "B":
             raise RuntimeError("db down")
@@ -1324,7 +1324,7 @@ def test_watcher_does_not_resync_after_in_memory_apply_failure(app, tmp_path, re
 
     sync_calls = []
 
-    def ok_sync(data):
+    def ok_sync(data, source):
         sync_calls.append(data["app"]["name"])
 
     def broken_apply(app_, data):

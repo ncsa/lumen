@@ -30,7 +30,7 @@ from lumen.models.group_member import GroupMember
 from lumen.models.lookups import entity_by_uuid_or_404
 from lumen.models.model_config import ModelConfig
 from lumen.services import model_cache
-from lumen.services.audit import format_changes, record_audit
+from lumen.services.audit import format_changes, record_audit, record_config_change
 from lumen.services.audit_view import audit_page
 from lumen.services.config_watcher import (
     RESTART_REQUIRED,
@@ -837,10 +837,14 @@ def config_api_post():
     structure_errors = validate_config_structure(data)
     if structure_errors:
         return jsonify({"error": "Invalid config: " + "; ".join(structure_errors)}), HTTPStatus.BAD_REQUEST
+    # Written only once the file is: a failed write returns before the commit.
+    record_config_change(on_disk, data)
     try:
         write_config_yaml(config_path, data)
     except OSError as e:
+        db.session.rollback()
         return jsonify({"error": str(e)}), HTTPStatus.INTERNAL_SERVER_ERROR
+    db.session.commit()
     return jsonify({"ok": True})
 
 

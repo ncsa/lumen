@@ -210,7 +210,7 @@ def test_validate_model_aliases_without_models_key(app):
 def _sync(app, models):
     with app.app_context():
         from lumen.commands import sync_models_from_yaml
-        sync_models_from_yaml({"models": models})
+        sync_models_from_yaml({"models": models}, "reload")
 
 
 def test_sync_creates_aliases(app):
@@ -275,7 +275,7 @@ def test_sync_invalid_aliases_rejected_before_any_writes(app):
     with app.app_context():
         from lumen.commands import sync_models_from_yaml
         with pytest.raises(ValueError):
-            sync_models_from_yaml({"models": bad})
+            sync_models_from_yaml({"models": bad}, "reload")
     with app.app_context():
         from lumen.models.model_config import ModelConfig
         assert db.session.execute(select(ModelConfig)).scalars().all() == []
@@ -291,7 +291,7 @@ def test_sync_reserved_acknowledge_suffix_rejected_before_any_writes(app, model)
     with app.app_context():
         from lumen.commands import sync_models_from_yaml
         with pytest.raises(ValueError, match="/acknowledge"):
-            sync_models_from_yaml({"models": [good, bad]})
+            sync_models_from_yaml({"models": [good, bad]}, "reload")
     with app.app_context():
         from lumen.models.model_config import ModelConfig
         assert db.session.execute(select(ModelConfig)).scalars().all() == []

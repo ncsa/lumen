@@ -325,7 +325,7 @@ def test_config_watcher_refreshes_after_sync(app, test_model, tmp_path, restore_
     with app.app_context():
         assert model_cache.resolve("test-model") is not None
 
-    def fake_sync(data):
+    def fake_sync(data, source):
         db.session.get(ModelConfig, test_model["id"]).disabled = True
         db.session.commit()
 

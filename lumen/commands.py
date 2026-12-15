@@ -32,6 +32,7 @@ from lumen.models.model_config import ModelConfig, is_embedding_model
 from lumen.models.model_endpoint import ModelEndpoint
 from lumen.models.model_stat import ModelStat
 from lumen.models.request_log import RequestLog
+from lumen.services.audit import format_changes, join_changes, record_audit, text_change
 from lumen.services.erasure import (
     _erase_dependents,
     _ghost_keys,
@@ -279,13 +280,23 @@ def _reconcile_endpoints(config, model_def):
             ep.healthy = False  # retired rows are never probed again; drop stale health
 
 
-def _deactivate_removed_models(yaml_model_names):
+def _deactivate_removed_models(yaml_model_names, audit_prefix):
     stmt = select(ModelConfig)
     if yaml_model_names:
         stmt = stmt.where(ModelConfig.model_name.notin_(yaml_model_names))
-    deactivated_ids = [c.id for c in db.session.execute(stmt).scalars().all()]
-    if not deactivated_ids:
+    deactivated = db.session.execute(stmt).scalars().all()
+    if not deactivated:
         return
+    for config in deactivated:
+        # A model already disabled with no active endpoint is left as it is: no row.
+        removed = sorted(ep.url for ep in config.endpoints if ep.active)
+        message = join_changes(
+            format_changes({"disabled": (config.disabled, True)}),
+            removed and "endpoints: " + ", ".join(f"−{url}" for url in removed),
+        )
+        if message:
+            record_audit("model", audit_prefix + message, target=config)
+    deactivated_ids = [c.id for c in deactivated]
     db.session.execute(
         update(ModelEndpoint).where(ModelEndpoint.model_config_id.in_(deactivated_ids)).values(active=False, healthy=False)
     )
@@ -387,11 +398,82 @@ def _reconcile_aliases(config, model_def):
             row.model_config_id = config.id
 
 
-def sync_models_from_yaml(yaml_data):
-    """Upsert ModelConfig and ModelEndpoint rows from yaml_data. Must run inside an app context."""
+#: What started a model sync; recorded in its audit rows.
+SYNC_SOURCES = ("startup", "reload", "init-db")
+
+# The model_configs columns a sync sets, named as in config.yaml, and the free-text
+# ones among them, which are audited only as (set) / (changed) / (cleared) (see text_change).
+_SYNCED_FIELDS = (
+    "input_cost_per_million", "cached_input_cost_per_million", "cache_write_cost_per_million",
+    "output_cost_per_million", "audio_cost_per_hour", "needs_ack", "early_access", "disabled",
+    "end_date", "url", "supports_function_calling", "input_modalities", "output_modalities",
+    "context_window", "max_output_tokens", "supports_reasoning", "knowledge_cutoff",
+)
+_SYNCED_TEXT = ("description", "notice", "ack_message")
+
+
+def _plain(value):
+    """A Numeric column's Decimal as plain text without trailing zeros ("2", not "2.000000")."""
+    return format(value.normalize(), "f") if isinstance(value, Decimal) else value
+
+
+def _model_snapshot(config):
+    """What a sync can change on a model, as loaded from the database, for _model_changes."""
+    endpoints = {}
+    for ep in sorted((ep for ep in config.endpoints if ep.active), key=lambda ep: ep.id):
+        endpoints.setdefault(ep.url, []).append((ep.api_key, ep.model_name))
+    return {
+        "fields": {f: _plain(getattr(config, f)) for f in _SYNCED_FIELDS},
+        "text": {f: getattr(config, f) for f in _SYNCED_TEXT},
+        "endpoints": endpoints,
+        "aliases": {a.alias for a in config.aliases},
+    }
+
+
+def _model_changes(before, after):
+    """The audit text for one model's sync: ``field: old → new; endpoints: +a, −b; aliases: +c``.
+
+    "" when nothing changed. Endpoints are listed by URL; a changed endpoint key shows
+    only "(changed)" (format_changes treats ``api_key`` as secret).
+    """
+    added, removed, endpoint_fields = [], [], {}
+    old_eps, new_eps = before["endpoints"], after["endpoints"]
+    for url in list(new_eps) + [u for u in old_eps if u not in new_eps]:
+        old, new = old_eps.get(url, []), new_eps.get(url, [])
+        added += [url] * (len(new) - len(old))
+        removed += [url] * (len(old) - len(new))
+        for (old_key, old_model), (new_key, new_model) in zip(old, new):
+            for field, pair in ((f"endpoints[{url}].api_key", (old_key, new_key)),
+                                (f"endpoints[{url}].model", (old_model, new_model))):
+                if pair[0] != pair[1]:
+                    endpoint_fields.setdefault(field, pair)
+    old_aliases, new_aliases = before["aliases"], after["aliases"]
+    endpoints = ", ".join([f"+{u}" for u in added] + [f"−{u}" for u in removed])
+    aliases = ", ".join([f"+{a}" for a in sorted(new_aliases - old_aliases)]
+                        + [f"−{a}" for a in sorted(old_aliases - new_aliases)])
+    return join_changes(
+        format_changes({f: (before["fields"][f], after["fields"][f]) for f in _SYNCED_FIELDS}),
+        *(text_change(f, before["text"][f], after["text"][f]) for f in _SYNCED_TEXT),
+        endpoints and f"endpoints: {endpoints}",
+        format_changes(endpoint_fields),
+        aliases and f"aliases: {aliases}",
+    )
+
+
+def sync_models_from_yaml(yaml_data, source):
+    """Upsert ModelConfig and ModelEndpoint rows from yaml_data. Must run inside an app context.
+
+    ``source`` is what started the sync, one of SYNC_SOURCES. Each model the sync
+    creates or changes gets one system ``model`` audit row, written in the sync's
+    commit; an unchanged sync writes none.
+    """
+    if source not in SYNC_SOURCES:
+        raise ValueError(f"unknown sync source {source!r}")
     validate_model_aliases(yaml_data)
+    audit_prefix = f"config.yaml sync ({source}): "
     for model_def in yaml_data.get("models", []):
         config = db.session.execute(select(ModelConfig).filter_by(model_name=model_def["name"])).scalar_one_or_none()
+        before = _model_snapshot(config) if config else None
         if not config:
             config = ModelConfig(model_name=model_def["name"])
             db.session.add(config)
@@ -399,8 +481,15 @@ def sync_models_from_yaml(yaml_data):
         db.session.flush()  # ensure config.id exists before reconciling endpoints
         _reconcile_endpoints(config, model_def)
         _reconcile_aliases(config, model_def)
+        # Reload what was written, so values compare in their stored form (a YAML
+        # float against a Numeric column) and new endpoints and aliases show up.
+        db.session.flush()
+        db.session.expire(config)
+        message = "created" if before is None else _model_changes(before, _model_snapshot(config))
+        if message:
+            record_audit("model", audit_prefix + message, target=config)
 
-    _deactivate_removed_models({m["name"] for m in yaml_data.get("models", [])})
+    _deactivate_removed_models({m["name"] for m in yaml_data.get("models", [])}, audit_prefix)
     db.session.commit()
 
 
@@ -409,7 +498,7 @@ def sync_models_from_yaml(yaml_data):
 def init_db_cmd():
     """Sync ModelConfig and ModelEndpoint from config.yaml."""
     yaml_data = current_app.config["YAML_DATA"]
-    sync_models_from_yaml(yaml_data)
+    sync_models_from_yaml(yaml_data, "init-db")
     click.echo("Database synced from config.yaml.")
 
 
@@ -586,6 +675,8 @@ def _reassign_model(from_name, to_name):
             stats_moved += 1
     click.echo(f"  model_stats moved: {stats_moved}, merged: {stats_merged}")
     click.echo(f"  request_logs updated: {log_count}")
+    if conv_count or log_count or stats_moved or stats_merged:
+        record_audit("model", f"history reassigned to {to_name}", target=db.session.get(ModelConfig, from_id))
 
     db.session.commit()
 
