@@ -42,8 +42,8 @@ def audit_page(app, admin_client, browser, admin_user, test_user):
         ids = {"user": str(user.uuid), "key": str(key.uuid)}
 
     requests = []
-    # While hold["on"] is set, audit API requests wait in hold["routes"] until a test releases them.
-    hold = {"on": False, "routes": []}
+    # While hold["on"] is set, requests to hold["path"] wait in hold["routes"] until a test releases them.
+    hold = {"on": False, "path": "/admin/api/audit", "routes": []}
 
     def fulfill(route, path, method):
         with admin_client.open(path, method=method) as resp:
@@ -61,9 +61,9 @@ def audit_page(app, admin_client, browser, admin_user, test_user):
         path = url.path + (f"?{url.query}" if url.query else "")
         if url.path == "/admin/api/audit":
             requests.append(parse_qs(url.query))
-            if hold["on"]:
-                hold["routes"].append(lambda: fulfill(route, path, request.method))
-                return
+        if hold["on"] and url.path == hold["path"]:
+            hold["routes"].append(lambda: fulfill(route, path, request.method))
+            return
         fulfill(route, path, request.method)
 
     context = browser.new_context(timezone_id="America/Chicago", locale="en-US")
@@ -236,4 +236,91 @@ def test_a_page_past_the_last_says_so(audit_page):
     page.goto(f"{ORIGIN}/admin/audit?page=9999999999999999999")
     page.wait_for_function("document.querySelector('#rangeLabel').textContent.startsWith('Page')")
     assert page.locator("#rangeLabel").inner_text() == "Page 10,000,000,000,000,000,000 is past the last of 4 entries"
+    assert not errors
+
+
+def _pick(page, field, text):
+    """Type into a picker and choose its first suggestion."""
+    page.fill(f"#f-{field}", "")
+    page.locator(f"#f-{field}").press_sequentially(text)
+    page.locator(f"#f-{field}-list.show li").first.click()
+
+
+@pytest.mark.parametrize("edit", ["replace", "clear"])
+def test_clicking_a_target_keeps_each_picker_with_its_label(audit_page, edit):
+    """A pick or a clear that was never applied is dropped, not sent under the old label."""
+    page, errors, requests, ids, _ = audit_page
+    page.goto(f"{ORIGIN}/admin/audit?involves={ids['user']}")
+    page.wait_for_function("document.querySelector('#f-involves').value === 'testuser@example.com'")
+    if edit == "replace":
+        _pick(page, "involves", "admin")
+        assert page.locator("#f-involves").input_value() == "admin@example.com"
+    else:
+        page.fill("#f-involves", "")
+    with page.expect_response(lambda r: "target_type=key" in r.url):
+        page.get_by_role("button", name=f"Show changes to key {EVIL}").click()
+    # The control shows the user the request still filters by.
+    assert requests[-1]["involves"] == [ids["user"]]
+    assert page.locator("#f-involves").input_value() == "testuser@example.com"
+    # Apply sends exactly what the controls show.
+    with page.expect_response(lambda r: "/admin/api/audit?" in r.url):
+        page.click("#auditFilters button[type=submit]")
+    assert requests[-1]["involves"] == [ids["user"]] and requests[-1]["target"] == [ids["key"]]
+    assert not page.locator("#f-error").is_visible()
+
+    # A pick that is applied through the form keeps its label through a target click too.
+    with page.expect_response(lambda r: "/admin/api/audit?" in r.url):
+        page.click("#f-clear")
+    _pick(page, "involves", "test")
+    with page.expect_response(lambda r: "/admin/api/audit?" in r.url):
+        page.click("#auditFilters button[type=submit]")
+    assert requests[-1]["involves"] == [ids["user"]] and "target" not in requests[-1]
+    with page.expect_response(lambda r: "target_type=key" in r.url):
+        page.get_by_role("button", name=f"Show changes to key {EVIL}").click()
+    assert requests[-1]["involves"] == [ids["user"]]
+    assert page.locator("#f-involves").input_value() == "testuser@example.com"
+    assert not errors
+
+
+def test_a_late_user_suggestion_is_never_offered_for_a_project(audit_page):
+    """Suggestions are shown only for the current query and the current search endpoint."""
+    page, errors, requests, ids, hold = audit_page
+    hold.update(on=True, path="/admin/api/users/search")
+    page.select_option("#f-target-type", "user")
+    page.locator("#f-target").press_sequentially("test")
+    page.wait_for_function("() => true")
+    page.wait_for_timeout(400)  # past the debounce: the user search is now held
+    assert len(hold["routes"]) == 1
+    hold["on"] = False
+    page.select_option("#f-target-type", "project")
+    with page.expect_response(lambda r: "/admin/api/audit/targets?type=project" in r.url):
+        page.locator("#f-target").press_sequentially("zz")
+    # The user search answers late, with Test User.
+    with page.expect_response(lambda r: "/admin/api/users/search" in r.url):
+        hold["routes"].pop()()
+    page.wait_for_timeout(300)
+    assert page.locator("#f-target-list li").count() == 0
+    assert page.locator("#f-target").get_attribute("aria-expanded") == "false"
+    # Nothing was picked, so Apply refuses the text instead of sending the user as a project.
+    sent = len(requests)
+    page.click("#auditFilters button[type=submit]")
+    assert page.locator("#f-error").is_visible() and len(requests) == sent
+    assert not errors
+
+
+def test_a_late_answer_for_an_older_query_is_dropped(audit_page):
+    """Typing on while a search is pending: only the newest query's suggestions appear."""
+    page, errors, _, _, hold = audit_page
+    hold.update(on=True, path="/admin/api/users/search")
+    page.locator("#f-involves").press_sequentially("te")
+    page.wait_for_timeout(400)
+    assert len(hold["routes"]) == 1
+    hold["on"] = False
+    with page.expect_response(lambda r: "q=admin" in r.url):
+        page.fill("#f-involves", "admin")
+    page.wait_for_function("document.querySelectorAll('#f-involves-list li').length === 1")
+    with page.expect_response(lambda r: "q=te" in r.url):
+        hold["routes"].pop()()
+    page.wait_for_timeout(300)
+    assert page.locator("#f-involves-list li").all_inner_texts() == ["Admin User admin@example.com"]
     assert not errors
