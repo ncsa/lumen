@@ -7,6 +7,7 @@ changes, the config watcher one system ``config`` row per reload, the key clamp 
 a run that changes nothing writes nothing.
 """
 import logging
+import time
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -22,7 +23,7 @@ from lumen.models.entity import Entity
 from lumen.models.model_config import ModelConfig
 from lumen.services import key_expiry
 from lumen.services.audit import _UNSET as UNSET
-from lumen.services.audit import config_changes, record_config_change
+from lumen.services.audit import EMAIL_KEYS_PATH, config_changes, record_audit, record_config_change, redact_emails
 from lumen.timeutils import utcnow
 from tests.conftest import assert_audit_free_of, audit_rows
 from tests.unit.test_commands import reassign_data  # noqa: F401 (fixture)
@@ -386,3 +387,56 @@ def test_reassign_model_writes_its_row(app, reassign_data):  # noqa: F811
     assert runner.invoke(reassign_model_cmd, ["old-model", "new-model"]).exit_code == 0
     with app.app_context():
         assert len(audit_rows()) == 1
+
+
+# ---------------------------------------------------------------------------
+# Email addresses never reach a row
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text, redacted", [
+    ("mail a@b.com, or c.d@e-f.org.", "mail (email), or (email)."),
+    ("http://u:pw@db.example.com/x", "http://u:(email)/x"),
+    ("http://ann@host.example/v1", "http://(email)/v1"),
+    ("@example.org and a@b and a@.com and a@b.", "@example.org and a@b and a@.com and a@b."),
+    ("a@b.c@d.e", "(email)@d.e"),
+    ("[user:0b7e] and no address", "[user:0b7e] and no address"),
+])
+def test_redact_emails(text, redacted):
+    assert redact_emails(text) == redacted
+
+
+def test_the_email_scan_is_linear():
+    """Long text without an address, or with many separators, scans in linear time."""
+    texts = ["a" * (1 << 20), "a" * (1 << 20) + "@", ("a" * 50 + "@") * 20000, "@" * (1 << 20)]
+    start = time.perf_counter()
+    for text in texts:
+        assert redact_emails(text) == text
+    assert time.perf_counter() - start < 2  # a backtracking regex takes minutes here
+
+
+def test_record_audit_drops_a_target_id_holding_an_address(app):
+    with app.app_context():
+        db.session.add(ModelConfig(model_name="ann@example.com", input_cost_per_million=1,
+                                   output_cost_per_million=1))
+        db.session.flush()
+        config = db.session.execute(select(ModelConfig)).scalar_one()
+        record_audit("model", "renamed from ann@example.com", target=config)
+        record_audit("config", "x", target=("config", "bob@example.com"))
+        db.session.commit()
+        assert audit_rows() == [
+            ("model", None, "model", None, "renamed from (email)"),
+            ("config", None, "config", None, "x"),
+        ]
+
+
+def test_a_top_level_key_holding_an_address_is_opaque_and_other_changes_stay(app):
+    old = {"version": 3, "app": {"name": "A"}}
+    new = {"ann@example.com": {"theme": "uic"}, "version": 3, "app": {"name": "B"}}
+    with app.app_context():
+        record_config_change(old, new)
+        record_config_change(new, old)
+        db.session.commit()
+        assert audit_rows() == [
+            ("config", None, "config", EMAIL_KEYS_PATH, f"{EMAIL_KEYS_PATH}: (changed); app.name: A → B"),
+            ("config", None, "config", "app", f"app.name: B → A; {EMAIL_KEYS_PATH}: (changed)"),
+        ]
