@@ -210,10 +210,24 @@ def _seed_world(pg_app):
             GroupMember(group_id=owned.id, entity_id=other.id),
             GroupMember(group_id=member.id, entity_id=user.id),
             GroupMember(group_id=member.id, entity_id=other.id, is_owner=True),
-            AuditLog(category="user", actor_entity_id=user.id, message=f"[user:{user.uuid}] joined"),
         ])
+        db.session.flush()
+        # About the user (deleted), about the user's own key (deleted), the user acting on
+        # another's project (actor moved to the ghost), another's row naming the user (scrubbed).
+        audit = [
+            AuditLog(category="user", actor_entity_id=user.id, target_type="user", target_ref=str(user.uuid),
+                     message="joined"),
+            AuditLog(category="key", actor_entity_id=user.id, target_type="key", target_ref=str(active.uuid),
+                     message=f'created normal key "typed {tag}" for [user:{user.uuid}]'),
+            AuditLog(category="project", actor_entity_id=user.id, target_type="project",
+                     target_ref=str(project.uuid), message="name: a → b"),
+            AuditLog(category="group", actor_entity_id=other.id, target_type="group", target_ref=str(member.uuid),
+                     message=f"owner: [user:{other.uuid}] → [user:{user.uuid}]"),
+        ]
+        db.session.add_all(audit)
         db.session.commit()
         return {
+            "audit": [row.id for row in audit], "user_name": user.name, "user_email": user.email,
             "tag": tag, "user": user.id, "user_uuid": user.uuid, "other": other.id, "model": model.id, "private": private.id,
             "active_key": active.id, "revoked_key": revoked.id, "project": project.id,
             "project_key": project_key.id, "conv": conv.id, "other_conv": other_conv.id,
@@ -476,7 +490,7 @@ def test_no_dependent_row_remains_and_keys_are_anonymised(pg_app, engine):
                  "entity_balances deleted: 1", "entity_limits deleted: 1",
                  "entity_model_consents deleted: 1", "group_members deleted: 2",
                  "entity_managers deleted: 1", "api_keys revoked, anonymised and moved to the ghost: 2",
-                 "audit_logs moved to the ghost: 1",
+                 "audit_logs deleted: 2, moved to the ghost: 1, scrubbed: 1",
                  f"group left without an owner: erin-owned-{world['tag']}", f"user {world['user_uuid']} deleted"):
         assert line in result.output
 
@@ -499,8 +513,21 @@ def test_no_dependent_row_remains_and_keys_are_anonymised(pg_app, engine):
                             {"c": world["conv"]}).scalar() == 0
 
     with engine.connect() as conn:
-        assert conn.execute(text("SELECT actor_entity_id FROM audit_logs WHERE message = :m"),
-                            {"m": f"[user:{world['user_uuid']}] joined"}).scalar_one() == _ghost_id(engine)
+        rows = conn.execute(text(
+            "SELECT id, actor_entity_id, message FROM audit_logs WHERE id = ANY(:ids) ORDER BY id"
+        ), {"ids": world["audit"]}).all()
+        assert [tuple(r) for r in rows] == [
+            (world["audit"][2], _ghost_id(engine), "name: a → b"),
+            (world["audit"][3], world["other"], rows[1].message.split(" → ")[0] + " → [user:erased]"),
+        ]
+        for trace in (str(world["user_uuid"]), world["user_name"], world["user_email"], f"typed {world['tag']}"):
+            assert conn.execute(text(
+                "SELECT count(*) FROM audit_logs WHERE concat_ws(' ', target_ref, message) ILIKE :t"
+            ), {"t": f"%{trace}%"}).scalar() == 0, trace
+        assert conn.execute(text(
+            "SELECT count(*) FROM audit_logs WHERE message = 'a user was erased'"
+            " AND actor_entity_id IS NULL AND target_type = 'user' AND target_ref IS NULL"
+        )).scalar() >= 1
 
     with pg_app.app_context():
         ghost = _ghost_id(engine)

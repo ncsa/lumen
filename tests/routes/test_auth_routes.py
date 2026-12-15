@@ -183,37 +183,40 @@ def test_callback_allows_verified_email(client, email_verified, email):
 # Audit log: a new user writes one "joined" row; a plain login writes none
 # ---------------------------------------------------------------------------
 
-def _user_by_email(email):
-    return db.session.execute(select(Entity).filter_by(email=email, entity_type="user")).scalar_one()
+def _joined_row(email):
+    user = db.session.execute(select(Entity).filter_by(email=email, entity_type="user")).scalar_one()
+    return user, ("user", user.id, "user", str(user.uuid), "joined")
 
 
-def test_devlogin_first_login_writes_one_joined_row(app, client):
-    from lumen.services.audit import user_ref
-    from tests.conftest import assert_audit_names_no_one, audit_rows
+def test_devlogin_first_login_writes_one_joined_row_and_repeat_writes_none(app, client):
+    from tests.conftest import assert_audit_free_of, audit_rows
 
-    client.get("/devlogin")
-    client.get("/logout")
-    client.get("/devlogin")
-
+    assert client.get("/devlogin").status_code == HTTPStatus.FOUND
     with app.app_context():
-        user = _user_by_email("testuser@example.com")
-        assert audit_rows() == [("user", user.id, f"{user_ref(user)} joined")]
-        assert_audit_names_no_one(user)
+        user, joined = _joined_row("testuser@example.com")
+        assert audit_rows() == [joined]
+
+    client.get("/logout")
+    assert client.get("/devlogin").status_code == HTTPStatus.FOUND
+    with app.app_context():
+        assert audit_rows() == [joined]
+        assert_audit_free_of(user)
 
 
 def test_callback_first_login_writes_one_joined_row_and_repeat_writes_none(app, client):
-    from lumen.services.audit import user_ref
-    from tests.conftest import assert_audit_names_no_one, audit_rows
+    from tests.conftest import assert_audit_free_of, audit_rows
 
     userinfo = {"email": "joiner.jones@example.com", "name": "Joiner Jones"}
     assert _callback_with_userinfo(client, userinfo).status_code == HTTPStatus.FOUND
+    with app.app_context():
+        user, joined = _joined_row("joiner.jones@example.com")
+        assert audit_rows() == [joined]
+
     client.get("/logout")
     assert _callback_with_userinfo(client, userinfo).status_code == HTTPStatus.FOUND
-
     with app.app_context():
-        user = _user_by_email("joiner.jones@example.com")
-        assert audit_rows() == [("user", user.id, f"{user_ref(user)} joined")]
-        assert_audit_names_no_one(user)
+        assert audit_rows() == [joined]
+        assert_audit_free_of(user)
 
 
 def test_callback_refused_login_writes_nothing(app, client):
