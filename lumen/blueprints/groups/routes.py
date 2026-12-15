@@ -20,6 +20,7 @@ from lumen.models.group_member import (
 )
 from lumen.models.group_rule import GroupRule
 from lumen.models.lookups import group_by_uuid_or_404
+from lumen.services.audit import format_changes, group_ref, record_audit, user_ref
 
 groups_bp = Blueprint("groups", __name__)
 
@@ -127,6 +128,44 @@ def _parse_rules(raw):
             return None, "each rule needs a value"
         rows.append(GroupRule(field=field, match=match, value=value))
     return rows, None
+
+
+def _text_change(field, old, new):
+    """``field: (set)`` / ``(cleared)`` / ``(changed)`` for free text, or "" when unchanged.
+
+    A group's name and description are typed by people and can hold a name, an email
+    or a secret. Erasure only scrubs ``[user:…]`` tokens, so the text itself is never
+    written; the viewer shows the group's current name through its target.
+    """
+    if (old or None) == (new or None):
+        return ""
+    if not old:
+        return f"{field}: (set)"
+    return f"{field}: (cleared)" if not new else f"{field}: (changed)"
+
+
+def _rules_change(old_rules, new_rules):
+    """The ``rules: …`` part of an audit message, or "" when the rule set is unchanged.
+
+    Rule fields and values are typed text (a value is an identity-provider claim value,
+    so it can be an email, a name or a secret), and erasure only scrubs tokens, so only
+    the number of rules is written: ``rules: 0 → 2``. The full rules are compared,
+    ignoring order, so a change that keeps the count records ``rules: (changed)``.
+    """
+    def full(rules):
+        return sorted((r.field, r.match, r.value) for r in rules)
+
+    old, new = full(old_rules), full(new_rules)
+    if old == new:
+        return ""
+    if len(old) == len(new):
+        return "rules: (changed)"
+    return f"rules: {len(old)} → {len(new)}"
+
+
+def _join(*parts):
+    """Audit message parts joined with "; ", leaving out the empty ones."""
+    return "; ".join(p for p in parts if p)
 
 
 def _member_count_sq(group_ids=None):
@@ -315,6 +354,7 @@ def update_group(gid):
     caller = db.session.get(Entity, entity_id)
     if ("max_coins" in data or "refresh_coins" in data) and not is_admin(caller):
         return jsonify({"error": "Only administrators can change coin limits"}), HTTPStatus.FORBIDDEN
+    before = {"name": group.name, "description": group.description, "active": group.active}
 
     if "name" in data:
         name = (data.get("name") or "").strip()
@@ -337,6 +377,13 @@ def update_group(gid):
     if "active" in data:
         group.active = bool(data["active"])
 
+    changes = _join(
+        _text_change("name", before["name"], group.name),
+        _text_change("description", before["description"], group.description),
+        format_changes({"active": (before["active"], group.active)}),
+    )
+    if changes:
+        record_audit("group", changes, target=group)
     db.session.commit()
     return jsonify({"ok": True, "name": group.name, "active": group.active})
 
@@ -348,9 +395,14 @@ def toggle_group(gid):
     group = group_by_uuid_or_404(gid)
     gid = group.id
     _require_group_admin(entity_id, gid)
-    group.active = not group.active
+    # Flipped in SQL and the new value read back in the same statement, so two
+    # concurrent toggles apply (and record) opposite transitions.
+    active = db.session.execute(
+        sa_update(Group).where(Group.id == gid).values(active=~Group.active).returning(Group.active)
+    ).scalar_one()
+    record_audit("group", format_changes({"active": (not active, active)}), target=group)
     db.session.commit()
-    return jsonify({"active": group.active})
+    return jsonify({"active": active})
 
 
 @groups_bp.route("/groups", methods=["POST"])
@@ -401,6 +453,14 @@ def create_group():
 
         if owner_user:
             db.session.add(GroupMember(group_id=group.id, entity_id=owner_user.id, is_owner=True))
+        # Fields still at their default (no owner, auto-join off, no rules) are left out.
+        record_audit("group", "created: " + _join(
+            _text_change("name", None, group.name),
+            _text_change("description", None, group.description),
+            format_changes({"active": (None, group.active), "owner": (None, owner_user),
+                            "auto_join": (False, auto_join)}),
+            _rules_change([], rules),
+        ), target=group)
 
         error = apply_group_coin_pool_edit(group.id, data)
         if error:
@@ -467,8 +527,14 @@ def set_group_rules(gid):
             .values(config_managed=False)
         )
 
+    changes = _join(
+        format_changes({"auto_join": (group.auto_join, auto_join)}),
+        _rules_change(group.rules, rules),
+    )
     group.rules = rules
     group.auto_join = auto_join
+    if changes:
+        record_audit("group", changes, target=group)
     db.session.commit()
     return jsonify({
         "auto_join": group.auto_join,
@@ -484,6 +550,10 @@ def delete_group(gid):
     group = group_by_uuid_or_404(gid)
     gid = group.id
     _require_group_admin(entity_id, gid)
+    if group.active:
+        owner = get_group_owner(gid)
+        # The name is left out like everywhere else (see _text_change); the target names the group.
+        record_audit("group", f"deleted (owner {user_ref(owner)})" if owner else "deleted", target=group)
     group.active = False
     db.session.commit()
     return "", HTTPStatus.NO_CONTENT
@@ -642,6 +712,7 @@ def add_group_member(gid):
         return jsonify({"error": "Already a member of this group"}), HTTPStatus.CONFLICT
 
     db.session.add(GroupMember(group_id=gid, entity_id=member.id))
+    record_audit("group", f"added to {group_ref(group)}", target=member)
     try:
         db.session.commit()
     except IntegrityError:
@@ -683,6 +754,7 @@ def remove_group_member(gid, eid):
     if target.is_owner:
         return jsonify({"error": "Transfer ownership before removing the owner"}), HTTPStatus.CONFLICT
 
+    record_audit("group", f"removed from {group_ref(group)}", target=target.entity)
     db.session.delete(target)
     db.session.commit()
     return "", HTTPStatus.NO_CONTENT
@@ -768,6 +840,8 @@ def transfer_ownership(gid):
     if new_assoc is old_owner_assoc:
         return jsonify({"error": "User is already the owner"}), HTTPStatus.CONFLICT
 
+    old_owner = old_owner_assoc.entity if old_owner_assoc else None
+    record_audit("group", format_changes({"owner": (old_owner, new_owner)}), target=group)
     if old_owner_assoc:
         # Demote and flush BEFORE promoting: SQLAlchemy flushes UPDATEs in
         # primary-key order, so promoting a lower-id row first would
