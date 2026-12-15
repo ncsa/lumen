@@ -9,7 +9,7 @@ import filetype
 import openai
 import pypdf
 from flask import Blueprint, Response, current_app, g, jsonify, render_template, request
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 from werkzeug.utils import secure_filename
 
 from lumen.decorators import login_required
@@ -21,6 +21,7 @@ from lumen.models.message import Message
 from lumen.models.model_config import ModelConfig, is_embedding_model
 from lumen.models.model_endpoint import ModelEndpoint
 from lumen.services import model_cache
+from lumen.services.audit import record_audit
 from lumen.services.live_state import get_live_state
 from lumen.services.llm import (
     _bump,
@@ -560,6 +561,10 @@ def delete_conversation(cid):
     if not conv:
         return jsonify({"error": "Not found"}), HTTPStatus.NOT_FOUND
 
-    db.session.delete(conv)
+    # Deleted by id in SQL so that, of two concurrent deletes, only the one whose
+    # DELETE removed the row records it; the other answers as if it never existed.
+    if not db.session.execute(delete(Conversation).where(Conversation.id == conv.id)).rowcount:
+        return jsonify({"error": "Not found"}), HTTPStatus.NOT_FOUND
+    record_audit("chat", "deleted a conversation", target=g.entity)
     db.session.commit()
     return jsonify({"ok": True})
