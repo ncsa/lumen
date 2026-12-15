@@ -267,6 +267,23 @@ def test_admin_config_page_accessibility(admin_client):
     _run_all_checks(resp.data, "/admin/config")
 
 
+def test_admin_audit_page_accessibility(admin_client):
+    resp = admin_client.get("/admin/audit")
+    assert resp.status_code == HTTPStatus.OK
+    _run_all_checks(resp.data, "/admin/audit")
+    soup = _soup(resp.data)
+    table = soup.find("table", id="auditTable")
+    assert table.caption and table.caption.get_text(strip=True)
+    assert soup.find(id="timeHeader").get("aria-sort") == "descending"
+    # The result count is announced when filters change it.
+    assert soup.find(id="rangeLabel").get("aria-live") == "polite"
+    assert soup.find(id="f-error").get("role") == "alert"
+    form = soup.find("form", id="auditFilters")
+    assert form.get("role") == "search" and form.get("aria-label")
+    for control in form.find_all(["input", "select"]):
+        assert soup.find("label", attrs={"for": control["id"]}), control["id"]
+
+
 def test_admin_user_profile_page_accessibility(admin_client, test_user):
     url = f"/admin/users/{test_user['uuid']}/profile"
     resp = admin_client.get(url)

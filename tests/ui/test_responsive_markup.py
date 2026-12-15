@@ -66,6 +66,7 @@ PAGES = [
     pytest.param("auth_client", "/help/", HTTPStatus.OK, id="help"),
     pytest.param("admin_client", "/admin/users", HTTPStatus.OK, id="admin-users"),
     pytest.param("admin_client", "/admin/config", HTTPStatus.OK, id="admin-config"),
+    pytest.param("admin_client", "/admin/audit", HTTPStatus.OK, id="admin-audit"),
     # /admin/analytics redirects here; admin mode adds the all-users filters.
     pytest.param("admin_client", "/usage", HTTPStatus.OK, id="admin-analytics"),
     pytest.param("auth_client", _consent_url, HTTPStatus.OK, id="oauth-consent"),

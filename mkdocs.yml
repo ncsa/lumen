@@ -71,6 +71,7 @@ nav:
       - Configuration Overview: admin/config.md
       - Application Settings: admin/config-application.md
       - Users & Access Control: admin/config-users.md
+      - Audit Log: admin/audit-log.md
       - Configuring Projects: admin/config-projects.md
       - Configuring Models: admin/config-models.md
       - Operator Commands: admin/commands.md
