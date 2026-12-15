@@ -106,10 +106,12 @@ def _parse_coin_pool_edit(data):
 
 
 def _coins(value):
-    """A coin amount as short audit text: None stays None, -2 is "unlimited", no trailing zeros."""
+    """A coin amount as short audit text: None stays None, -2 is "unlimited", any zero is "0", no trailing zeros."""
     if value is None:
         return None
     value = Decimal(str(value))
+    if value.is_zero():
+        return "0"  # -0 and 0.000000 are the same stored amount
     return "unlimited" if value == -2 else format(value.normalize(), "f")
 
 

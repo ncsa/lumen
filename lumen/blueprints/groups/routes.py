@@ -130,23 +130,42 @@ def _parse_rules(raw):
     return rows, None
 
 
-def _rules_change(old_rules, new_rules):
-    """The ``rules: … → …`` part of an audit message, or "" when the rule set is unchanged.
+def _text_change(field, old, new):
+    """``field: (set)`` / ``(cleared)`` / ``(changed)`` for free text, or "" when unchanged.
 
-    A rule's value is an identity-provider claim value: an email, a name or a secret
-    may be typed there, and erasure only scrubs tokens, so values are never written.
-    Each rule shows as ``field match``. The full rules (values included) are compared,
-    ignoring order, so a change to a value alone still records ``rules: (changed)``.
+    A group's name and description are typed by people and can hold a name, an email
+    or a secret. Erasure only scrubs ``[user:…]`` tokens, so the text itself is never
+    written; the viewer shows the group's current name through its target.
+    """
+    if (old or None) == (new or None):
+        return ""
+    if not old:
+        return f"{field}: (set)"
+    return f"{field}: (cleared)" if not new else f"{field}: (changed)"
+
+
+def _rules_change(old_rules, new_rules):
+    """The ``rules: …`` part of an audit message, or "" when the rule set is unchanged.
+
+    Rule fields and values are typed text (a value is an identity-provider claim value,
+    so it can be an email, a name or a secret), and erasure only scrubs tokens, so only
+    the number of rules is written: ``rules: 0 → 2``. The full rules are compared,
+    ignoring order, so a change that keeps the count records ``rules: (changed)``.
     """
     def full(rules):
         return sorted((r.field, r.match, r.value) for r in rules)
 
-    if full(old_rules) == full(new_rules):
+    old, new = full(old_rules), full(new_rules)
+    if old == new:
         return ""
-    old_text, new_text = ([f"{f} {m}" for f, m, _ in full(rules)] for rules in (old_rules, new_rules))
-    if old_text == new_text:
+    if len(old) == len(new):
         return "rules: (changed)"
-    return format_changes({"rules": (old_text, new_text)})
+    return f"rules: {len(old)} → {len(new)}"
+
+
+def _join(*parts):
+    """Audit message parts joined with "; ", leaving out the empty ones."""
+    return "; ".join(p for p in parts if p)
 
 
 def _member_count_sq(group_ids=None):
@@ -358,11 +377,11 @@ def update_group(gid):
     if "active" in data:
         group.active = bool(data["active"])
 
-    changes = format_changes({
-        "name": (before["name"], group.name),
-        "description": (before["description"], group.description),
-        "active": (before["active"], group.active),
-    })
+    changes = _join(
+        _text_change("name", before["name"], group.name),
+        _text_change("description", before["description"], group.description),
+        format_changes({"active": (before["active"], group.active)}),
+    )
     if changes:
         record_audit("group", changes, target=group)
     db.session.commit()
@@ -431,14 +450,13 @@ def create_group():
         if owner_user:
             db.session.add(GroupMember(group_id=group.id, entity_id=owner_user.id, is_owner=True))
         # Fields still at their default (no owner, auto-join off, no rules) are left out.
-        created = [format_changes({
-            "name": (None, group.name),
-            "description": (None, group.description),
-            "active": (None, group.active),
-            "owner": (None, owner_user),
-            "auto_join": (False, auto_join),
-        }), _rules_change([], rules)]
-        record_audit("group", "created: " + "; ".join(p for p in created if p), target=group)
+        record_audit("group", "created: " + _join(
+            _text_change("name", None, group.name),
+            _text_change("description", None, group.description),
+            format_changes({"active": (None, group.active), "owner": (None, owner_user),
+                            "auto_join": (False, auto_join)}),
+            _rules_change([], rules),
+        ), target=group)
 
         error = apply_group_coin_pool_edit(group.id, data)
         if error:
@@ -505,10 +523,10 @@ def set_group_rules(gid):
             .values(config_managed=False)
         )
 
-    changes = "; ".join(p for p in (
+    changes = _join(
         format_changes({"auto_join": (group.auto_join, auto_join)}),
         _rules_change(group.rules, rules),
-    ) if p)
+    )
     group.rules = rules
     group.auto_join = auto_join
     if changes:
@@ -530,8 +548,8 @@ def delete_group(gid):
     _require_group_admin(entity_id, gid)
     if group.active:
         owner = get_group_owner(gid)
-        kept = f"name {group.name}" + (f", owner {user_ref(owner)}" if owner else "")
-        record_audit("group", f"deleted ({kept})", target=group)
+        # The name is left out like everywhere else (see _text_change); the target names the group.
+        record_audit("group", f"deleted (owner {user_ref(owner)})" if owner else "deleted", target=group)
     group.active = False
     db.session.commit()
     return "", HTTPStatus.NO_CONTENT
