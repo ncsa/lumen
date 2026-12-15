@@ -40,6 +40,7 @@ def fill_consent(entity_id, config):
                 db.session.add(row)
             changes = {f: (None, now) for f in fields}
         except IntegrityError:
+            # A concurrent first acknowledgement won; the updates below fill in what it left.
             pass
     if not changes:
         for field in fields:

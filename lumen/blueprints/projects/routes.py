@@ -509,10 +509,14 @@ def delete_project(sid):
     project = _project_or_404(sid)
     # Deleting only deactivates. Guarded on the project still being active, so a
     # repeat, or the second of two concurrent deletes, changes and records nothing.
-    if db.session.execute(
+    # The owner is read back from the updated row, not the project loaded above, so
+    # an ownership transfer committed in between names the new owner.
+    owner_id = db.session.execute(
         update(Entity).where(Entity.id == project.id, Entity.active.is_(True)).values(active=False)
-    ).rowcount:
-        owner = db.session.get(Entity, project.owner_entity_id)
+        .returning(Entity.owner_entity_id)
+    ).scalar_one_or_none()
+    if owner_id is not None:
+        owner = db.session.get(Entity, owner_id)
         record_audit("project", f"deleted (owner {user_ref(owner)})", target=project)
     db.session.commit()
     return "", HTTPStatus.NO_CONTENT

@@ -120,7 +120,8 @@ def test_create_writes_one_row(app, admin_client, admin_user, test_user):
     ({"name": "Alpha", "owner_email": "testuser@example.com"}, HTTPStatus.CONFLICT),
 ])
 def test_rejected_create_writes_nothing(app, admin_client, project, payload, status):
-    assert admin_client.post("/projects", json=payload).status_code == status
+    resp = admin_client.post("/projects", json=payload)
+    assert resp.status_code == status
     assert _rows(app) == []
 
 
@@ -157,7 +158,8 @@ def test_admin_pool_edit_with_the_update_writes_its_coins_row(app, admin_client,
 def test_rejected_update_writes_nothing(app, auth_client, test_user, project, payload, status):
     with app.app_context():
         make_project("Taken")
-    assert auth_client.patch(f"/projects/{project['uuid']}", json=payload).status_code == status
+    resp = auth_client.patch(f"/projects/{project['uuid']}", json=payload)
+    assert resp.status_code == status
     assert _rows(app) == []
 
 
@@ -169,15 +171,19 @@ def test_update_by_a_plain_member_writes_nothing(app, client, project, second_us
 
 
 def test_toggle_writes_one_row(app, auth_client, test_user, project):
-    assert auth_client.post(f"/projects/{project['uuid']}/toggle").status_code == HTTPStatus.OK
-    assert auth_client.post(f"/projects/{project['uuid']}/toggle").status_code == HTTPStatus.OK
+    resp = auth_client.post(f"/projects/{project['uuid']}/toggle")
+    assert resp.status_code == HTTPStatus.OK
+    resp = auth_client.post(f"/projects/{project['uuid']}/toggle")
+    assert resp.status_code == HTTPStatus.OK
     row = ("project", test_user["id"], "project", project["uuid"])
     assert _rows(app) == [(*row, "active: on → off"), (*row, "active: off → on")]
 
 
 def test_delete_keeps_the_owner_and_a_repeat_writes_nothing(app, admin_client, admin_user, test_user, project):
-    assert admin_client.delete(f"/projects/{project['uuid']}").status_code == HTTPStatus.NO_CONTENT
-    assert admin_client.delete(f"/projects/{project['uuid']}").status_code == HTTPStatus.NO_CONTENT
+    resp = admin_client.delete(f"/projects/{project['uuid']}")
+    assert resp.status_code == HTTPStatus.NO_CONTENT
+    resp = admin_client.delete(f"/projects/{project['uuid']}")
+    assert resp.status_code == HTTPStatus.NO_CONTENT
     assert _rows(app) == [
         ("project", admin_user["id"], "project", project["uuid"], f"deleted (owner [user:{test_user['uuid']}])"),
     ]
@@ -199,10 +205,13 @@ def test_member_add_role_change_and_remove_target_the_member(app, auth_client, t
     base = f"/projects/{project['uuid']}/users"
     resp = auth_client.post(base, json={"email": "bertha.second@example.com"})
     assert resp.status_code == HTTPStatus.CREATED
-    assert auth_client.patch(f"{base}/{second_user['uuid']}", json={"role": "manager"}).status_code == HTTPStatus.OK
+    resp = auth_client.patch(f"{base}/{second_user['uuid']}", json={"role": "manager"})
+    assert resp.status_code == HTTPStatus.OK
     # Saving the role the member already has changes nothing.
-    assert auth_client.patch(f"{base}/{second_user['uuid']}", json={"role": "manager"}).status_code == HTTPStatus.OK
-    assert auth_client.delete(f"{base}/{second_user['uuid']}").status_code == HTTPStatus.NO_CONTENT
+    resp = auth_client.patch(f"{base}/{second_user['uuid']}", json={"role": "manager"})
+    assert resp.status_code == HTTPStatus.OK
+    resp = auth_client.delete(f"{base}/{second_user['uuid']}")
+    assert resp.status_code == HTTPStatus.NO_CONTENT
     row = ("project", test_user["id"], "user", second_user["uuid"])
     p = f"[project:{project['uuid']}]"
     assert _rows(app) == [
@@ -221,15 +230,24 @@ def test_adding_a_manager_records_the_role(app, auth_client, test_user, project,
 
 def test_rejected_member_changes_write_nothing(app, client, auth_client, test_user, project, second_user):
     base = f"/projects/{project['uuid']}/users"
-    assert auth_client.post(base, json={"email": ""}).status_code == HTTPStatus.BAD_REQUEST
-    assert auth_client.post(base, json={"email": "x@example.com", "role": "owner"}).status_code == HTTPStatus.BAD_REQUEST
-    assert auth_client.post(base, json={"email": "nobody@example.com"}).status_code == HTTPStatus.NOT_FOUND
-    assert auth_client.post(base, json={"email": "testuser@example.com"}).status_code == HTTPStatus.CONFLICT
-    assert auth_client.delete(f"{base}/{test_user['uuid']}").status_code == HTTPStatus.CONFLICT
-    assert auth_client.patch(f"{base}/{test_user['uuid']}", json={"role": "user"}).status_code == HTTPStatus.CONFLICT
-    assert auth_client.patch(f"{base}/{second_user['uuid']}", json={"role": "user"}).status_code == HTTPStatus.NOT_FOUND
-    assert auth_client.patch(f"{base}/{second_user['uuid']}", json={"role": "boss"}).status_code == HTTPStatus.BAD_REQUEST
-    assert auth_client.delete(f"{base}/{second_user['uuid']}").status_code == HTTPStatus.NOT_FOUND
+    resp = auth_client.post(base, json={"email": ""})
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    resp = auth_client.post(base, json={"email": "x@example.com", "role": "owner"})
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    resp = auth_client.post(base, json={"email": "nobody@example.com"})
+    assert resp.status_code == HTTPStatus.NOT_FOUND
+    resp = auth_client.post(base, json={"email": "testuser@example.com"})
+    assert resp.status_code == HTTPStatus.CONFLICT
+    resp = auth_client.delete(f"{base}/{test_user['uuid']}")
+    assert resp.status_code == HTTPStatus.CONFLICT
+    resp = auth_client.patch(f"{base}/{test_user['uuid']}", json={"role": "user"})
+    assert resp.status_code == HTTPStatus.CONFLICT
+    resp = auth_client.patch(f"{base}/{second_user['uuid']}", json={"role": "user"})
+    assert resp.status_code == HTTPStatus.NOT_FOUND
+    resp = auth_client.patch(f"{base}/{second_user['uuid']}", json={"role": "boss"})
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    resp = auth_client.delete(f"{base}/{second_user['uuid']}")
+    assert resp.status_code == HTTPStatus.NOT_FOUND
     # A plain member may not add a manager or remove one.
     with app.app_context():
         third = Entity(entity_type="user", email="carl.third@example.com", name="Carl Third", active=True)
@@ -239,8 +257,10 @@ def test_rejected_member_changes_write_nothing(app, client, auth_client, test_us
     _member(app, project["id"], second_user["id"], role="manager")
     _member(app, project["id"], third_id, role="manager")
     _login_as(client, second_user["id"])
-    assert client.post(base, json={"email": "admin-x@example.com", "role": "manager"}).status_code == HTTPStatus.FORBIDDEN
-    assert client.delete(f"{base}/{third_uuid}").status_code == HTTPStatus.FORBIDDEN
+    resp = client.post(base, json={"email": "admin-x@example.com", "role": "manager"})
+    assert resp.status_code == HTTPStatus.FORBIDDEN
+    resp = client.delete(f"{base}/{third_uuid}")
+    assert resp.status_code == HTTPStatus.FORBIDDEN
     assert _rows(app) == []
 
 
@@ -256,10 +276,14 @@ def test_owner_transfer_writes_both_tokens(app, auth_client, test_user, project,
 
 def test_rejected_owner_transfers_write_nothing(app, auth_client, test_user, project, second_user):
     url = f"/projects/{project['uuid']}/owner"
-    assert auth_client.post(url, json={}).status_code == HTTPStatus.BAD_REQUEST
-    assert auth_client.post(url, json={"user_id": "nope"}).status_code == HTTPStatus.NOT_FOUND
-    assert auth_client.post(url, json={"user_id": second_user["uuid"]}).status_code == HTTPStatus.BAD_REQUEST
-    assert auth_client.post(url, json={"user_id": test_user["uuid"]}).status_code == HTTPStatus.CONFLICT
+    resp = auth_client.post(url, json={})
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    resp = auth_client.post(url, json={"user_id": "nope"})
+    assert resp.status_code == HTTPStatus.NOT_FOUND
+    resp = auth_client.post(url, json={"user_id": second_user["uuid"]})
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    resp = auth_client.post(url, json={"user_id": test_user["uuid"]})
+    assert resp.status_code == HTTPStatus.CONFLICT
     assert _rows(app) == []
 
 
@@ -272,13 +296,18 @@ def test_profile_key_create_revoke_rotate_and_ttl(app, auth_client, test_user):
     assert resp.status_code == HTTPStatus.CREATED
     kid = resp.get_json()["id"]
     created = _key(app, kid).expires_at
-    assert auth_client.post(f"/profile/keys/{kid}/rotate", json={"key": _raw_key()}).status_code == HTTPStatus.OK
-    assert auth_client.post(f"/profile/keys/{kid}/ttl", json={"ttl": 0}).status_code == HTTPStatus.OK
+    resp = auth_client.post(f"/profile/keys/{kid}/rotate", json={"key": _raw_key()})
+    assert resp.status_code == HTTPStatus.OK
+    resp = auth_client.post(f"/profile/keys/{kid}/ttl", json={"ttl": 0})
+    assert resp.status_code == HTTPStatus.OK
     # Setting "never" again changes nothing.
-    assert auth_client.post(f"/profile/keys/{kid}/ttl", json={"ttl": 0}).status_code == HTTPStatus.OK
-    assert auth_client.post(f"/profile/keys/{kid}/revoke").status_code == HTTPStatus.NO_CONTENT
+    resp = auth_client.post(f"/profile/keys/{kid}/ttl", json={"ttl": 0})
+    assert resp.status_code == HTTPStatus.OK
+    resp = auth_client.post(f"/profile/keys/{kid}/revoke")
+    assert resp.status_code == HTTPStatus.NO_CONTENT
     # A repeat revoke changes nothing.
-    assert auth_client.post(f"/profile/keys/{kid}/revoke").status_code == HTTPStatus.NO_CONTENT
+    resp = auth_client.post(f"/profile/keys/{kid}/revoke")
+    assert resp.status_code == HTTPStatus.NO_CONTENT
     revoked = _key(app, kid).revoked_at
     row = ("key", test_user["id"], "key", kid)
     assert _rows(app) == [
@@ -309,28 +338,38 @@ def test_admin_key_records_its_type(app, admin_client, admin_user):
 
 
 def test_rejected_key_changes_write_nothing(app, client, auth_client, test_user, second_user):
-    assert auth_client.post("/profile/keys", json={"name": "x", "key": "weak"}).status_code == HTTPStatus.BAD_REQUEST
-    assert auth_client.post("/profile/keys", json={"name": "x", "key": _raw_key(), "type": "admin"}).status_code \
-        == HTTPStatus.FORBIDDEN
+    resp = auth_client.post("/profile/keys", json={"name": "x", "key": "weak"})
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    resp = auth_client.post("/profile/keys", json={"name": "x", "key": _raw_key(), "type": "admin"})
+    assert resp.status_code == HTTPStatus.FORBIDDEN
     resp = auth_client.post("/profile/keys", json={"name": "x", "key": _raw_key()})
     kid = resp.get_json()["id"]
-    assert auth_client.post(f"/profile/keys/{kid}/rotate", json={"key": "weak"}).status_code == HTTPStatus.BAD_REQUEST
-    assert auth_client.post(f"/profile/keys/{kid}/ttl", json={}).status_code == HTTPStatus.BAD_REQUEST
+    resp = auth_client.post(f"/profile/keys/{kid}/rotate", json={"key": "weak"})
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    resp = auth_client.post(f"/profile/keys/{kid}/ttl", json={})
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
     _login_as(client, second_user["id"])
-    assert client.post(f"/profile/keys/{kid}/revoke").status_code == HTTPStatus.FORBIDDEN
-    assert client.post(f"/profile/keys/{kid}/rotate", json={"key": _raw_key()}).status_code == HTTPStatus.FORBIDDEN
-    assert client.post(f"/profile/keys/{kid}/ttl", json={"ttl": 0}).status_code == HTTPStatus.FORBIDDEN
+    resp = client.post(f"/profile/keys/{kid}/revoke")
+    assert resp.status_code == HTTPStatus.FORBIDDEN
+    resp = client.post(f"/profile/keys/{kid}/rotate", json={"key": _raw_key()})
+    assert resp.status_code == HTTPStatus.FORBIDDEN
+    resp = client.post(f"/profile/keys/{kid}/ttl", json={"ttl": 0})
+    assert resp.status_code == HTTPStatus.FORBIDDEN
     _login_as(client, test_user["id"])
-    assert client.post(f"/profile/keys/{kid}/revoke").status_code == HTTPStatus.NO_CONTENT
-    assert client.post(f"/profile/keys/{kid}/rotate", json={"key": _raw_key()}).status_code == HTTPStatus.CONFLICT
-    assert client.post(f"/profile/keys/{kid}/ttl", json={"ttl": 0}).status_code == HTTPStatus.CONFLICT
+    resp = client.post(f"/profile/keys/{kid}/revoke")
+    assert resp.status_code == HTTPStatus.NO_CONTENT
+    resp = client.post(f"/profile/keys/{kid}/rotate", json={"key": _raw_key()})
+    assert resp.status_code == HTTPStatus.CONFLICT
+    resp = client.post(f"/profile/keys/{kid}/ttl", json={"ttl": 0})
+    assert resp.status_code == HTTPStatus.CONFLICT
     assert [r[4].split(" ")[0] for r in _rows(app)] == ["created", "revoked_at:"]
 
 
 def test_a_rotation_that_loses_to_a_concurrent_revoke_writes_nothing(app, auth_client, test_user, monkeypatch):
     kid = auth_client.post("/profile/keys", json={"name": "x", "key": _raw_key()}).get_json()["id"]
     monkeypatch.setattr(profile_routes, "set_key_secret", lambda *a, **kw: False)
-    assert auth_client.post(f"/profile/keys/{kid}/rotate", json={"key": _raw_key()}).status_code == HTTPStatus.CONFLICT
+    resp = auth_client.post(f"/profile/keys/{kid}/rotate", json={"key": _raw_key()})
+    assert resp.status_code == HTTPStatus.CONFLICT
     assert [r[4].split(" ")[0] for r in _rows(app)] == ["created"]
 
 
@@ -340,7 +379,8 @@ def test_an_automatic_expiry_on_rotate_writes_nothing(app, auth_client, test_use
         db.session.execute(APIKey.__table__.update().where(APIKey.uuid == uuid.UUID(kid))
                            .values(expires_at=utcnow() - timedelta(minutes=1)))
         db.session.commit()
-    assert auth_client.post(f"/profile/keys/{kid}/rotate", json={"key": _raw_key()}).status_code == HTTPStatus.CONFLICT
+    resp = auth_client.post(f"/profile/keys/{kid}/rotate", json={"key": _raw_key()})
+    assert resp.status_code == HTTPStatus.CONFLICT
     assert [r[4].split(" ")[0] for r in _rows(app)] == ["created"]
 
 
@@ -349,11 +389,15 @@ def test_project_key_create_revoke_rotate_and_ttl(app, auth_client, test_user, p
     resp = auth_client.post(base, json={"name": f"Key of Test User {SECRET}", "key": _raw_key(), "ttl": 0})
     assert resp.status_code == HTTPStatus.CREATED
     kid = resp.get_json()["id"]
-    assert auth_client.post(f"{base}/{kid}/rotate", json={"key": _raw_key()}).status_code == HTTPStatus.OK
-    assert auth_client.post(f"{base}/{kid}/ttl", json={"ttl": 86400}).status_code == HTTPStatus.OK
+    resp = auth_client.post(f"{base}/{kid}/rotate", json={"key": _raw_key()})
+    assert resp.status_code == HTTPStatus.OK
+    resp = auth_client.post(f"{base}/{kid}/ttl", json={"ttl": 86400})
+    assert resp.status_code == HTTPStatus.OK
     expires = _key(app, kid).expires_at
-    assert auth_client.post(f"{base}/{kid}/revoke").status_code == HTTPStatus.NO_CONTENT
-    assert auth_client.post(f"{base}/{kid}/revoke").status_code == HTTPStatus.NO_CONTENT
+    resp = auth_client.post(f"{base}/{kid}/revoke")
+    assert resp.status_code == HTTPStatus.NO_CONTENT
+    resp = auth_client.post(f"{base}/{kid}/revoke")
+    assert resp.status_code == HTTPStatus.NO_CONTENT
     revoked = _key(app, kid).revoked_at
     row = ("key", test_user["id"], "key", kid)
     assert _rows(app) == [
@@ -366,20 +410,24 @@ def test_project_key_create_revoke_rotate_and_ttl(app, auth_client, test_user, p
 
 def test_rejected_project_key_changes_write_nothing(app, client, auth_client, test_user, project, second_user):
     base = f"/projects/{project['uuid']}/keys"
-    assert auth_client.post(base, json={"name": "x", "key": "weak"}).status_code == HTTPStatus.BAD_REQUEST
-    assert auth_client.post(base, json={"name": "x", "key": _raw_key(), "type": "admin"}).status_code \
-        == HTTPStatus.BAD_REQUEST
+    resp = auth_client.post(base, json={"name": "x", "key": "weak"})
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    resp = auth_client.post(base, json={"name": "x", "key": _raw_key(), "type": "admin"})
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
     kid = auth_client.post(base, json={"name": "x", "key": _raw_key()}).get_json()["id"]
     _member(app, project["id"], second_user["id"])
     _login_as(client, second_user["id"])
-    assert client.post(f"{base}/{kid}/revoke").status_code == HTTPStatus.NOT_FOUND
-    assert client.post(f"{base}/{kid}/rotate", json={"key": _raw_key()}).status_code == HTTPStatus.FORBIDDEN
-    assert client.post(f"{base}/{kid}/ttl", json={"ttl": 0}).status_code == HTTPStatus.FORBIDDEN
+    resp = client.post(f"{base}/{kid}/revoke")
+    assert resp.status_code == HTTPStatus.NOT_FOUND
+    resp = client.post(f"{base}/{kid}/rotate", json={"key": _raw_key()})
+    assert resp.status_code == HTTPStatus.FORBIDDEN
+    resp = client.post(f"{base}/{kid}/ttl", json={"ttl": 0})
+    assert resp.status_code == HTTPStatus.FORBIDDEN
     with app.app_context():
         other = make_project("Other")
         other_uuid = str(other.uuid)
-    assert client.post(f"/projects/{other_uuid}/keys", json={"name": "x", "key": _raw_key()}).status_code \
-        == HTTPStatus.FORBIDDEN
+    resp = client.post(f"/projects/{other_uuid}/keys", json={"name": "x", "key": _raw_key()})
+    assert resp.status_code == HTTPStatus.FORBIDDEN
     assert [r[4].split(" ")[0] for r in _rows(app)] == ["created"]
 
 
@@ -479,8 +527,10 @@ def _consent(app, entity_id, model_id):
 
 def test_user_consent_writes_one_row_and_a_repeat_writes_nothing(app, auth_client, test_user, test_model):
     _needs_ack(app, test_model["id"], early_access=True)
-    assert auth_client.post(f"/profile/consent/{test_model['model_name']}").status_code == HTTPStatus.OK
-    assert auth_client.post(f"/profile/consent/{test_model['model_name']}").status_code == HTTPStatus.OK
+    resp = auth_client.post(f"/profile/consent/{test_model['model_name']}")
+    assert resp.status_code == HTTPStatus.OK
+    resp = auth_client.post(f"/profile/consent/{test_model['model_name']}")
+    assert resp.status_code == HTTPStatus.OK
     consented, early = _consent(app, test_user["id"], test_model["id"])
     assert _rows(app) == [
         ("user", test_user["id"], "user", test_user["uuid"],
@@ -490,8 +540,10 @@ def test_user_consent_writes_one_row_and_a_repeat_writes_nothing(app, auth_clien
 
 
 def test_user_consent_to_a_model_without_requirements_writes_nothing(app, auth_client, test_model):
-    assert auth_client.post(f"/profile/consent/{test_model['model_name']}").status_code == HTTPStatus.BAD_REQUEST
-    assert auth_client.post("/profile/consent/no-such-model").status_code == HTTPStatus.NOT_FOUND
+    resp = auth_client.post(f"/profile/consent/{test_model['model_name']}")
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    resp = auth_client.post("/profile/consent/no-such-model")
+    assert resp.status_code == HTTPStatus.NOT_FOUND
     assert _rows(app) == []
 
 
@@ -500,8 +552,10 @@ def test_project_consent_names_the_manager_and_targets_the_project(app, client, 
     _needs_ack(app, test_model["id"])
     _login_as(client, second_user["id"])
     url = f"/projects/{project['uuid']}/consent/{test_model['model_name']}"
-    assert client.post(url).status_code == HTTPStatus.OK
-    assert client.post(url).status_code == HTTPStatus.OK
+    resp = client.post(url)
+    assert resp.status_code == HTTPStatus.OK
+    resp = client.post(url)
+    assert resp.status_code == HTTPStatus.OK
     consented, _ = _consent(app, project["id"], test_model["id"])
     assert _rows(app) == [
         ("project", second_user["id"], "project", project["uuid"],
@@ -519,9 +573,11 @@ def test_project_consent_by_a_plain_user_writes_nothing(app, client, project, se
 
 def test_a_new_requirement_on_an_old_consent_records_only_the_new_timestamp(app, auth_client, test_user, test_model):
     _needs_ack(app, test_model["id"])
-    assert auth_client.post(f"/profile/consent/{test_model['model_name']}").status_code == HTTPStatus.OK
+    resp = auth_client.post(f"/profile/consent/{test_model['model_name']}")
+    assert resp.status_code == HTTPStatus.OK
     _needs_ack(app, test_model["id"], early_access=True)
-    assert auth_client.post(f"/profile/consent/{test_model['model_name']}").status_code == HTTPStatus.OK
+    resp = auth_client.post(f"/profile/consent/{test_model['model_name']}")
+    assert resp.status_code == HTTPStatus.OK
     _, early = _consent(app, test_user["id"], test_model["id"])
     assert [r[4] for r in _rows(app)][1] == f"model test-model early_access_at: — → {early:%Y-%m-%dT%H:%M:%SZ} (web)"
 
@@ -663,17 +719,23 @@ def test_erasing_a_user_removes_their_key_and_consent_rows_and_ghosts_their_proj
     with client.session_transaction() as sess:
         sess.pop("admin_mode", None)
     own = client.post("/profile/keys", json={"name": "Bertha Second's key", "key": _raw_key()}).get_json()["id"]
-    assert client.post(f"/profile/keys/{own}/revoke").status_code == HTTPStatus.NO_CONTENT
-    assert client.post(f"/profile/consent/{test_model['model_name']}").status_code == HTTPStatus.OK
-    assert client.post(f"/projects/{puuid}/toggle").status_code == HTTPStatus.FORBIDDEN  # managers cannot
+    resp = client.post(f"/profile/keys/{own}/revoke")
+    assert resp.status_code == HTTPStatus.NO_CONTENT
+    resp = client.post(f"/profile/consent/{test_model['model_name']}")
+    assert resp.status_code == HTTPStatus.OK
+    resp = client.post(f"/projects/{puuid}/toggle")
+    assert resp.status_code == HTTPStatus.FORBIDDEN  # managers cannot
     pkey = client.post(f"/projects/{puuid}/keys", json={"name": "Bertha Second", "key": _raw_key(),
                                                          "ttl": 0}).get_json()["id"]
-    assert client.post(f"/projects/{puuid}/consent/{test_model['model_name']}").status_code == HTTPStatus.OK
+    resp = client.post(f"/projects/{puuid}/consent/{test_model['model_name']}")
+    assert resp.status_code == HTTPStatus.OK
     _login_as(client, admin_user["id"])
     with client.session_transaction() as sess:
         sess["admin_mode"] = True
-    assert client.post(f"/projects/{puuid}/owner", json={"user_id": second_user["uuid"]}).status_code == HTTPStatus.OK
-    assert client.post(f"/projects/{puuid}/owner", json={"user_id": admin_user["uuid"]}).status_code == HTTPStatus.OK
+    resp = client.post(f"/projects/{puuid}/owner", json={"user_id": second_user["uuid"]})
+    assert resp.status_code == HTTPStatus.OK
+    resp = client.post(f"/projects/{puuid}/owner", json={"user_id": admin_user["uuid"]})
+    assert resp.status_code == HTTPStatus.OK
     assert len(_rows(app)) == 8
     with app.app_context():
         erased = db.session.get(Entity, second_user["id"])
@@ -746,13 +808,15 @@ def test_concurrent_api_acks_record_a_new_requirement_once(app, client, test_use
 
 def test_concurrent_web_user_consents_record_once(app, auth_client, test_user, test_model, monkeypatch):
     _needs_ack(app, test_model["id"])
-    assert auth_client.post(f"/profile/consent/{test_model['model_name']}").status_code == HTTPStatus.OK
+    resp = auth_client.post(f"/profile/consent/{test_model['model_name']}")
+    assert resp.status_code == HTTPStatus.OK
     _needs_ack(app, test_model["id"], early_access=True)
     other = _client_as(app, test_user["id"])
     url = f"/profile/consent/{test_model['model_name']}"
     _after_first_call(monkeypatch, consent_service, "utcnow", lambda: other.post(url))
 
-    assert auth_client.post(url).status_code == HTTPStatus.OK
+    resp = auth_client.post(url)
+    assert resp.status_code == HTTPStatus.OK
 
     _, early = _consent(app, test_user["id"], test_model["id"])
     assert [r[4] for r in _rows(app)][1:] == [
@@ -768,7 +832,8 @@ def test_concurrent_project_consents_keep_the_first_manager(app, auth_client, te
     other = _client_as(app, second_user["id"])
     _after_first_call(monkeypatch, consent_service, "utcnow", lambda: other.post(url))
 
-    assert auth_client.post(url).status_code == HTTPStatus.OK
+    resp = auth_client.post(url)
+    assert resp.status_code == HTTPStatus.OK
 
     consented, early = _consent(app, project["id"], test_model["id"])
     assert _rows(app) == [
@@ -785,7 +850,8 @@ def test_overlapping_profile_revokes_record_once_and_keep_the_first(app, auth_cl
     _after_first_call(monkeypatch, profile_routes, "utcnow",
                       lambda: responses.append(other.post(f"/profile/keys/{kid}/revoke")))
 
-    assert auth_client.post(f"/profile/keys/{kid}/revoke").status_code == HTTPStatus.NO_CONTENT
+    resp = auth_client.post(f"/profile/keys/{kid}/revoke")
+    assert resp.status_code == HTTPStatus.NO_CONTENT
 
     assert [r.status_code for r in responses] == [HTTPStatus.NO_CONTENT]
     key = _key(app, kid)
@@ -852,7 +918,8 @@ def test_concurrent_ttl_resets_record_one_expiry_removal(app, auth_client, test_
     _after_first_call(monkeypatch, profile_routes, "_key_expiry_state",
                       lambda: responses.append(other.post(f"/profile/keys/{kid}/ttl", json={"ttl": 0})))
 
-    assert auth_client.post(f"/profile/keys/{kid}/ttl", json={"ttl": 0}).status_code == HTTPStatus.OK
+    resp = auth_client.post(f"/profile/keys/{kid}/ttl", json={"ttl": 0})
+    assert resp.status_code == HTTPStatus.OK
 
     assert [r.status_code for r in responses] == [HTTPStatus.OK]
     assert _key(app, kid).expires_at is None
@@ -865,7 +932,8 @@ def test_a_ttl_change_that_lands_first_is_the_old_value_of_the_next(app, auth_cl
     _after_first_call(monkeypatch, profile_routes, "_key_expiry_state",
                       lambda: other.post(f"/profile/keys/{kid}/ttl", json={"ttl": 86400}))
 
-    assert auth_client.post(f"/profile/keys/{kid}/ttl", json={"ttl": 3600}).status_code == HTTPStatus.OK
+    resp = auth_client.post(f"/profile/keys/{kid}/ttl", json={"ttl": 3600})
+    assert resp.status_code == HTTPStatus.OK
 
     rows = [r[4] for r in _rows(app)][1:]
     assert len(rows) == 2
@@ -880,7 +948,8 @@ def test_a_ttl_change_that_loses_to_a_concurrent_revoke_writes_nothing(app, auth
     _after_first_call(monkeypatch, profile_routes, "resolve_key_ttl",
                       lambda: other.post(f"/profile/keys/{kid}/revoke"))
 
-    assert auth_client.post(f"/profile/keys/{kid}/ttl", json={"ttl": 3600}).status_code == HTTPStatus.CONFLICT
+    resp = auth_client.post(f"/profile/keys/{kid}/ttl", json={"ttl": 3600})
+    assert resp.status_code == HTTPStatus.CONFLICT
 
     assert [r[4].split(":")[0] for r in _rows(app)] == ["created normal key for [user", "revoked_at"]
     assert _key(app, kid).expires_at is None
