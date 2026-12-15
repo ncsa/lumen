@@ -19,7 +19,6 @@ from lumen.models.entity import Entity
 from lumen.models.entity_balance import EntityBalance
 from lumen.models.entity_limit import EntityLimit
 from lumen.models.entity_manager import get_managed_projects
-from lumen.models.entity_model_consent import EntityModelConsent
 from lumen.models.entity_stat import EntityStat
 from lumen.models.group import Group
 from lumen.models.group_member import GroupMember
@@ -29,7 +28,8 @@ from lumen.models.model_config import ModelConfig
 from lumen.models.model_endpoint import ModelEndpoint
 from lumen.models.model_stat import ModelStat
 from lumen.models.request_log import RequestLog
-from lumen.services.audit import consent_changes, format_changes, key_created_message, record_audit
+from lumen.services.audit import format_changes, key_created_message, record_audit
+from lumen.services.consent import fill_consent
 from lumen.services.crypto import hash_api_key
 from lumen.services.key_expiry import key_expires_at, key_ttl_choices, resolve_key_ttl, revoke_if_expired
 from lumen.services.llm import bulk_model_access_info, get_model_access_status, get_pool_limit, model_notices
@@ -568,6 +568,13 @@ def rotate_key_secret(api_key: APIKey):
     return jsonify({"id": str(api_key.uuid), "name": api_key.name, "key": key}), HTTPStatus.OK
 
 
+def _key_expiry_state(api_key_id: int):
+    """The key's ``(revoked_at, expires_at)`` as committed now, for set_key_ttl's compare-and-set."""
+    return db.session.execute(
+        select(APIKey.revoked_at, APIKey.expires_at).where(APIKey.id == api_key_id)
+    ).one()
+
+
 def set_key_ttl(api_key: APIKey):
     """Set api_key's expiry to now + the request's ``ttl`` (seconds; 0 = never). Commits.
 
@@ -588,18 +595,26 @@ def set_key_ttl(api_key: APIKey):
     except ValueError as e:
         return jsonify({"error": str(e)}), HTTPStatus.BAD_REQUEST
 
-    old_expires_at = api_key.expires_at
-    # Guarded on revoked_at, so a concurrent revoke or the expirer wins.
-    updated = db.session.execute(
-        update(APIKey)
-        .where(APIKey.id == api_key.id, APIKey.revoked_at.is_(None))
-        .values(expires_at=expires_at)
-    ).rowcount
-    changes = format_changes({"expires_at": (old_expires_at, expires_at)})
-    if updated and changes:
-        record_audit("key", changes, target=api_key)
+    # Compare-and-set on the expiry this request read, guarded on revoked_at so a
+    # concurrent revoke or the expirer wins. A concurrent TTL change that commits
+    # first makes the update match nothing; read again and retry from its value, so
+    # the audit row's old value is the one actually replaced, and a second identical
+    # reset records nothing. Each retry follows another writer's commit, so it ends.
+    while True:
+        current = _key_expiry_state(api_key.id)
+        if current.revoked_at is not None or current.expires_at == expires_at:
+            break
+        same_expiry = (APIKey.expires_at.is_(None) if current.expires_at is None
+                       else APIKey.expires_at == current.expires_at)
+        if db.session.execute(
+            update(APIKey)
+            .where(APIKey.id == api_key.id, APIKey.revoked_at.is_(None), same_expiry)
+            .values(expires_at=expires_at)
+        ).rowcount:
+            record_audit("key", format_changes({"expires_at": (current.expires_at, expires_at)}), target=api_key)
+            break
     db.session.commit()
-    if not updated:
+    if current.revoked_at is not None:
         return jsonify({"error": "Key is revoked"}), HTTPStatus.CONFLICT
     expires = expires_at.strftime("%Y-%m-%dT%H:%M:%SZ") if expires_at else None
     return jsonify({"id": str(api_key.uuid), "name": api_key.name, "expires_at": expires}), HTTPStatus.OK
@@ -655,10 +670,7 @@ def revoke_key(kid):
     if api_key.entity_id != entity_id:
         return jsonify({"error": "Forbidden"}), HTTPStatus.FORBIDDEN
 
-    if api_key.revoked_at is None:
-        api_key.revoked_at = utcnow()
-        api_key.revoked_by_entity_id = entity_id
-        record_audit("key", format_changes({"revoked_at": (None, api_key.revoked_at)}), target=api_key)
+    revoke_key_once(api_key, entity_id)
     db.session.commit()
     return "", HTTPStatus.NO_CONTENT
 
@@ -685,6 +697,24 @@ def edit_key_ttl(kid):
         return jsonify({"error": "Forbidden"}), HTTPStatus.FORBIDDEN
 
     return set_key_ttl(api_key)
+
+
+def revoke_key_once(api_key: APIKey, revoked_by_id: int) -> bool:
+    """Revoke ``api_key`` now unless it is already revoked, and record it. Does not commit.
+
+    Guarded on revoked_at in SQL, so of two concurrent revokes only the first writes,
+    keeps its time and revoker, and gets the audit row. Returns True when this call
+    revoked the key.
+    """
+    now = utcnow()
+    revoked = db.session.execute(
+        update(APIKey)
+        .where(APIKey.id == api_key.id, APIKey.revoked_at.is_(None))
+        .values(revoked_at=now, revoked_by_entity_id=revoked_by_id)
+    ).rowcount
+    if revoked:
+        record_audit("key", format_changes({"revoked_at": (None, now)}), target=api_key)
+    return bool(revoked)
 
 
 def _purge_conversations(entity_id: int) -> int:
@@ -749,21 +779,10 @@ def user_consent(model_name):
     if access_status != "needs_ack":
         return jsonify({"error": "Model does not require acknowledgement for this user"}), HTTPStatus.BAD_REQUEST
 
-    row = db.session.execute(
-        select(EntityModelConsent).filter_by(entity_id=entity_id, model_config_id=config.id)
-    ).scalar_one_or_none()
-    if row is None:
-        row = EntityModelConsent(entity_id=entity_id, model_config_id=config.id)
-        db.session.add(row)
-    before = (row.consented_at, row.early_access_at)
-    now = utcnow()
-    if config.needs_ack and row.consented_at is None:
-        row.consented_at = now
-    if config.early_access and row.early_access_at is None:
-        row.early_access_at = now
-    changes = consent_changes(before, row)
+    # Each missing timestamp is set by one transaction only, so a concurrent repeat records nothing.
+    _, changes = fill_consent(entity_id, config)
     if changes:
-        record_audit("user", f"model {config.model_name} {changes} (web)", target=g.entity)
+        record_audit("user", f"model {config.model_name} {format_changes(changes)} (web)", target=g.entity)
     db.session.commit()
 
     return jsonify({"ok": True}), HTTPStatus.OK

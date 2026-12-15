@@ -12,6 +12,7 @@ from lumen.blueprints.profile.routes import (
     _get_profile_data,
     _new_key_fields,
     _requested_key_expiry,
+    revoke_key_once,
     rotate_key_secret,
     set_key_ttl,
 )
@@ -28,12 +29,10 @@ from lumen.models.entity_manager import (
     get_project_role,
     is_project_owner,
 )
-from lumen.models.entity_model_consent import EntityModelConsent
 from lumen.models.entity_stat import EntityStat
 from lumen.models.lookups import entity_by_uuid_or_404, key_by_uuid_or_404
 from lumen.models.model_config import ModelConfig
 from lumen.services.audit import (
-    consent_changes,
     format_changes,
     join_changes,
     key_created_message,
@@ -42,9 +41,9 @@ from lumen.services.audit import (
     text_change,
     user_ref,
 )
+from lumen.services.consent import fill_consent
 from lumen.services.key_expiry import key_ttl_choices
 from lumen.services.llm import entity_has_unlimited_pool, get_model_access_status
-from lumen.timeutils import utcnow
 
 projects_bp = Blueprint("projects", __name__)
 
@@ -436,10 +435,14 @@ def toggle_project(sid):
     project = _project_or_404(sid)
     sid = project.id
     _require_project_admin(entity_id, sid)
-    project.active = not project.active
-    record_audit("project", format_changes({"active": (not project.active, project.active)}), target=project)
+    # Flipped in SQL and the new value read back in the same statement, so two
+    # concurrent toggles apply (and record) opposite transitions.
+    active = db.session.execute(
+        update(Entity).where(Entity.id == sid).values(active=~Entity.active).returning(Entity.active)
+    ).scalar_one()
+    record_audit("project", format_changes({"active": (not active, active)}), target=project)
     db.session.commit()
-    return jsonify({"active": project.active})
+    return jsonify({"active": active})
 
 
 @projects_bp.route("/projects", methods=["POST"])
@@ -826,10 +829,7 @@ def revoke_project_key(sid, kid):
     if _is_plain_user(entity_id, sid) and api_key.created_by_entity_id != entity_id:
         return jsonify({"error": "Not found"}), HTTPStatus.NOT_FOUND
 
-    if api_key.revoked_at is None:
-        api_key.revoked_at = utcnow()
-        api_key.revoked_by_entity_id = entity_id
-        record_audit("key", format_changes({"revoked_at": (None, api_key.revoked_at)}), target=api_key)
+    revoke_key_once(api_key, entity_id)
     db.session.commit()
     return "", HTTPStatus.NO_CONTENT
 
@@ -885,21 +885,10 @@ def project_consent(sid, model_name):
     if access_status != "needs_ack":
         return jsonify({"error": "Model does not require acknowledgement for this project"}), HTTPStatus.BAD_REQUEST
 
-    row = db.session.execute(
-        select(EntityModelConsent).filter_by(entity_id=sid, model_config_id=config.id)
-    ).scalar_one_or_none()
-    if row is None:
-        row = EntityModelConsent(entity_id=sid, model_config_id=config.id)
-        db.session.add(row)
-    before = (row.consented_at, row.early_access_at)
-    now = utcnow()
-    if config.needs_ack and row.consented_at is None:
-        row.consented_at = now
-    if config.early_access and row.early_access_at is None:
-        row.early_access_at = now
-    changes = consent_changes(before, row)
+    # Each missing timestamp is set by one transaction only, so a concurrent repeat records nothing.
+    _, changes = fill_consent(sid, config)
     if changes:
-        record_audit("project", f"model {config.model_name} {changes} (web)", target=project)
+        record_audit("project", f"model {config.model_name} {format_changes(changes)} (web)", target=project)
     db.session.commit()
 
     return jsonify({"ok": True}), HTTPStatus.OK

@@ -745,9 +745,13 @@ def _mint(req: AuthRequest, polled_at=None):
                      actor=approver, target=api_key)
     # Manual duplicates with the same name are revoked, leaving one active key.
     for stale in duplicates:
-        stale.revoked_at = utcnow()
-        stale.revoked_by_entity_id = req.entity_id
-        record_audit("key", format_changes({"revoked_at": (None, stale.revoked_at)}), actor=approver, target=stale)
+        # Guarded on revoked_at: a key revoked concurrently keeps its revoker, time and audit row.
+        now = utcnow()
+        if db.session.execute(
+            update(APIKey).where(APIKey.id == stale.id, APIKey.revoked_at.is_(None))
+            .values(revoked_at=now, revoked_by_entity_id=req.entity_id)
+        ).rowcount:
+            record_audit("key", format_changes({"revoked_at": (None, now)}), actor=approver, target=stale)
     approver_email = approver.email if approver is not None else None
     db.session.commit()
     # approved_by tells the CLI whose account approved, closing the "someone
