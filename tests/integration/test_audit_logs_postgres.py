@@ -1,8 +1,8 @@
 """``audit_logs`` as the migration chain builds it.
 
 The SQLite suite builds the schema with ``create_all`` and never runs Alembic,
-so the column types and comments, the category check, the indexes and the
-actor FK's ``ON DELETE SET NULL`` are only provable here.
+so the column types and comments, the category and target-type checks, the
+indexes and the actor FK's ``ON DELETE RESTRICT`` are only provable here.
 """
 import pytest
 from sqlalchemy import text
@@ -21,6 +21,8 @@ _COLUMNS = {
     "created_at": ("timestamp without time zone", True),
     "actor_entity_id": ("integer", False),
     "category": ("character varying(32)", True),
+    "target_type": ("character varying(16)", False),
+    "target_ref": ("character varying(128)", False),
     "message": ("text", True),
 }
 
@@ -58,12 +60,13 @@ def test_upgrade_creates_audit_logs_and_downgrade_drops_it(pg_migrated_isolated)
             == AuditLog.__table__.comment
         indexes = set(conn.execute(text(
             "SELECT indexname FROM pg_indexes WHERE tablename = 'audit_logs'")).scalars())
-        assert {"ix_audit_logs_created_at", "ix_audit_logs_actor_entity_id_created_at"} <= indexes
+        assert {"ix_audit_logs_created_at", "ix_audit_logs_actor_entity_id_created_at",
+                "ix_audit_logs_target_type_target_ref_created_at"} <= indexes
         fk = conn.execute(text("""
             SELECT con.confdeltype, con.confrelid::regclass::text FROM pg_constraint con
             WHERE con.contype = 'f' AND con.conrelid = 'audit_logs'::regclass
         """)).one()
-        assert tuple(fk) == ("n", "entities")
+        assert tuple(fk) == ("r", "entities")
     with engine.begin() as conn:
         actor = conn.execute(text(
             "INSERT INTO entities (entity_type, email, name, initials, active, uuid)"
@@ -71,17 +74,22 @@ def test_upgrade_creates_audit_logs_and_downgrade_drops_it(pg_migrated_isolated)
             " RETURNING id"
         )).scalar_one()
         conn.execute(text(
-            "INSERT INTO audit_logs (created_at, actor_entity_id, category, message)"
-            " VALUES (now() AT TIME ZONE 'utc', :a, 'user', 'joined')"
+            "INSERT INTO audit_logs (created_at, actor_entity_id, category, target_type, target_ref, message)"
+            " VALUES (now() AT TIME ZONE 'utc', :a, 'user', 'user', 'some-uuid', 'joined')"
         ), {"a": actor})
-        conn.execute(text("DELETE FROM entities WHERE id = :a"), {"a": actor})
-        assert conn.execute(text("SELECT actor_entity_id FROM audit_logs")).scalar_one() is None
-    with pytest.raises(IntegrityError, match="ck_audit_logs_category"):
+    # RESTRICT: a user who still has audit rows cannot be deleted.
+    with pytest.raises(IntegrityError, match="audit_logs"):
         with engine.begin() as conn:
-            conn.execute(text(
-                "INSERT INTO audit_logs (created_at, category, message)"
-                " VALUES (now() AT TIME ZONE 'utc', 'nonsense', 'x')"
-            ))
+            conn.execute(text("DELETE FROM entities WHERE id = :a"), {"a": actor})
+    for column, value, check in [("category", "'nonsense'", "ck_audit_logs_category"),
+                                 ("target_type", "'nonsense'", "ck_audit_logs_target_type")]:
+        values = {"category": "'user'", "target_type": "NULL", column: value}
+        with pytest.raises(IntegrityError, match=check):
+            with engine.begin() as conn:
+                conn.execute(text(
+                    "INSERT INTO audit_logs (created_at, category, target_type, message)"
+                    f" VALUES (now() AT TIME ZONE 'utc', {values['category']}, {values['target_type']}, 'x')"
+                ))
     engine.dispose()
 
     migrate_db(url, "downgrade", _BEFORE)

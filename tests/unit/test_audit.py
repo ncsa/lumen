@@ -1,14 +1,29 @@
-"""record_audit and the ref helpers in lumen/services/audit.py, and the audit_logs model."""
+"""record_audit, the ref helpers and format_changes in lumen/services/audit.py, and the audit_logs model."""
+from datetime import date, datetime
+from decimal import Decimal
+
 import pytest
 from flask import g
 from sqlalchemy.exc import IntegrityError
 
 from lumen.extensions import db
+from lumen.models.api_key import APIKey
 from lumen.models.audit_log import AuditLog
 from lumen.models.entity import Entity
 from lumen.models.group import Group
-from lumen.services.audit import group_ref, project_ref, record_audit, user_ref
-from tests.conftest import assert_audit_names_no_one, audit_rows, make_project
+from lumen.models.model_config import ModelConfig
+from lumen.services.audit import (
+    ERASED_USER_TOKEN,
+    MAX_VALUE_LENGTH,
+    SECRET_PATHS,
+    format_changes,
+    group_ref,
+    project_ref,
+    record_audit,
+    user_ref,
+)
+from lumen.services.config_watcher import SENSITIVE_KEYS
+from tests.conftest import assert_audit_free_of, audit_rows, make_project
 
 
 def _user(name="Audrey Auditor", email="audrey.auditor@example.com"):
@@ -18,6 +33,10 @@ def _user(name="Audrey Auditor", email="audrey.auditor@example.com"):
     return user
 
 
+# --------------------------------------------------------------------------- #
+# record_audit                                                                 #
+# --------------------------------------------------------------------------- #
+
 def test_actor_defaults_to_the_session_user(app):
     with app.app_context():
         user = _user()
@@ -25,7 +44,7 @@ def test_actor_defaults_to_the_session_user(app):
             g.entity = user
             record_audit("user", "did a thing")
         db.session.commit()
-        assert audit_rows() == [("user", user.id, "did a thing")]
+        assert audit_rows() == [("user", user.id, None, None, "did a thing")]
 
 
 def test_actor_is_none_in_a_request_without_a_user(app):
@@ -34,14 +53,14 @@ def test_actor_is_none_in_a_request_without_a_user(app):
             g.entity = None
             record_audit("config", "anonymous")
         db.session.commit()
-        assert audit_rows() == [("config", None, "anonymous")]
+        assert audit_rows() == [("config", None, None, None, "anonymous")]
 
 
 def test_actor_is_none_outside_a_request(app):
     with app.app_context():
         record_audit("model", "system change")
         db.session.commit()
-        assert audit_rows() == [("model", None, "system change")]
+        assert audit_rows() == [("model", None, None, None, "system change")]
 
 
 def test_explicit_actor_wins_over_the_session_user(app):
@@ -52,7 +71,7 @@ def test_explicit_actor_wins_over_the_session_user(app):
             g.entity = session_user
             record_audit("key", "made by other", actor=other)
         db.session.commit()
-        assert audit_rows() == [("key", other.id, "made by other")]
+        assert audit_rows() == [("key", other.id, None, None, "made by other")]
 
 
 def test_record_audit_never_commits_and_a_rollback_writes_nothing(app):
@@ -62,7 +81,35 @@ def test_record_audit_never_commits_and_a_rollback_writes_nothing(app):
         assert audit_rows() == []
 
 
-def test_created_at_is_set(app):
+def test_target_is_derived_for_each_kind(app):
+    with app.app_context():
+        user = _user()
+        project = make_project("Ledger Lab")
+        group = Group(name="Auditors", active=True)
+        model = ModelConfig(model_name="audit-model", input_cost_per_million=1, output_cost_per_million=1)
+        key = APIKey(entity_id=user.id, name="k", key_hash="0" * 64)
+        db.session.add_all([group, model, key])
+        db.session.commit()
+        for target in (user, project, group, key, model, ("config", "rate_limiting.chat")):
+            record_audit("config", "x", target=target)
+        db.session.commit()
+        assert [(row[2], row[3]) for row in audit_rows()] == [
+            ("user", str(user.uuid)),
+            ("project", str(project.uuid)),
+            ("group", str(group.uuid)),
+            ("key", str(key.uuid)),
+            ("model", "audit-model"),
+            ("config", "rate_limiting.chat"),
+        ]
+
+
+@pytest.mark.parametrize("target", ["a string", ("model", "m1"), 42])
+def test_an_unknown_target_is_refused(app, target):
+    with app.app_context(), pytest.raises(TypeError, match="not an audit target"):
+        record_audit("config", "x", target=target)
+
+
+def test_created_at_is_naive_utc(app):
     with app.app_context():
         record_audit("user", "timed")
         db.session.commit()
@@ -71,13 +118,18 @@ def test_created_at_is_set(app):
         assert row.created_at.tzinfo is None
 
 
-def test_unknown_category_is_refused(app):
+@pytest.mark.parametrize("fields", [{"category": "nonsense"}, {"category": "user", "target_type": "nonsense"}])
+def test_unknown_category_or_target_type_is_refused(app, fields):
     with app.app_context():
-        record_audit("nonsense", "bad category")
+        db.session.add(AuditLog(message="bad", **fields))
         with pytest.raises(IntegrityError):
             db.session.commit()
         db.session.rollback()
 
+
+# --------------------------------------------------------------------------- #
+# Refs and the no-personal-data helper                                         #
+# --------------------------------------------------------------------------- #
 
 def test_refs(app):
     with app.app_context():
@@ -87,23 +139,85 @@ def test_refs(app):
         db.session.commit()
         project = make_project("Ledger Lab")
         assert user_ref(user) == f"[user:{user.uuid}]"
-        assert group_ref(group) == f"Auditors [group:{group.uuid}]"
-        assert project_ref(project) == f"Ledger Lab [project:{project.uuid}]"
+        assert group_ref(group) == f"[group:{group.uuid}]"
+        assert project_ref(project) == f"[project:{project.uuid}]"
+        assert ERASED_USER_TOKEN == "[user:erased]"
 
 
-def test_user_ref_keeps_name_and_email_out_of_messages(app):
+def test_user_ref_keeps_name_and_email_out_of_rows(app):
     with app.app_context():
         user = _user()
-        record_audit("user", f"{user_ref(user)} joined", actor=user)
+        record_audit("group", f"added {user_ref(user)}", actor=user, target=user)
         db.session.commit()
-        assert_audit_names_no_one(user)
+        assert_audit_free_of(user, "s3cret-value")
 
 
-def test_no_pii_assertion_catches_a_name(app):
+@pytest.mark.parametrize("leak", ["Audrey Auditor joined", "audrey.auditor@example.com joined", "key s3cret-value"])
+def test_free_of_helper_catches_a_name_an_email_or_a_secret(app, leak):
     """The shared assertion later sub-issues rely on actually fails on a leak."""
     with app.app_context():
         user = _user()
-        record_audit("user", f"{user.name} joined", actor=user)
+        record_audit("user", leak, actor=user)
         db.session.commit()
-        with pytest.raises(AssertionError, match="names"):
-            assert_audit_names_no_one(user)
+        with pytest.raises(AssertionError, match="audit row holds"):
+            assert_audit_free_of(user, "s3cret-value")
+
+
+# --------------------------------------------------------------------------- #
+# format_changes                                                               #
+# --------------------------------------------------------------------------- #
+
+def test_format_changes_lists_only_changed_fields():
+    assert format_changes({"name": ("staff", "staff-2"), "active": (True, True), "max": (100, 200)}) \
+        == "name: staff → staff-2; max: 100 → 200"
+
+
+def test_format_changes_is_empty_when_nothing_changed():
+    assert format_changes({}) == ""
+    assert format_changes({"name": ("a", "a"), "active": (False, False)}) == ""
+
+
+def test_format_changes_renders_values(app):
+    with app.app_context():
+        user = _user()
+        project = make_project("Ledger Lab")
+        group = Group(name="Auditors", active=True)
+        db.session.add(group)
+        db.session.commit()
+        assert format_changes({
+            "owner": (None, user),
+            "project": (project, None),
+            "group": (None, group),
+            "active": (True, False),
+            "expires_at": (datetime(2027, 1, 1, 12, 30), None),
+            "day": (None, date(2026, 12, 14)),
+            "groups": ([], ["a", "b"]),
+            "coins": (Decimal("12.5"), 50),
+        }) == (
+            f"owner: — → {user_ref(user)}; project: {project_ref(project)} → —; group: — → {group_ref(group)}; "
+            "active: on → off; expires_at: 2027-01-01T12:30:00Z → —; day: — → 2026-12-14; "
+            "groups: — → a, b; coins: 12.5 → 50"
+        )
+        assert user.name not in format_changes({"owner": (None, user)})
+
+
+@pytest.mark.parametrize("field", [
+    "api_key", "models.m1.endpoints.api_key", "client_secret", "oauth2.client_secret",
+    "app.secret_key", "app.database.url", "api.monitoring.token", "rate_limiting.storage_url",
+])
+def test_format_changes_masks_secrets(field):
+    text = format_changes({field: ("old-s3cret", "new-s3cret")})
+    assert text == f"{field}: (changed)"
+    assert format_changes({field: ("same-s3cret", "same-s3cret")}) == ""
+
+
+def test_secret_paths_cover_every_masked_config_path():
+    assert {".".join(path) for path in SENSITIVE_KEYS} <= SECRET_PATHS
+
+
+def test_format_changes_truncates_long_values():
+    text = format_changes({"note": ("x" * 500, "short")})
+    old = text.removeprefix("note: ").split(" → ")[0]
+    assert len(old) == MAX_VALUE_LENGTH
+    assert old.endswith("…")
+    assert text.endswith(" → short")

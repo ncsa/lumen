@@ -9,7 +9,7 @@ never appears next to real users.
 
 import secrets
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from lumen.extensions import db
@@ -27,6 +27,7 @@ from lumen.models.group import Group
 from lumen.models.group_member import GroupMember
 from lumen.models.message import Message
 from lumen.models.model_stat import ModelStat
+from lumen.services.audit import ERASED_USER_TOKEN, user_ref
 from lumen.timeutils import utcnow
 
 GHOST_NAME = "Erased user"
@@ -150,17 +151,59 @@ def _ghost_keys(user_id, ghost_id):
     return len(keys)
 
 
-def move_audit_actor(user_id, ghost_id):
-    """Move the audit rows the user made to the ghost, so they read "Erased user".
+def own_key_refs(user_id):
+    """The uuids (as strings) of the user's own API keys; collect them before _ghost_keys moves the keys."""
+    return [str(k) for k in db.session.execute(select(APIKey.uuid).where(APIKey.entity_id == user_id)).scalars()]
 
-    Left to ON DELETE SET NULL they would read as made by the system instead.
-    The messages themselves name users only by UUID, so nothing in them is
-    rewritten. Returns the number of rows moved. Does not commit.
+
+def erase_audit_trail(user, ghost_id, key_refs):
+    """Remove every trace of ``user`` from audit_logs, leaving only "a user was erased".
+
+    The one exception to audit_logs being append-only (a guard test allows it only in
+    this file). In order:
+
+    1. Delete the rows about the user: target user U, or target one of U's own keys
+       (their key rows hold key names the user typed).
+    2. Move the remaining rows the user made (on someone else's project, group, model or
+       config) to the ghost, so that object's history survives with "Erased user" as
+       actor. The ghost is shared, so its rows cannot be grouped back to one person.
+    3. Replace the user's token in the remaining messages with ERASED_USER_TOKEN, the
+       same for every erased user.
+    4. Append one row, "a user was erased", with no actor and no target ref.
+
+    ``key_refs`` are the user's own keys, from own_key_refs. Returns
+    ``(rows deleted, rows moved to the ghost, messages scrubbed)``. Does not commit.
     """
-    return db.session.execute(
-        update(AuditLog).where(AuditLog.actor_entity_id == user_id).values(actor_entity_id=ghost_id)
-        .execution_options(synchronize_session=False)
-    ).rowcount
+    token = user_ref(user)
+    about_user = (AuditLog.target_type == "user") & (AuditLog.target_ref == str(user.uuid))
+    if key_refs:
+        about_user = about_user | ((AuditLog.target_type == "key") & AuditLog.target_ref.in_(key_refs))
+    deleted = db.session.execute(
+        delete(AuditLog).where(about_user).execution_options(synchronize_session=False)).rowcount
+    moved = db.session.execute(
+        update(AuditLog).where(AuditLog.actor_entity_id == user.id).values(actor_entity_id=ghost_id)
+        .execution_options(synchronize_session=False)).rowcount
+    scrubbed = db.session.execute(
+        update(AuditLog).where(AuditLog.message.contains(token, autoescape=True))
+        .values(message=func.replace(AuditLog.message, token, ERASED_USER_TOKEN))
+        .execution_options(synchronize_session=False)).rowcount
+    db.session.add(AuditLog(category="user", actor_entity_id=None, target_type="user", target_ref=None,
+                            message="a user was erased"))
+    db.session.flush()
+    return deleted, moved, scrubbed
+
+
+def audit_leftovers(user_id, user_uuid, key_refs):
+    """Audit rows that still point at the erased user: as actor, as target, or in a message.
+
+    ``key_refs`` are the uuids of the user's own keys, collected before erasure.
+    """
+    refs = [str(user_uuid), *key_refs]
+    return db.session.scalar(select(func.count()).select_from(AuditLog).where(
+        (AuditLog.actor_entity_id == user_id)
+        | AuditLog.target_ref.in_(refs)
+        | AuditLog.message.contains(str(user_uuid), autoescape=True)
+    ))
 
 
 def groups_losing_owner(user_id):

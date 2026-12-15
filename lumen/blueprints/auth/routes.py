@@ -13,7 +13,7 @@ from lumen.models.entity import Entity
 from lumen.models.entity_balance import EntityBalance
 from lumen.models.group import Group
 from lumen.models.group_member import GroupMember
-from lumen.services.audit import group_ref, record_audit, user_ref
+from lumen.services.audit import group_ref, record_audit
 from lumen.services.llm import get_pool_limit
 from lumen.timeutils import utcnow
 
@@ -79,12 +79,13 @@ def _group_ids_from_rules(userinfo: dict) -> set:
 def _reconcile_group_memberships(entity: Entity, desired_ids: set) -> None:
     """Add missing and remove stale config_managed group memberships for entity.
 
-    Each change gets a ``group`` audit row with the user as actor: their login made it.
+    Each change gets a ``group`` audit row targeting the user, with the user as actor:
+    their login made it.
     """
     existing_members = db.session.execute(select(GroupMember).filter_by(entity_id=entity.id)).scalars().all()
     existing_by_group = {m.group_id: m for m in existing_members}
-    removed = [group_id for group_id, member in existing_by_group.items()
-               if member.config_managed and group_id not in desired_ids]
+    removed = sorted(group_id for group_id, member in existing_by_group.items()
+                     if member.config_managed and group_id not in desired_ids)
     added = sorted(group_id for group_id in desired_ids if group_id not in existing_by_group)
     if not removed and not added:
         return
@@ -92,12 +93,12 @@ def _reconcile_group_memberships(entity: Entity, desired_ids: set) -> None:
         select(Group).where(Group.id.in_(removed + added))).scalars()}
     for group_id in removed:
         db.session.delete(existing_by_group[group_id])
-        record_audit("group", f"{user_ref(entity)} removed from {group_ref(groups[group_id])} (auto-join)",
-                     actor=entity)
+        record_audit("group", f"removed from {group_ref(groups[group_id])} (auto-join)",
+                     actor=entity, target=entity)
     for group_id in added:
         db.session.add(GroupMember(group_id=group_id, entity_id=entity.id, config_managed=True))
-        record_audit("group", f"{user_ref(entity)} added to {group_ref(groups[group_id])} (auto-join)",
-                     actor=entity)
+        record_audit("group", f"added to {group_ref(groups[group_id])} (auto-join)",
+                     actor=entity, target=entity)
 
 
 def sync_auto_memberships(entity: Entity, userinfo=None, extra_groups=None):
@@ -196,7 +197,7 @@ def devlogin():
         )
         db.session.add(entity)
         db.session.flush()
-        record_audit("user", f"{user_ref(entity)} joined", actor=entity)
+        record_audit("user", "joined", actor=entity, target=entity)
 
     sync_auto_memberships(entity, extra_groups=dev_groups)
     db.session.commit()
@@ -235,7 +236,7 @@ def callback():
         )
         db.session.add(entity)
         db.session.flush()
-        record_audit("user", f"{user_ref(entity)} joined", actor=entity)
+        record_audit("user", "joined", actor=entity, target=entity)
     elif not entity.active:
         return "Account disabled.", HTTPStatus.FORBIDDEN
     else:

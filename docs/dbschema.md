@@ -50,6 +50,8 @@ erDiagram
         datetime created_at
         int actor_entity_id FK
         string category
+        string target_type
+        string target_ref
         text message
     }
 
@@ -839,22 +841,25 @@ Append-only log of every proxied request. On PostgreSQL this table is converted 
 
 ## audit_logs
 
-Append-only log of every change to Lumen's configuration (users, groups, projects, keys, coins, models, `config.yaml`) and of users' chat deletions: who made it, when, a category and a message. Rows are written by `record_audit` in `lumen/services/audit.py`, in the same transaction as the change they record, so a rolled-back change leaves no row. Rows are never updated or deleted, except that `flask erase-entity` moves an erased user's rows to the ghost.
+Append-only log of every change to Lumen's configuration (users, groups, projects, keys, coins, models, consent, `config.yaml`) and of users' chat deletions: who made it, what it affected, when, a category and a message with the old and new values. Rows are written by `record_audit` in `lumen/services/audit.py`, in the same transaction as the change they record, so a rolled-back change leaves no row.
 
 | Column | Type | Nullable | Description |
 |--------|------|----------|-------------|
 | `id` | Integer | NO | Primary key |
 | `created_at` | DateTime | NO | UTC timestamp when the change was made |
-| `actor_entity_id` | Integer (FK → entities) | YES | Entity that made the change; NULL when the system made it (startup, config watcher, background jobs, CLI). `SET NULL` on delete |
+| `actor_entity_id` | Integer (FK → entities) | YES | Entity that made the change; NULL when the system made it (startup, config watcher, background jobs, CLI). `RESTRICT` on delete |
 | `category` | String(32) | NO | Kind of change: `user`, `group`, `project`, `key`, `coins`, `model`, `config` or `chat` |
-| `message` | Text | NO | What changed; users appear only as `[user:<uuid>]` tokens, never by name or email |
+| `target_type` | String(16) | YES | Kind of thing the change affected: `user`, `project`, `group`, `key`, `model` or `config`; NULL when there is none |
+| `target_ref` | String(128) | YES | Public id of the affected thing: the `uuid` of a user, project, group or key, a `model_name`, or a dotted `config.yaml` path. Never a name or email, and not a foreign key: a deleted target simply stops resolving |
+| `message` | Text | NO | What changed, as `field: old → new; …` (`format_changes`); users appear only as `[user:<uuid>]` tokens, never by name or email |
 
-**Constraints:** `ck_audit_logs_category` — `CHECK (category IN ('user', 'group', 'project', 'key', 'coins', 'model', 'config', 'chat'))`; index `ix_audit_logs_created_at` on (`created_at`); index `ix_audit_logs_actor_entity_id_created_at` on (`actor_entity_id`, `created_at`)
+**Constraints:** `ck_audit_logs_category` — `CHECK (category IN ('user', 'group', 'project', 'key', 'coins', 'model', 'config', 'chat'))`; `ck_audit_logs_target_type` — `CHECK (target_type IN ('user', 'project', 'group', 'key', 'model', 'config'))`; index `ix_audit_logs_created_at` on (`created_at`); index `ix_audit_logs_actor_entity_id_created_at` on (`actor_entity_id`, `created_at`); index `ix_audit_logs_target_type_target_ref_created_at` on (`target_type`, `target_ref`, `created_at`)
 
 **Notes:**
-- **Users are recorded by UUID only.** A message names a user with the token `[user:<uuid>]` (`user_ref`), never by name or email; the name is looked up when the log is viewed. Groups and projects appear as their name at the time plus a `[group:<uuid>]` / `[project:<uuid>]` token. After erasure a user's token resolves to nothing, so the old messages keep no trace of the person.
+- **Append-only.** No app path updates or deletes a row: there is no edit, delete or retention code. The single exception is `flask erase-entity`, in `lumen/services/erasure.py`, which removes every trace of the erased user (see [Erasing a user](#erasing-a-user-gdpr)). `tests/unit/test_audit_append_only.py` fails on any `update(AuditLog)`, `delete(AuditLog)`, `session.delete` of an audit row or assignment to an audit row's attribute anywhere else in `lumen/`. The actor FK is `RESTRICT`, so the database also refuses to delete a user who still has audit rows.
+- **Users are recorded by UUID only.** Messages name users, projects and groups with the tokens `[user:<uuid>]`, `[project:<uuid>]` and `[group:<uuid>]` (`user_ref`, `project_ref`, `group_ref`); the names are looked up when the log is viewed.
+- **Secrets are never written.** `format_changes` shows a secret field (the `config.yaml` paths `mask_config_secrets` masks, plus any `api_key` or `client_secret`) only as `(changed)`. Each value is cut to 200 characters with `…`.
 - **Rows have no `uuid`:** they are never addressed one by one.
-- **`SET NULL` is only a safety net.** A row that loses its actor would read as made by the system, so `flask erase-entity` moves the user's rows to the ghost before it deletes the user.
 
 ---
 
@@ -1138,8 +1143,20 @@ missed silently.
   share of the pooled history. Other entities' keys only lose `created_by_entity_id` /
   `revoked_by_entity_id` where those point at the user; another user's `auth_requests.api_key_id`
   keeps pointing at the (now ghost) key.
-- `audit_logs` the user made: `actor_entity_id` is re-pointed at the ghost, so they read "Erased
-  user" rather than "System". Messages name users only by UUID, so nothing in them is rewritten.
+
+**What happens to `audit_logs`:** afterwards the log holds no information about the user, only the
+fact that *a* user was erased. In the final transaction, before the user's keys move to the ghost
+(`erase_audit_trail`; U is the user's uuid, K the uuids of the user's own keys):
+1. Rows with target user U, or target a key in K, are deleted: the user's join, memberships and
+   other changes made to them, and their key rows, which hold key names they typed.
+2. The remaining rows the user made (on someone else's project, group, model or config) get the
+   ghost as actor, so that object's history survives with "Erased user" as actor. The ghost is
+   shared, so its rows cannot be grouped back to one person.
+3. `[user:U]` in the remaining messages becomes `[user:erased]`, the same for every erased user.
+4. One row is appended: category `user`, no actor, `target_type` `user`, no `target_ref`, message
+   `a user was erased`.
+5. The erase fails, and rolls back, if any row still has the user as actor, `target_ref` in U or K,
+   or U anywhere in its message (checked on both dialects).
 
 **Groups can lose their owner.** A group the user owned survives with no owner (`get_group_owner`
 returns None) until an admin sets one; the command lists those groups.
@@ -1183,7 +1200,7 @@ model_configs ──< model_endpoints├──< model_stats
      ├──> entities (owner_entity_id, SET NULL)
      ├──< model_aliases          ├──< auth_requests (approves)
      │                           ├──< request_logs
-     │                           └──< audit_logs (actor, SET NULL)
+     │                           └──< audit_logs (actor, RESTRICT)
      └──< model_stats / request_logs
 ```
 
