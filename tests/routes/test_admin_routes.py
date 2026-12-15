@@ -1148,7 +1148,7 @@ models:
             from lumen.commands import sync_models_from_yaml
             from lumen.extensions import db
             from lumen.models.model_config import ModelConfig
-            sync_models_from_yaml(saved)
+            sync_models_from_yaml(saved, "reload")
             mc = db.session.execute(
                 select(ModelConfig).where(ModelConfig.model_name == "glm-5.3-flash")
             ).scalar_one()
@@ -1228,7 +1228,7 @@ models:
         # Baseline: the running config is synced into the database (startup).
         with app.app_context():
             from lumen.commands import sync_models_from_yaml
-            sync_models_from_yaml(yaml.safe_load(cfg.read_text()))
+            sync_models_from_yaml(yaml.safe_load(cfg.read_text()), "reload")
 
         # The admin edits the alias set in the editor and saves.
         data = admin_client.get("/admin/api/config").get_json()
@@ -1242,7 +1242,7 @@ models:
             from lumen.extensions import db
             from lumen.models.model_alias import ModelAlias
             from lumen.models.model_config import ModelConfig
-            sync_models_from_yaml(yaml.safe_load(cfg.read_text()))
+            sync_models_from_yaml(yaml.safe_load(cfg.read_text()), "reload")
             mc = db.session.execute(
                 select(ModelConfig).where(ModelConfig.model_name == "glm-5.3-flash")
             ).scalar_one()

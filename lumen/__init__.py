@@ -834,7 +834,7 @@ def create_app():
     primed = False
     with app.app_context():
         try:
-            sync_models_from_yaml(yaml_data)
+            sync_models_from_yaml(yaml_data, "startup")
         except Exception as e:
             # A failed flush leaves the session in pending-rollback state; roll
             # it back so the metrics priming below gets a usable session instead
