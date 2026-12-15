@@ -32,6 +32,16 @@ from lumen.models.entity_model_consent import EntityModelConsent
 from lumen.models.entity_stat import EntityStat
 from lumen.models.lookups import entity_by_uuid_or_404, key_by_uuid_or_404
 from lumen.models.model_config import ModelConfig
+from lumen.services.audit import (
+    consent_changes,
+    format_changes,
+    join_changes,
+    key_created_message,
+    project_ref,
+    record_audit,
+    text_change,
+    user_ref,
+)
 from lumen.services.key_expiry import key_ttl_choices
 from lumen.services.llm import entity_has_unlimited_pool, get_model_access_status
 from lumen.timeutils import utcnow
@@ -110,6 +120,11 @@ def _scoped_project_ids(entity_id, entity):
 def _project_or_404(sid: UUID) -> Entity:
     """The project with this public uuid, else 404."""
     return entity_by_uuid_or_404(sid, "project")
+
+
+def _role_change(project: Entity, old: str | None, new: str | None) -> str:
+    """``[project:P] role: old → new`` for a member's audit row; None is no membership."""
+    return f"{project_ref(project)} {format_changes({'role': (old, new)})}"
 
 
 def _member_user_id(uid: UUID) -> int | None:
@@ -380,6 +395,7 @@ def update_project(sid):
     caller = db.session.get(Entity, entity_id)
     if ("max_coins" in data or "refresh_coins" in data) and not is_admin(caller):
         return jsonify({"error": "Only administrators can change coin limits"}), HTTPStatus.FORBIDDEN
+    before = {"name": project.name, "active": project.active}
 
     if "name" in data:
         name = (data.get("name") or "").strip()
@@ -402,6 +418,13 @@ def update_project(sid):
     if "active" in data:
         project.active = bool(data["active"])
 
+    # The name is free text, recorded only as a change marker (see text_change).
+    changes = join_changes(
+        text_change("name", before["name"], project.name),
+        format_changes({"active": (before["active"], project.active)}),
+    )
+    if changes:
+        record_audit("project", changes, target=project)
     db.session.commit()
     return jsonify({"ok": True, "name": project.name, "active": project.active})
 
@@ -414,6 +437,7 @@ def toggle_project(sid):
     sid = project.id
     _require_project_admin(entity_id, sid)
     project.active = not project.active
+    record_audit("project", format_changes({"active": (not project.active, project.active)}), target=project)
     db.session.commit()
     return jsonify({"active": project.active})
 
@@ -459,6 +483,10 @@ def create_project():
         user_entity_id=owner_user.id,
         project_entity_id=project.id,
     ))
+    record_audit("project", "created: " + join_changes(
+        text_change("name", None, project.name),
+        format_changes({"active": (None, project.active), "owner": (None, owner_user)}),
+    ), target=project)
 
     db.session.commit()
 
@@ -469,6 +497,10 @@ def create_project():
 @admin_required
 def delete_project(sid):
     project = _project_or_404(sid)
+    if project.active:
+        # Deleting only deactivates; a repeat on an inactive project changes nothing.
+        owner = db.session.get(Entity, project.owner_entity_id)
+        record_audit("project", f"deleted (owner {user_ref(owner)})", target=project)
     project.active = False
     db.session.commit()
     return "", HTTPStatus.NO_CONTENT
@@ -511,7 +543,8 @@ def search_project_users(sid):
 @login_required
 def add_project_member(sid):
     entity_id = g.entity_id
-    sid = _project_or_404(sid).id
+    project = _project_or_404(sid)
+    sid = project.id
     _require_project_manager(entity_id, sid)
 
     data = request.get_json() or {}
@@ -537,6 +570,7 @@ def add_project_member(sid):
 
     new_assoc = EntityManager(user_entity_id=user.id, project_entity_id=sid, role=role)
     db.session.add(new_assoc)
+    record_audit("project", _role_change(project, None, role), target=user)
     db.session.commit()
 
     return jsonify(
@@ -576,6 +610,7 @@ def remove_project_member(sid, uid):
         db.session.rollback()
         return jsonify({"error": "Only the owner can remove managers"}), HTTPStatus.FORBIDDEN
 
+    record_audit("project", _role_change(project, target_assoc.role, None), target=db.session.get(Entity, uid))
     db.session.delete(target_assoc)
     try:
         db.session.commit()
@@ -637,6 +672,8 @@ def update_project_member(sid, uid):
                          "revoke the extra keys first",
             }), HTTPStatus.CONFLICT
 
+    if target_assoc.role != role:
+        record_audit("project", _role_change(project, target_assoc.role, role), target=db.session.get(Entity, uid))
     target_assoc.role = role
     db.session.commit()
     return jsonify({"user_id": str(member_uuid), "role": role}), HTTPStatus.OK
@@ -694,6 +731,8 @@ def transfer_ownership(sid):
     if moved != 1:
         db.session.rollback()
         return jsonify({"error": "Ownership changed concurrently; reload and try again"}), HTTPStatus.CONFLICT
+    record_audit("project", format_changes({"owner": (db.session.get(Entity, old_owner_id), new_owner)}),
+                 target=project)
     try:
         db.session.commit()
     except IntegrityError:
@@ -759,6 +798,8 @@ def create_project_key(sid):
         **fields,
     )
     db.session.add(api_key)
+    db.session.flush()
+    record_audit("key", key_created_message(api_key, project), target=api_key)
     db.session.commit()
 
     return _created_key_response(api_key, key)
@@ -788,6 +829,7 @@ def revoke_project_key(sid, kid):
     if api_key.revoked_at is None:
         api_key.revoked_at = utcnow()
         api_key.revoked_by_entity_id = entity_id
+        record_audit("key", format_changes({"revoked_at": (None, api_key.revoked_at)}), target=api_key)
     db.session.commit()
     return "", HTTPStatus.NO_CONTENT
 
@@ -830,7 +872,8 @@ def edit_project_key_ttl(sid, kid):
 @login_required
 def project_consent(sid, model_name):
     entity_id = g.entity_id
-    sid = _project_or_404(sid).id
+    project = _project_or_404(sid)
+    sid = project.id
     # Acknowledging a model binds the whole project, so plain users cannot.
     _require_project_manager(entity_id, sid)
 
@@ -848,11 +891,15 @@ def project_consent(sid, model_name):
     if row is None:
         row = EntityModelConsent(entity_id=sid, model_config_id=config.id)
         db.session.add(row)
+    before = (row.consented_at, row.early_access_at)
     now = utcnow()
     if config.needs_ack and row.consented_at is None:
         row.consented_at = now
     if config.early_access and row.early_access_at is None:
         row.early_access_at = now
+    changes = consent_changes(before, row)
+    if changes:
+        record_audit("project", f"model {config.model_name} {changes} (web)", target=project)
     db.session.commit()
 
     return jsonify({"ok": True}), HTTPStatus.OK
