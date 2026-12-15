@@ -1,5 +1,5 @@
 """record_audit, the ref helpers and format_changes in lumen/services/audit.py, and the audit_logs model."""
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -215,9 +215,59 @@ def test_secret_paths_cover_every_masked_config_path():
     assert {".".join(path) for path in SENSITIVE_KEYS} <= SECRET_PATHS
 
 
-def test_format_changes_truncates_long_values():
+def test_format_changes_bounds_each_rendered_side():
     text = format_changes({"note": ("x" * 500, "short")})
     old = text.removeprefix("note: ").split(" → ")[0]
     assert len(old) == MAX_VALUE_LENGTH
     assert old.endswith("…")
     assert text.endswith(" → short")
+
+
+def test_format_changes_bounds_a_rendered_collection_as_a_whole():
+    """Two 130-character items render to more than 200 characters: the joined side is cut."""
+    text = format_changes({"aliases": ([], ["a" * 130, "b" * 130])})
+    new = text.split(" → ")[1]
+    assert len(new) == MAX_VALUE_LENGTH and new.endswith("…")
+
+
+def test_format_changes_never_cuts_through_a_token(app):
+    """A token cut in half could not be scrubbed by erasure: the cut stops before it."""
+    with app.app_context():
+        users = [_user(f"User {i}", f"user{i}@example.com") for i in range(6)]
+        new = format_changes({"members": (None, users)}).split(" → ")[1]
+        assert len(new) <= MAX_VALUE_LENGTH and new.endswith("…")
+        body = new.removesuffix("…")
+        assert body.count("[") == body.count("]")
+        for token in body.split(", "):
+            if token:
+                assert token in {user_ref(u) for u in users}
+
+
+def test_format_changes_converts_aware_datetimes_to_utc():
+    plus3 = timezone(timedelta(hours=3))
+    assert format_changes({"expires_at": (None, datetime(2027, 1, 1, 3, 0, tzinfo=plus3))}) \
+        == "expires_at: — → 2027-01-01T00:00:00Z"
+
+
+def test_format_changes_sorts_sets():
+    assert format_changes({"tags": (set(), {"b", "a", "c"})}) == "tags: — → a, b, c"
+
+
+@pytest.mark.parametrize("value", [
+    {"endpoints": [{"api_key": "nested-s3cret"}]},
+    [{"url": "http://a", "api_key": "nested-s3cret"}],
+    [{"oauth2": {"client_secret": "nested-s3cret"}}],
+])
+def test_format_changes_refuses_mappings_so_nested_secrets_cannot_leak(value):
+    """Secrets are recognised by field name only, so values must be flat dotted fields."""
+    with pytest.raises(TypeError, match="flat values"):
+        format_changes({"models": ([], value)})
+    with pytest.raises(TypeError, match="flat values"):
+        format_changes({"models": (value, value)})
+
+
+def test_format_changes_masks_flattened_nested_secrets():
+    assert format_changes({
+        "models.m1.endpoints.http://a.api_key": ("old-s3cret", "new-s3cret"),
+        "oauth2.client_secret": (None, "new-s3cret"),
+    }) == "models.m1.endpoints.http://a.api_key: (changed); oauth2.client_secret: (changed)"

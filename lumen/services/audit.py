@@ -6,7 +6,8 @@ the log is viewed. Projects and groups appear as ``[project:<uuid>]`` /
 ``[group:<uuid>]`` the same way.
 """
 
-from datetime import date, datetime
+from collections.abc import Mapping
+from datetime import date, datetime, timezone
 
 from flask import g, has_request_context
 
@@ -103,6 +104,8 @@ def _render(value):
     if isinstance(value, bool):
         return "on" if value else "off"
     if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc)
         return value.strftime("%Y-%m-%dT%H:%M:%SZ")
     if isinstance(value, date):
         return value.isoformat()
@@ -110,12 +113,29 @@ def _render(value):
         return project_ref(value) if value.entity_type == "project" else user_ref(value)
     if isinstance(value, Group):
         return group_ref(value)
+    if isinstance(value, Mapping):
+        # A mapping can hold a secret under any key (an endpoint's api_key); only a
+        # flat dotted field name can be checked, so callers pass one per value.
+        raise TypeError("format_changes takes flat values: pass one dotted field per value, not a mapping")
     if isinstance(value, (list, tuple, set, frozenset)):
-        return ", ".join(_render(v) for v in value) if value else "—"
-    text = str(value)
-    if len(text) > MAX_VALUE_LENGTH:
-        text = text[:MAX_VALUE_LENGTH - 1] + "…"
-    return text
+        items = sorted(value, key=str) if isinstance(value, (set, frozenset)) else value
+        return ", ".join(_render(v) for v in items) if value else "—"
+    return str(value)
+
+
+def _bounded(text):
+    """``text`` cut to MAX_VALUE_LENGTH characters with …, never through a ``[kind:uuid]`` token.
+
+    A token cut in half could no longer be found and scrubbed by erasure, so the cut
+    moves back to the start of a token it would split.
+    """
+    if len(text) <= MAX_VALUE_LENGTH:
+        return text
+    cut = text[:MAX_VALUE_LENGTH - 1]
+    open_at = cut.rfind("[")
+    if open_at > cut.rfind("]"):
+        cut = cut[:open_at]
+    return cut + "…"
 
 
 def format_changes(changes):
@@ -123,16 +143,19 @@ def format_changes(changes):
 
     Returns "" when nothing changed, so a caller can skip a no-op save. Values
     render as short text: None as —, booleans as on/off, datetimes in ISO UTC,
-    lists comma-joined, users, projects and groups as their tokens; each value is
-    cut to 200 characters. A secret field (see SECRET_PATHS / SECRET_NAMES) shows
-    only "(changed)", never its values.
+    lists comma-joined, users, projects and groups as their tokens; each rendered
+    side is cut to 200 characters. A secret field (see SECRET_PATHS / SECRET_NAMES)
+    shows only "(changed)", never its values. Values must be flat: a mapping raises
+    TypeError, since a secret nested in it could not be recognised by its field name.
     """
     parts = []
     for field, (old, new) in changes.items():
-        if old == new:
-            continue
         if _is_secret(field):
-            parts.append(f"{field}: (changed)")
-        else:
-            parts.append(f"{field}: {_render(old)} → {_render(new)}")
+            if old != new:
+                parts.append(f"{field}: (changed)")
+            continue
+        # Rendered even when unchanged, so a mapping is refused whatever the data.
+        old_text, new_text = _bounded(_render(old)), _bounded(_render(new))
+        if old != new:
+            parts.append(f"{field}: {old_text} → {new_text}")
     return "; ".join(parts)
