@@ -29,6 +29,7 @@ from lumen.models.model_config import ModelConfig
 from lumen.models.model_endpoint import ModelEndpoint
 from lumen.models.model_stat import ModelStat
 from lumen.models.request_log import RequestLog
+from lumen.services.audit import consent_changes, format_changes, key_created_message, record_audit
 from lumen.services.crypto import hash_api_key
 from lumen.services.key_expiry import key_expires_at, key_ttl_choices, resolve_key_ttl, revoke_if_expired
 from lumen.services.llm import bulk_model_access_info, get_model_access_status, get_pool_limit, model_notices
@@ -555,6 +556,8 @@ def rotate_key_secret(api_key: APIKey):
 
     try:
         updated = set_key_secret(api_key.id, key, api_key.key_type)
+        if updated:
+            record_audit("key", "rotated", target=api_key)
         db.session.commit()
     except IntegrityError:
         # A concurrent create/rotate committed the same secret after the duplicate check.
@@ -585,12 +588,16 @@ def set_key_ttl(api_key: APIKey):
     except ValueError as e:
         return jsonify({"error": str(e)}), HTTPStatus.BAD_REQUEST
 
+    old_expires_at = api_key.expires_at
     # Guarded on revoked_at, so a concurrent revoke or the expirer wins.
     updated = db.session.execute(
         update(APIKey)
         .where(APIKey.id == api_key.id, APIKey.revoked_at.is_(None))
         .values(expires_at=expires_at)
     ).rowcount
+    changes = format_changes({"expires_at": (old_expires_at, expires_at)})
+    if updated and changes:
+        record_audit("key", changes, target=api_key)
     db.session.commit()
     if not updated:
         return jsonify({"error": "Key is revoked"}), HTTPStatus.CONFLICT
@@ -625,6 +632,8 @@ def create_key():
         **fields,
     )
     db.session.add(api_key)
+    db.session.flush()
+    record_audit("key", key_created_message(api_key, g.entity), target=api_key)
     db.session.commit()
 
     return _created_key_response(api_key, key)
@@ -649,6 +658,7 @@ def revoke_key(kid):
     if api_key.revoked_at is None:
         api_key.revoked_at = utcnow()
         api_key.revoked_by_entity_id = entity_id
+        record_audit("key", format_changes({"revoked_at": (None, api_key.revoked_at)}), target=api_key)
     db.session.commit()
     return "", HTTPStatus.NO_CONTENT
 
@@ -745,11 +755,15 @@ def user_consent(model_name):
     if row is None:
         row = EntityModelConsent(entity_id=entity_id, model_config_id=config.id)
         db.session.add(row)
+    before = (row.consented_at, row.early_access_at)
     now = utcnow()
     if config.needs_ack and row.consented_at is None:
         row.consented_at = now
     if config.early_access and row.early_access_at is None:
         row.early_access_at = now
+    changes = consent_changes(before, row)
+    if changes:
+        record_audit("user", f"model {config.model_name} {changes} (web)", target=g.entity)
     db.session.commit()
 
     return jsonify({"ok": True}), HTTPStatus.OK

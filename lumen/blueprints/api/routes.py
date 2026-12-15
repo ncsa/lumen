@@ -25,12 +25,14 @@ from lumen.extensions import (
     resolve_chat_limit,
 )
 from lumen.models.api_key import KEY_TYPE_NORMAL
+from lumen.models.entity import Entity
 from lumen.models.entity_balance import EntityBalance
 from lumen.models.entity_manager import get_project_role
 from lumen.models.entity_model_consent import EntityModelConsent
 from lumen.models.model_config import accepts_audio_input, is_embedding_model
 from lumen.services import model_cache, request_rates
 from lumen.services.api_auth import KeyRejected, resolve_api_key
+from lumen.services.audit import consent_changes, record_audit
 from lumen.services.cost import calculate_audio_cost, calculate_cost, usage_tokens
 from lumen.services.crypto import cache_salt_for_entity
 from lumen.services.live_state import get_live_state
@@ -640,6 +642,8 @@ def acknowledge_model(model_id):
     row = db.session.execute(select(EntityModelConsent).filter_by(entity_id=entity_id, model_config_id=config.id)).scalar_one_or_none()
     if config.needs_ack or config.early_access:
         now = utcnow()
+        # What the row held before this call; on the race path, the winner's row as read.
+        before = (row.consented_at, row.early_access_at) if row is not None else (None, None)
 
         def fill_missing(r):
             if config.needs_ack and r.consented_at is None:
@@ -666,9 +670,15 @@ def acknowledge_model(model_id):
                     select(EntityModelConsent).filter_by(entity_id=entity_id, model_config_id=config.id)
                 ).scalar_one_or_none()
                 if row is not None:
+                    before = (row.consented_at, row.early_access_at)
                     fill_missing(row)
         else:
             fill_missing(row)
+        # Only a call that set a missing timestamp is recorded, so a repeat and a race
+        # loser whose winner already set everything write nothing.
+        changes = consent_changes(before, row) if row is not None else ""
+        if changes:
+            _audit_consent(config, changes)
         db.session.commit()
 
     tags, acknowledged_at, notice = _ack_fields(config, row)
@@ -682,6 +692,18 @@ def acknowledge_model(model_id):
     if tags and notice:
         resp["notice"] = notice
     return jsonify(resp)
+
+
+def _audit_consent(config, changes):
+    """Record an API acknowledgement, targeting the consenting entity (the key's user or project).
+
+    The actor is the person behind the key: the user for a user key, the key's creator
+    for a project key (acknowledge_model has already checked that one exists).
+    """
+    entity = g.entity
+    actor = entity if entity.entity_type != "project" else db.session.get(Entity, g.api_key.created_by_entity_id)
+    record_audit("project" if entity.entity_type == "project" else "user",
+                 f"model {config.model_name} {changes} (api)", actor=actor, target=entity)
 
 
 def _snapshot_unavailable():

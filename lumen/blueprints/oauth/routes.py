@@ -35,6 +35,7 @@ from lumen.models.entity import Entity
 from lumen.models.entity_manager import EntityManager, get_project_role
 from lumen.models.entity_model_consent import EntityModelConsent
 from lumen.models.model_config import ModelConfig
+from lumen.services.audit import format_changes, join_changes, key_created_message, record_audit
 from lumen.services.key_expiry import key_expires_at, key_ttl_choices, resolve_key_ttl
 from lumen.services.llm import _consent_satisfied, bulk_model_access_statuses, model_notices
 from lumen.timeutils import utcnow
@@ -718,9 +719,15 @@ def _mint(req: AuthRequest, polled_at=None):
     # consent page showed), keeping its id and usage stats. If it was revoked
     # meanwhile, mint a new row instead. Unlike rotate_key_secret, no
     # IntegrityError handling: a fresh token_urlsafe(32) secret cannot collide.
+    # No session user here (the CLI polls the token endpoint), so the approver is the actor.
+    approver = db.session.get(Entity, req.entity_id)
     target, duplicates = (existing[0], existing[1:]) if existing else (None, [])
+    old_expires_at = target.expires_at if target is not None else None
     if target is not None and set_key_secret(target.id, key, expires_at=expires_at, **provenance):
         req.api_key_id = target.id
+        record_audit("key", join_changes("rotated via OAuth", format_changes({
+            "expires_at": (old_expires_at, expires_at),
+        })), actor=approver, target=target)
     else:
         api_key = APIKey(
             entity_id=key_entity_id,
@@ -734,13 +741,14 @@ def _mint(req: AuthRequest, polled_at=None):
         db.session.add(api_key)
         db.session.flush()
         req.api_key_id = api_key.id
+        record_audit("key", key_created_message(api_key, project or approver, " via OAuth"),
+                     actor=approver, target=api_key)
     # Manual duplicates with the same name are revoked, leaving one active key.
     for stale in duplicates:
         stale.revoked_at = utcnow()
         stale.revoked_by_entity_id = req.entity_id
-    approver_email = db.session.execute(
-        select(Entity.email).where(Entity.id == req.entity_id)
-    ).scalar_one_or_none()
+        record_audit("key", format_changes({"revoked_at": (None, stale.revoked_at)}), actor=approver, target=stale)
+    approver_email = approver.email if approver is not None else None
     db.session.commit()
     # approved_by tells the CLI whose account approved, closing the "someone
     # else approved my request with their account" confusion described in the

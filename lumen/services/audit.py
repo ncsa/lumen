@@ -94,6 +94,49 @@ def group_ref(group):
     return f"[group:{group.uuid}]"
 
 
+def text_change(field, old, new):
+    """``field: (set)`` / ``(cleared)`` / ``(changed)`` for free text, or "" when unchanged.
+
+    Names and descriptions of groups, projects and keys are typed by people and can
+    hold a name, an email or a secret. Erasure only scrubs ``[user:…]`` tokens, so the
+    text itself is never written; the viewer shows the current name through the target.
+    Empty and None count as the same (no text).
+    """
+    if (old or None) == (new or None):
+        return ""
+    if not old:
+        return f"{field}: (set)"
+    return f"{field}: (cleared)" if not new else f"{field}: (changed)"
+
+
+def join_changes(*parts):
+    """Audit message parts joined with "; ", leaving out the empty ones."""
+    return "; ".join(p for p in parts if p)
+
+
+def key_created_message(api_key, owner, via=""):
+    """``created <type> key for [user:U]|[project:P], expires <ISO>`` (or ``, never expires``).
+
+    The key's name is typed by people, so it is left out like other free text (see
+    text_change); the viewer shows the key's current name through the target. ``owner``
+    is the entity the key belongs to; ``via`` is appended as-is, for example " via OAuth".
+    """
+    expiry = f"expires {_render(api_key.expires_at)}" if api_key.expires_at else "never expires"
+    return f"created {api_key.key_type} key for {_render(owner)}{via}, {expiry}"
+
+
+def consent_changes(before, consent):
+    """The ``consented_at`` / ``early_access_at`` part of a consent row, or "" when neither was set.
+
+    ``before`` is ``(consented_at, early_access_at)`` as they were before the call;
+    ``consent`` is the EntityModelConsent after it.
+    """
+    return format_changes({
+        "consented_at": (before[0], consent.consented_at),
+        "early_access_at": (before[1], consent.early_access_at),
+    })
+
+
 def _is_secret(field):
     return field in SECRET_PATHS or field.rsplit(".", 1)[-1] in SECRET_NAMES
 
