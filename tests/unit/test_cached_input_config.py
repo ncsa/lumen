@@ -37,16 +37,16 @@ def test_cache_price_syncs_and_clears_when_omitted(app, field):
     model = {"name": "cached-price", "input_cost_per_million": 1.0,
              "output_cost_per_million": 2.0, field: 0}
     with app.app_context():
-        sync_models_from_yaml({"models": [model]})
+        sync_models_from_yaml({"models": [model]}, "reload")
         config = db.session.execute(select(ModelConfig).filter_by(model_name="cached-price")).scalar_one()
         assert getattr(config, field) == 0
 
         model[field] = 0.25
-        sync_models_from_yaml({"models": [model]})
+        sync_models_from_yaml({"models": [model]}, "reload")
         db.session.refresh(config)
         assert float(getattr(config, field)) == 0.25
 
         model.pop(field)
-        sync_models_from_yaml({"models": [model]})
+        sync_models_from_yaml({"models": [model]}, "reload")
         db.session.refresh(config)
         assert getattr(config, field) is None

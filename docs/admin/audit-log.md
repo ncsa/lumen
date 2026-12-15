@@ -20,6 +20,8 @@ Each row shows:
 
 The log stores users by their ID only, never by name or email. Names are looked up when you view the page, so a renamed user shows their current name. Something deleted since then shows as **deleted project**, **deleted group**, **deleted key** or **deleted model**.
 
+A save in the config editor shows up twice: once as the admin's `config` row, and again as a **System** `config` row when Lumen reloads the file a few seconds later, followed by one `model` row (`config.yaml sync (reload): …`) for each model the reload changed. Model rows also say when the change came from startup or `flask init-db`. Lowering a key type's maximum TTL adds one `key` row per key it shortened (`expires_at: … → … (max TTL lowered)`).
+
 ## Actions
 
 One action can change several things. For example, a new user's first login adds them to their auto-join groups, and a `config.yaml` reload can change a rate limit and a model price at once. Such an action is listed as one row, with a **N changes** button under its time:

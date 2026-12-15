@@ -32,7 +32,7 @@ def _config(*urls):
 @pytest.mark.parametrize("remove_model", [False, True])
 def test_retirement_preserves_history_and_reactivation_reuses_id(app, remove_model):
     with app.app_context():
-        sync_models_from_yaml(_config("https://retired.example/v1"))
+        sync_models_from_yaml(_config("https://retired.example/v1"), "reload")
         endpoint = db.session.execute(select(ModelEndpoint)).scalar_one()
         endpoint.healthy = True
         endpoint_id = endpoint.id
@@ -49,13 +49,13 @@ def test_retirement_preserves_history_and_reactivation_reuses_id(app, remove_mod
         """))
         db.session.commit()
         try:
-            sync_models_from_yaml({"models": []} if remove_model else _config())
+            sync_models_from_yaml({"models": []} if remove_model else _config(), "reload")
             retired = db.session.get(ModelEndpoint, endpoint_id)
             assert retired is not None
             assert retired.active is False
             assert db.session.get(RequestLog, log_id).model_endpoint_id == endpoint_id
 
-            sync_models_from_yaml(_config("https://retired.example/v1"))
+            sync_models_from_yaml(_config("https://retired.example/v1"), "reload")
             endpoints = db.session.execute(select(ModelEndpoint)).scalars().all()
             assert [ep.id for ep in endpoints] == [endpoint_id]
             assert endpoints[0].active is True
@@ -70,15 +70,15 @@ def test_retirement_preserves_history_and_reactivation_reuses_id(app, remove_mod
 def test_duplicate_url_removal_and_reactivation_preserve_rows(app):
     a, b = "https://a.example/v1", "https://b.example/v1"
     with app.app_context():
-        sync_models_from_yaml(_config(a, b, b))
+        sync_models_from_yaml(_config(a, b, b), "reload")
         original_ids = set(db.session.scalars(select(ModelEndpoint.id)))
-        sync_models_from_yaml(_config(a, b))
+        sync_models_from_yaml(_config(a, b), "reload")
         assert len(db.session.scalars(select(ModelEndpoint).filter_by(active=True)).all()) == 2
-        sync_models_from_yaml(_config(a))
+        sync_models_from_yaml(_config(a), "reload")
         rows = db.session.scalars(select(ModelEndpoint)).all()
         assert {ep.id for ep in rows} == original_ids
         assert [ep.url for ep in rows if ep.active] == [a]
-        sync_models_from_yaml(_config(a, b, b))
+        sync_models_from_yaml(_config(a, b, b), "reload")
         rows = db.session.scalars(select(ModelEndpoint)).all()
         assert {ep.id for ep in rows} == original_ids
         assert all(ep.active for ep in rows)
@@ -92,13 +92,13 @@ def test_duplicate_url_reduction_retires_every_stale_row(app, admin_client):
     itself is still running."""
     a, b = "https://a.example/v1", "https://b.example/v1"
     with app.app_context():
-        sync_models_from_yaml(_config(a, b, b))
+        sync_models_from_yaml(_config(a, b, b), "reload")
         model_id = db.session.scalar(select(ModelConfig.id).filter_by(model_name="retirement-model"))
         with patch("lumen.services.health._probe_endpoint", return_value=True):
             assert check_all_endpoints() == 3
 
         # Shrink the duplicate count 2 → 1: exactly one healthy B survives.
-        sync_models_from_yaml(_config(a, b))
+        sync_models_from_yaml(_config(a, b), "reload")
         rows = db.session.scalars(select(ModelEndpoint).order_by(ModelEndpoint.id)).all()
         assert [(ep.url, ep.active, ep.healthy) for ep in rows] == [
             (a, True, True), (b, True, True), (b, False, False),
@@ -106,7 +106,7 @@ def test_duplicate_url_reduction_retires_every_stale_row(app, admin_client):
         assert {get_next_endpoint(model_id).url for _ in range(4)} == {a, b}
 
         # Remove B entirely: both duplicate rows retire and stay retired.
-        sync_models_from_yaml(_config(a))
+        sync_models_from_yaml(_config(a), "reload")
         rows = db.session.scalars(select(ModelEndpoint).order_by(ModelEndpoint.id)).all()
         assert [(ep.url, ep.active, ep.healthy) for ep in rows] == [
             (a, True, True), (b, False, False), (b, False, False),
@@ -133,7 +133,7 @@ def test_duplicate_url_reduction_retires_every_stale_row(app, admin_client):
 def test_retired_endpoint_is_excluded_from_live_consumers(app, admin_client, admin_user, active_healthy):
     a, b = "https://active.example/v1", "https://retired.example/v1"
     with app.app_context():
-        sync_models_from_yaml(_config(a, b))
+        sync_models_from_yaml(_config(a, b), "reload")
         model = db.session.execute(select(ModelConfig).filter_by(model_name="retirement-model")).scalar_one()
         for ep in model.endpoints:
             ep.active = ep.url == a
@@ -188,7 +188,7 @@ def test_watcher_retries_failed_removal_sync_until_it_converges(
     sync_calls = []
     state_at_failure = {}
 
-    def flaky_sync(data):
+    def flaky_sync(data, source):
         reloaded_logged = sum(1 for r in caplog.records if r.getMessage() == "config.yaml reloaded")
         sync_calls.append({
             "endpoints": [ep["url"] for ep in data["models"][0]["endpoints"]],
@@ -204,7 +204,7 @@ def test_watcher_retries_failed_removal_sync_until_it_converges(
                 ep["url"] for ep in app.config["YAML_DATA"]["models"][0]["endpoints"]
             ]
             raise RuntimeError("simulated transient sync failure")
-        return sync_models_from_yaml(data)
+        return sync_models_from_yaml(data, "reload")
 
     sleep_count = 0
 
