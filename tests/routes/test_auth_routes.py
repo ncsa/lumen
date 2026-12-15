@@ -177,3 +177,52 @@ def test_callback_allows_verified_email(client, email_verified, email):
     resp = _callback_with_userinfo(client, {"email": email, "email_verified": email_verified, "name": "U"})
     assert resp.status_code == HTTPStatus.FOUND
     assert "/chat" in resp.headers["Location"]
+
+
+# ---------------------------------------------------------------------------
+# Audit log: a new user writes one "joined" row; a plain login writes none
+# ---------------------------------------------------------------------------
+
+def _joined_row(email):
+    user = db.session.execute(select(Entity).filter_by(email=email, entity_type="user")).scalar_one()
+    return user, ("user", user.id, "user", str(user.uuid), "joined")
+
+
+def test_devlogin_first_login_writes_one_joined_row_and_repeat_writes_none(app, client):
+    from tests.conftest import assert_audit_free_of, audit_rows
+
+    assert client.get("/devlogin").status_code == HTTPStatus.FOUND
+    with app.app_context():
+        user, joined = _joined_row("testuser@example.com")
+        assert audit_rows() == [joined]
+
+    client.get("/logout")
+    assert client.get("/devlogin").status_code == HTTPStatus.FOUND
+    with app.app_context():
+        assert audit_rows() == [joined]
+        assert_audit_free_of(user)
+
+
+def test_callback_first_login_writes_one_joined_row_and_repeat_writes_none(app, client):
+    from tests.conftest import assert_audit_free_of, audit_rows
+
+    userinfo = {"email": "joiner.jones@example.com", "name": "Joiner Jones"}
+    assert _callback_with_userinfo(client, userinfo).status_code == HTTPStatus.FOUND
+    with app.app_context():
+        user, joined = _joined_row("joiner.jones@example.com")
+        assert audit_rows() == [joined]
+
+    client.get("/logout")
+    assert _callback_with_userinfo(client, userinfo).status_code == HTTPStatus.FOUND
+    with app.app_context():
+        assert audit_rows() == [joined]
+        assert_audit_free_of(user)
+
+
+def test_callback_refused_login_writes_nothing(app, client):
+    from tests.conftest import audit_rows
+
+    resp = _callback_with_userinfo(client, {"email": "nope@example.com", "email_verified": False, "name": "Nope"})
+    assert resp.status_code == HTTPStatus.FORBIDDEN
+    with app.app_context():
+        assert audit_rows() == []

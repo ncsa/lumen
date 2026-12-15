@@ -32,7 +32,16 @@ from lumen.models.model_config import ModelConfig, is_embedding_model
 from lumen.models.model_endpoint import ModelEndpoint
 from lumen.models.model_stat import ModelStat
 from lumen.models.request_log import RequestLog
-from lumen.services.erasure import _erase_dependents, _ghost_keys, get_or_create_ghost, groups_losing_owner, merge_stats_into
+from lumen.services.erasure import (
+    _erase_dependents,
+    _ghost_keys,
+    audit_leftovers,
+    erase_audit_trail,
+    get_or_create_ghost,
+    groups_losing_owner,
+    merge_stats_into,
+    own_key_refs,
+)
 from lumen.services.llm import _bump
 from lumen.services.stats_cutover import lock_fold_state
 from lumen.services.stats_fold import TOTALS, fold_increments, window_sums
@@ -1044,6 +1053,10 @@ def _erase_entity(entity_uuid, yes):
             click.echo(f"  Warning: '{model.model_name}' is still in config.yaml; the next sync re-enables it.\n"
                        f"    Only its owner, the inactive ghost, can use it. Remove it from config.yaml.")
 
+    key_refs = own_key_refs(entity_id)
+    deleted, moved, scrubbed = erase_audit_trail(user, ghost_id, key_refs)
+    click.echo(f"  audit_logs deleted: {deleted}, moved to the ghost: {moved}, scrubbed: {scrubbed}")
+
     click.echo(f"  api_keys revoked, anonymised and moved to the ghost: {_ghost_keys(entity_id, ghost_id)}")
 
     counts, orphaned = _erase_dependents(entity_id)
@@ -1052,18 +1065,18 @@ def _erase_entity(entity_uuid, yes):
     for name in orphaned:
         click.echo(f"  group left without an owner: {name}")
 
+    # An audit row's target and message are not foreign keys, so they are checked on both dialects.
+    left = {"audit_logs": audit_leftovers(entity_id, user.uuid, key_refs)}
     if not postgres:
         # SQLite enforces no foreign keys here: a leftover row would point at a deleted id.
-        left = {
-            "request_logs": db.session.scalar(select(func.count()).select_from(RequestLog)
-                                              .where(RequestLog.entity_id == entity_id)),
-            "api_keys": db.session.scalar(select(func.count()).select_from(APIKey)
-                                          .where(APIKey.entity_id == entity_id)),
-        }
-        if any(left.values()):
-            db.session.rollback()
-            click.echo(f"Error: rows still reference user {entity_uuid}: {left}. Nothing was deleted.")
-            raise SystemExit(1)
+        left["request_logs"] = db.session.scalar(select(func.count()).select_from(RequestLog)
+                                                 .where(RequestLog.entity_id == entity_id))
+        left["api_keys"] = db.session.scalar(select(func.count()).select_from(APIKey)
+                                             .where(APIKey.entity_id == entity_id))
+    if any(left.values()):
+        db.session.rollback()
+        click.echo(f"Error: rows still reference user {entity_uuid}: {left}. Nothing was deleted.")
+        raise SystemExit(1)
 
     try:
         db.session.execute(delete(Entity).where(Entity.id == entity_id))

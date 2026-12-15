@@ -426,6 +426,39 @@ def key_by_public_id(public_id):
     return db.session.execute(select(APIKey).where(APIKey.uuid == uuid.UUID(public_id))).scalar_one()
 
 
+def audit_rows():
+    """Every audit_logs row as ``(category, actor_entity_id, target_type, target_ref, message)``, oldest first.
+
+    Call inside an app context.
+    """
+    from sqlalchemy import select
+
+    from lumen.extensions import db
+    from lumen.models.audit_log import AuditLog
+    return [tuple(r) for r in db.session.execute(
+        select(AuditLog.category, AuditLog.actor_entity_id, AuditLog.target_type, AuditLog.target_ref,
+               AuditLog.message).order_by(AuditLog.id)
+    ).all()]
+
+
+def assert_audit_free_of(*items):
+    """Fail if any audit row holds the name or email of an entity in ``items``, or a string in ``items``.
+
+    Audit rows name users only by uuid and never hold a secret: pass the test users
+    (their name and email are checked) and any secret values a test used. Give them
+    values that cannot occur by chance in a row. Call inside an app context.
+    """
+    needles = set()
+    for item in items:
+        values = [item] if isinstance(item, str) else [item.name, item.email]
+        needles |= {v.lower() for v in values if v}
+    assert needles, "nothing to look for"
+    for row in audit_rows():
+        text = " ".join(str(v) for v in row if v is not None).lower()
+        for needle in needles:
+            assert needle not in text, f"audit row holds {needle!r}: {row!r}"
+
+
 def make_project(name, owner_id=None, **fields):
     """Create a project with its required owner; returns the Entity. Call inside an app context; commits.
 

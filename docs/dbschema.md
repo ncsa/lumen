@@ -45,6 +45,16 @@ erDiagram
         int revoked_by_entity_id FK
     }
 
+    audit_logs {
+        int id PK
+        datetime created_at
+        int actor_entity_id FK
+        string category
+        string target_type
+        string target_ref
+        text message
+    }
+
     auth_requests {
         int id PK
         uuid uuid UK
@@ -286,6 +296,7 @@ erDiagram
     entities ||--o{ api_keys : "owns"
     entities |o--o{ api_keys : "created"
     entities |o--o{ api_keys : "revoked"
+    entities |o--o{ audit_logs : "made change"
     entities |o--o{ auth_requests : "approves"
     entities |o--o{ auth_requests : "project key for"
     api_keys |o--o{ auth_requests : "minted at claim"
@@ -340,6 +351,7 @@ erDiagram
 - [conversations](#conversations)
 - [messages](#messages)
 - [request\_logs](#request_logs)
+- [audit\_logs](#audit_logs)
 - [request\_counts\_hourly](#request_counts_hourly) *(continuous aggregate)*
 - [request\_counts\_hourly\_by\_entity](#request_counts_hourly_by_entity) *(continuous aggregate)*
 - [request\_counts\_daily](#request_counts_daily) *(continuous aggregate)*
@@ -827,6 +839,30 @@ Append-only log of every proxied request. On PostgreSQL this table is converted 
 
 ---
 
+## audit_logs
+
+Append-only log of every change to Lumen's configuration (users, groups, projects, keys, coins, models, consent, `config.yaml`) and of users' chat deletions: who made it, what it affected, when, a category and a message with the old and new values. Rows are written by `record_audit` in `lumen/services/audit.py`, in the same transaction as the change they record, so a rolled-back change leaves no row.
+
+| Column | Type | Nullable | Description |
+|--------|------|----------|-------------|
+| `id` | Integer | NO | Primary key |
+| `created_at` | DateTime | NO | UTC timestamp when the change was made |
+| `actor_entity_id` | Integer (FK → entities) | YES | Entity that made the change; NULL when the system made it (startup, config watcher, background jobs, CLI). `RESTRICT` on delete |
+| `category` | String(32) | NO | Kind of change: `user`, `group`, `project`, `key`, `coins`, `model`, `config` or `chat` |
+| `target_type` | String(16) | YES | Kind of thing the change affected: `user`, `project`, `group`, `key`, `model` or `config`; NULL when there is none |
+| `target_ref` | String(128) | YES | Public id of the affected thing: the `uuid` of a user, project, group or key, a `model_name`, or a dotted `config.yaml` path. Never a name or email, and not a foreign key: a deleted target simply stops resolving |
+| `message` | Text | NO | What changed, as `field: old → new; …` (`format_changes`); users appear only as `[user:<uuid>]` tokens, never by name or email |
+
+**Constraints:** `ck_audit_logs_category` — `CHECK (category IN ('user', 'group', 'project', 'key', 'coins', 'model', 'config', 'chat'))`; `ck_audit_logs_target_type` — `CHECK (target_type IN ('user', 'project', 'group', 'key', 'model', 'config'))`; index `ix_audit_logs_created_at` on (`created_at`); index `ix_audit_logs_actor_entity_id_created_at` on (`actor_entity_id`, `created_at`); index `ix_audit_logs_target_type_target_ref_created_at` on (`target_type`, `target_ref`, `created_at`)
+
+**Notes:**
+- **Append-only.** No app path updates or deletes a row: there is no edit, delete or retention code. The single exception is `flask erase-entity`, in `lumen/services/erasure.py`, which removes every trace of the erased user (see [Erasing a user](#erasing-a-user-gdpr)). `tests/unit/test_audit_append_only.py` parses every file in `lumen/` and fails on any `update(AuditLog)` / `delete(AuditLog)` statement, `.update()` / `.delete()` on an audit query, and any attribute write, `setattr`, `session.delete` or `session.merge` on an audit row instance anywhere else. The actor FK is `RESTRICT`, so the database also refuses to delete a user who still has audit rows.
+- **Users are recorded by UUID only.** Messages name users, projects and groups with the tokens `[user:<uuid>]`, `[project:<uuid>]` and `[group:<uuid>]` (`user_ref`, `project_ref`, `group_ref`); the names are looked up when the log is viewed.
+- **Secrets are never written.** `format_changes` shows a secret field (the `config.yaml` paths `mask_config_secrets` masks, plus any `api_key` or `client_secret`) only as `(changed)`. Values must be flat (one dotted field per value): a mapping is refused, since a secret nested in it could not be recognised. Each rendered side is cut to 200 characters with `…`, never through a `[kind:uuid]` token.
+- **Rows have no `uuid`:** they are never addressed one by one.
+
+---
+
 ## Continuous aggregates
 
 PostgreSQL only. TimescaleDB continuous aggregates over `request_logs`, refreshed by
@@ -1108,6 +1144,20 @@ missed silently.
   `revoked_by_entity_id` where those point at the user; another user's `auth_requests.api_key_id`
   keeps pointing at the (now ghost) key.
 
+**What happens to `audit_logs`:** afterwards the log holds no information about the user, only the
+fact that *a* user was erased. In the final transaction, before the user's keys move to the ghost
+(`erase_audit_trail`; U is the user's uuid, K the uuids of the user's own keys):
+1. Rows with target user U, or target a key in K, are deleted: the user's join, memberships and
+   other changes made to them, and their key rows, which hold key names they typed.
+2. The remaining rows the user made (on someone else's project, group, model or config) get the
+   ghost as actor, so that object's history survives with "Erased user" as actor. The ghost is
+   shared, so its rows cannot be grouped back to one person.
+3. `[user:U]` in the remaining messages becomes `[user:erased]`, the same for every erased user.
+4. One row is appended: category `user`, no actor, `target_type` `user`, no `target_ref`, message
+   `a user was erased`.
+5. The erase fails, and rolls back, if any row still has the user as actor, `target_ref` in U or K,
+   or U anywhere in its message (checked on both dialects).
+
 **Groups can lose their owner.** A group the user owned survives with no owner (`get_group_owner`
 returns None) until an admin sets one; the command lists those groups.
 
@@ -1149,7 +1199,8 @@ model_configs ──< model_endpoints├──< model_stats
      │                           ├──< conversations ──< messages
      ├──> entities (owner_entity_id, SET NULL)
      ├──< model_aliases          ├──< auth_requests (approves)
-     │                           └──< request_logs
+     │                           ├──< request_logs
+     │                           └──< audit_logs (actor, RESTRICT)
      └──< model_stats / request_logs
 ```
 

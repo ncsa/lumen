@@ -17,6 +17,7 @@ from sqlalchemy import func, select
 from lumen.commands import check_stats_cmd, erase_entity_cmd
 from lumen.extensions import db
 from lumen.models.api_key import APIKey
+from lumen.models.audit_log import AuditLog
 from lumen.models.auth_request import AuthRequest
 from lumen.models.conversation import Conversation
 from lumen.models.entity import Entity
@@ -32,12 +33,13 @@ from lumen.models.model_config import ModelConfig
 from lumen.models.model_stat import ModelStat
 from lumen.models.request_log import RequestLog
 from lumen.services import metrics_snapshot, stats_cutover
+from lumen.services.audit import ERASED_USER_TOKEN
 from lumen.services.crypto import hash_api_key
 from lumen.services.erasure import get_or_create_ghost
 from lumen.services.llm import bill_request
 from lumen.services.stats_fold import TOTALS
 from lumen.timeutils import utcnow
-from tests.conftest import fold, make_project
+from tests.conftest import assert_audit_free_of, audit_rows, fold, make_project
 
 EXPIRES = datetime(2030, 1, 1)
 CREATED = datetime(2025, 1, 2, 3, 4, 5)
@@ -97,6 +99,34 @@ def _seed_user(name, model_id, private_model_name, raw_prefix):
     return user.id, active.id, revoked.id
 
 
+def _seed_audit(erin, other, project, group, erin_key):
+    """Audit rows the erasure must handle, in this order:
+
+    0. about Erin (target Erin): deleted
+    1. about Erin's own key, holding the name she typed: deleted
+    2. Erin acting on Olga's project: kept, actor moved to the ghost
+    3. Erin acting on Olga: kept, actor moved to the ghost
+    4. Olga's row naming Erin by token: kept, token scrubbed
+    5. Olga's row about Olga: untouched
+    """
+    erin_token = f"[user:{erin.uuid}]"
+    db.session.add_all([
+        AuditLog(category="user", actor_entity_id=erin.id, target_type="user", target_ref=str(erin.uuid),
+                 message="joined"),
+        AuditLog(category="key", actor_entity_id=erin.id, target_type="key", target_ref=str(erin_key.uuid),
+                 message=f'created normal key "erin typed this" for {erin_token}'),
+        AuditLog(category="project", actor_entity_id=erin.id, target_type="project", target_ref=str(project.uuid),
+                 message="name: Lab → Lab 2"),
+        AuditLog(category="group", actor_entity_id=erin.id, target_type="user", target_ref=str(other.uuid),
+                 message=f"added to [group:{group.uuid}]"),
+        AuditLog(category="group", actor_entity_id=other.id, target_type="group", target_ref=str(group.uuid),
+                 message=f"owner: [user:{other.uuid}] → {erin_token}"),
+        AuditLog(category="user", actor_entity_id=other.id, target_type="user", target_ref=str(other.uuid),
+                 message="joined"),
+    ])
+    db.session.commit()
+
+
 @pytest.fixture
 def world(app):
     """The user to erase, another user, a project, groups and a public model."""
@@ -132,6 +162,8 @@ def world(app):
             GroupMember(group_id=member.id, entity_id=other.id, is_owner=True),
         ])
         db.session.commit()
+        _seed_audit(db.session.get(Entity, user_id), other, project, member,
+                    db.session.get(APIKey, active_id))
         bill_request(other.id, model_id, "chat", 7, 3, 0.125, effective=None)
         return {
             "user": user_id, "user_uuid": db.session.get(Entity, user_id).uuid, "active_key": active_id, "revoked_key": revoked_id,
@@ -410,7 +442,7 @@ def test_erasure_deletes_every_personal_row(app, world):
             (ModelStat, ModelStat.entity_id), (EntityStat, EntityStat.entity_id),
             (RequestLog, RequestLog.entity_id), (APIKey, APIKey.entity_id),
             (APIKey, APIKey.created_by_entity_id), (APIKey, APIKey.revoked_by_entity_id),
-            (ModelConfig, ModelConfig.owner_entity_id),
+            (ModelConfig, ModelConfig.owner_entity_id), (AuditLog, AuditLog.actor_entity_id),
         ]:
             assert db.session.scalar(select(func.count()).select_from(model).where(column == u)) == 0, column
         assert db.session.scalar(select(func.count()).select_from(Message)
@@ -515,6 +547,84 @@ def test_erasure_moves_history_stats_and_models_to_the_ghost(app, world):
         assert (ghost_entity.requests, ghost_entity.cost, ghost_entity.conversations) == user_entity
         private = db.session.execute(select(ModelConfig).filter_by(model_name="erin-private")).scalar_one()
         assert private.disabled is True and private.owner_entity_id == ghost_id
+
+
+def test_erasure_leaves_no_trace_of_the_user_in_the_audit_log(app, world):
+    with app.app_context():
+        erin = db.session.get(Entity, world["user"])
+        erin_traces = (erin.name, erin.email, str(erin.uuid), "erin typed this")
+        before = audit_rows()
+        other_uuid = str(db.session.get(Entity, world["other"]).uuid)
+
+    result = _erase(app, world["user"], "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert "audit_logs deleted: 2, moved to the ghost: 2, scrubbed: 1" in result.output
+    with app.app_context():
+        ghost_id = _ghost_id()
+        assert audit_rows() == [
+            ("project", ghost_id, *before[2][2:]),
+            ("group", ghost_id, *before[3][2:]),
+            ("group", world["other"], "group", before[4][3], f"owner: [user:{other_uuid}] → {ERASED_USER_TOKEN}"),
+            before[5],
+            ("user", None, "user", None, "a user was erased"),
+        ]
+        assert_audit_free_of(*erin_traces)
+        assert db.session.get(Entity, world["user"]) is None
+
+
+def test_two_erased_users_leave_indistinguishable_rows(app, world):
+    """Both users' rows end up with the same ghost actor and the same token."""
+    with app.app_context():
+        second = db.session.get(Entity, _seed_user("Sam", world["model"], "sam-private", "sk-sam")[0])
+        other = db.session.get(Entity, world["other"])
+        erin = db.session.get(Entity, world["user"])
+        db.session.add_all([
+            AuditLog(category="model", actor_entity_id=u.id, target_type="model", target_ref="erase-model",
+                     message=f"owner: [user:{other.uuid}] → [user:{u.uuid}]")
+            for u in (erin, second)
+        ])
+        db.session.commit()
+        second_id = second.id
+
+    assert _erase(app, world["user"], "--yes").exit_code == 0
+    assert _erase(app, second_id, "--yes").exit_code == 0
+
+    with app.app_context():
+        rows = [row for row in audit_rows() if row[0] == "model"]
+        assert len(rows) == 2 and rows[0] == rows[1]
+        assert rows[0][1] == _ghost_id()
+        assert rows[0][4].endswith(f"→ {ERASED_USER_TOKEN}")
+        assert [row[4] for row in audit_rows()].count("a user was erased") == 2
+
+
+@pytest.mark.parametrize("planted", [
+    "actor", "target", "message",
+])
+def test_refuses_to_delete_while_audit_rows_still_reference_the_user(app, world, monkeypatch, planted):
+    """A row the scrub missed (as actor, target or in a message) stops the erase and rolls it all back."""
+    from lumen import commands
+
+    real = commands.erase_audit_trail
+
+    def leave_one(user, ghost_id, key_refs):
+        counts = real(user, ghost_id, key_refs)
+        fields = {"actor": {"actor_entity_id": user.id},
+                  "target": {"target_type": "key", "target_ref": key_refs[0]},
+                  "message": {"message": f"[user:{user.uuid}] again"}}[planted]
+        db.session.add(AuditLog(**{"category": "user", "message": "late", **fields}))
+        db.session.flush()
+        return counts
+
+    monkeypatch.setattr(commands, "erase_audit_trail", leave_one)
+    result = _erase(app, world["user"], "--yes")
+
+    assert result.exit_code == 1
+    assert "rows still reference user" in result.output
+    assert "'audit_logs': 1" in result.output
+    with app.app_context():
+        assert db.session.get(Entity, world["user"]) is not None
+        assert len(audit_rows()) == 6
 
 
 def test_model_still_in_config_yaml_gets_a_warning(app, world, monkeypatch):
@@ -697,6 +807,7 @@ HANDLED = {
     ("api_keys", "entity_id"): "_ghost_keys",
     ("api_keys", "created_by_entity_id"): "_ghost_keys",
     ("api_keys", "revoked_by_entity_id"): "_ghost_keys",
+    ("audit_logs", "actor_entity_id"): "erase_audit_trail",
     ("auth_requests", "entity_id"): "_erase_dependents",
     # The key survives under the ghost, so the reference stays valid.
     ("auth_requests", "api_key_id"): "no-op",
