@@ -10,9 +10,13 @@
   <a href="{{ url_for('admin.users') }}" class="btn btn-sm btn-outline-secondary">← Back</a>
   {% else %}<span></span>{% endif %}
   {% if is_admin and profile_entity %}
-  <button class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#editUserModal">
-    <i class="bi bi-pencil" aria-hidden="true"></i> Edit
-  </button>
+  <div class="d-flex gap-2 flex-wrap">
+    <a href="{{ url_for('admin.audit', actor=profile_entity.uuid) }}" class="btn btn-sm btn-outline-secondary"><i class="bi bi-journal-text" aria-hidden="true"></i> Audit log: changes by this user</a>
+    <a href="{{ url_for('admin.audit', target_type='user', target=profile_entity.uuid) }}" class="btn btn-sm btn-outline-secondary"><i class="bi bi-journal-text" aria-hidden="true"></i> Audit log: changes to this user</a>
+    <button class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#editUserModal">
+      <i class="bi bi-pencil" aria-hidden="true"></i> Edit
+    </button>
+  </div>
   {% endif %}
 </div>
 {% endif %}

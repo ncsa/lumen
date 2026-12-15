@@ -1,0 +1,420 @@
+{% extends "base.html" %}
+{% block title %}Audit log{% endblock %}
+{% block content %}
+<ilw-content>
+<h1>Audit log</h1>
+
+<form id="auditFilters" class="card card-body mb-3" role="search" aria-label="Filter the audit log" novalidate>
+  <div class="row g-2">
+    <div class="col-sm-6 col-lg-3">
+      <label for="f-category" class="form-label small mb-1">Category</label>
+      <select id="f-category" class="form-select form-select-sm">
+        <option value="">Any category</option>
+        {% for c in categories %}<option value="{{ c }}">{{ c }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="col-sm-6 col-lg-3">
+      <label for="f-actor-mode" class="form-label small mb-1">Who</label>
+      <select id="f-actor-mode" class="form-select form-select-sm">
+        <option value="">Anyone</option>
+        <option value="system">System</option>
+        <option value="user">A user…</option>
+      </select>
+    </div>
+    <div class="col-sm-6 col-lg-3" id="f-actor-box" hidden>
+      <label for="f-actor" class="form-label small mb-1">User who made the change</label>
+      <div class="position-relative">
+        <input type="text" id="f-actor" class="form-control form-control-sm" placeholder="Type a name or email…"
+               role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="f-actor-list" autocomplete="off">
+        <ul id="f-actor-list" role="listbox" aria-label="Matching users" class="dropdown-menu w-100 mb-0 p-0"></ul>
+      </div>
+    </div>
+    <div class="col-sm-6 col-lg-3">
+      <label for="f-involves" class="form-label small mb-1">Message names user</label>
+      <div class="position-relative">
+        <input type="text" id="f-involves" class="form-control form-control-sm" placeholder="Type a name or email…"
+               role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="f-involves-list" autocomplete="off">
+        <ul id="f-involves-list" role="listbox" aria-label="Matching users" class="dropdown-menu w-100 mb-0 p-0"></ul>
+      </div>
+    </div>
+    <div class="col-sm-6 col-lg-3">
+      <label for="f-target-type" class="form-label small mb-1">Target</label>
+      <select id="f-target-type" class="form-select form-select-sm">
+        <option value="">Any target</option>
+        {% for t in target_types %}<option value="{{ t }}">{{ t }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="col-sm-6 col-lg-3" id="f-target-box" hidden>
+      <label for="f-target" class="form-label small mb-1" id="f-target-label">Target</label>
+      <div class="position-relative">
+        <input type="text" id="f-target" class="form-control form-control-sm"
+               role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="f-target-list" autocomplete="off">
+        <ul id="f-target-list" role="listbox" aria-label="Matching targets" class="dropdown-menu w-100 mb-0 p-0"></ul>
+      </div>
+    </div>
+    <div class="col-sm-6 col-lg-3" id="f-model-box" hidden>
+      <label for="f-model" class="form-label small mb-1">Model</label>
+      <select id="f-model" class="form-select form-select-sm">
+        <option value="">Any model</option>
+        {% for name in model_names %}<option value="{{ name }}">{{ name }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="col-sm-6 col-lg-3">
+      <label for="f-q" class="form-label small mb-1">Message contains</label>
+      <input type="search" id="f-q" class="form-control form-control-sm">
+    </div>
+    <div class="col-6 col-lg-3">
+      <label for="f-from" class="form-label small mb-1">From</label>
+      <input type="date" id="f-from" class="form-control form-control-sm">
+    </div>
+    <div class="col-6 col-lg-3">
+      <label for="f-to" class="form-label small mb-1">To</label>
+      <input type="date" id="f-to" class="form-control form-control-sm">
+    </div>
+  </div>
+  <div id="f-error" class="text-danger small mt-2" role="alert" aria-live="assertive" hidden></div>
+  <div class="d-flex gap-2 mt-3">
+    <button type="submit" class="btn btn-sm btn-primary">Apply</button>
+    <button type="button" id="f-clear" class="btn btn-sm btn-outline-secondary">Clear filters</button>
+  </div>
+</form>
+
+<div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
+  <div class="d-flex align-items-center gap-2">
+    <label for="perPage" class="text-muted small mb-0">Display</label>
+    <select id="perPage" class="form-select form-select-sm" style="width:auto">
+      <option value="25">25</option>
+      <option value="50">50</option>
+      <option value="100">100</option>
+      <option value="200">200</option>
+    </select>
+    <span class="text-muted small mb-0">results</span>
+  </div>
+  <span id="rangeLabel" class="text-muted small" aria-live="polite"></span>
+</div>
+
+<div class="table-responsive">
+<table class="table table-bordered table-striped table-sm align-middle mb-0" id="auditTable">
+  <caption class="visually-hidden">Audit log of configuration changes: time, who made the change, its target, category and message</caption>
+  <thead class="table-light">
+    <tr>
+      <th scope="col" class="sort-header text-nowrap" id="timeHeader" tabindex="0" aria-sort="descending">Time <span class="sort-arrows" aria-hidden="true"><span class="sa-up">▲</span><span class="sa-dn">▼</span></span></th>
+      <th scope="col">Who</th>
+      <th scope="col">Target</th>
+      <th scope="col">Category</th>
+      <th scope="col">Message</th>
+    </tr>
+  </thead>
+  <tbody id="auditBody">
+    <tr><td colspan="5" class="text-center text-muted py-3">Loading…</td></tr>
+  </tbody>
+</table>
+</div>
+
+<div class="d-flex justify-content-end mt-2">
+  <nav aria-label="Audit log pages"><div id="pagination" class="d-flex gap-1 flex-wrap"></div></nav>
+</div>
+</ilw-content>
+
+<style>
+.sort-header { cursor: pointer; user-select: none; }
+.sort-arrows { display: inline-flex; flex-direction: column; font-size: 0.6em; line-height: 1.1; float: right; margin-left: 6px; margin-top: 2px; }
+.sa-up, .sa-dn { color: #adb5bd; }
+.sort-asc .sa-up { color: #212529; font-weight: 700; }
+.sort-desc .sa-dn { color: #212529; font-weight: 700; }
+#auditBody .audit-message { min-width: 16rem; overflow-wrap: anywhere; }
+#auditBody .btn-link { padding: 0; vertical-align: baseline; text-align: start; }
+</style>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/user-search.js') }}"></script>
+<script>
+(function () {
+  // Filters, paging and order all live in the query string, which is also what the API takes.
+  const FILTERS = ['category', 'actor', 'target_type', 'target', 'involves', 'q', 'from', 'to'];
+  const PICKED = ['user', 'project', 'group'];  // target types chosen from a typeahead
+  const params = new URLSearchParams(location.search);
+  const state = {};
+  FILTERS.forEach(k => { state[k] = params.get(k) || ''; });
+  let page = parseInt(params.get('page') || '1') || 1;
+  let perPage = parseInt(params.get('per_page') || '25') || 25;
+  let order = params.get('order') === 'asc' ? 'asc' : 'desc';
+  let labelsFilled = false;
+
+  const $ = id => document.getElementById(id);
+  const tbody = $('auditBody');
+  const rangeLabel = $('rangeLabel');
+  const paginationEl = $('pagination');
+  const timeHeader = $('timeHeader');
+  const errEl = $('f-error');
+
+  // The picked uuid of each typeahead; typing again clears it.
+  const picked = { actor: '', involves: '', target: '' };
+
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  // ── Filter controls ────────────────────────────────────────────────────
+  function pickerSetup(name, searchUrl) {
+    const input = $('f-' + name);
+    const opts = { inputId: 'f-' + name, listId: 'f-' + name + '-list', searchUrl,
+                   onChoose: (email, item) => { picked[name] = item.id; } };
+    initUserSearch(opts);
+    input.addEventListener('input', () => { picked[name] = ''; });
+    return opts;
+  }
+  pickerSetup('actor', '/admin/api/users/search?q=');
+  pickerSetup('involves', '/admin/api/users/search?q=');
+  const targetSearch = pickerSetup('target', '/admin/api/users/search?q=');
+
+  function showTargetControls() {
+    const type = $('f-target-type').value;
+    $('f-model-box').hidden = type !== 'model';
+    $('f-target-box').hidden = !type || type === 'model';
+    const labels = { user: 'Target user', project: 'Target project', group: 'Target group',
+                     key: 'Key ID', config: 'Config path prefix' };
+    $('f-target-label').textContent = labels[type] || 'Target';
+    $('f-target').placeholder = PICKED.includes(type) ? 'Type a name…' : '';
+    targetSearch.searchUrl = type === 'user' ? '/admin/api/users/search?q='
+      : PICKED.includes(type) ? `/admin/api/audit/targets?type=${type}&q=`
+      : '';
+  }
+  function showActorControls() { $('f-actor-box').hidden = $('f-actor-mode').value !== 'user'; }
+
+  function setControls() {
+    $('f-category').value = state.category;
+    $('f-actor-mode').value = state.actor === 'system' ? 'system' : state.actor ? 'user' : '';
+    picked.actor = state.actor === 'system' ? '' : state.actor;
+    picked.involves = state.involves;
+    $('f-target-type').value = state.target_type;
+    picked.target = PICKED.includes(state.target_type) ? state.target : '';
+    $('f-target').value = PICKED.includes(state.target_type) ? '' : state.target;
+    $('f-model').value = state.target_type === 'model' ? state.target : '';
+    $('f-q').value = state.q;
+    $('f-from').value = state.from;
+    $('f-to').value = state.to;
+    showActorControls();
+    showTargetControls();
+  }
+
+  // After a load, name the users, projects and groups the filters hold (they are uuids in the URL).
+  function fillPickerLabels(refs) {
+    if (labelsFilled) return;
+    labelsFilled = true;
+    const label = ref => ref ? (ref.email || ref.name) : '';
+    if (picked.actor) $('f-actor').value = label(refs['user:' + picked.actor]);
+    if (picked.involves) $('f-involves').value = label(refs['user:' + picked.involves]);
+    if (picked.target) $('f-target').value = label(refs[state.target_type + ':' + picked.target]);
+  }
+
+  function readControls() {
+    const type = $('f-target-type').value;
+    const mode = $('f-actor-mode').value;
+    const next = {
+      category: $('f-category').value,
+      actor: mode === 'system' ? 'system' : mode === 'user' ? picked.actor : '',
+      target_type: type,
+      target: type === 'model' ? $('f-model').value
+        : PICKED.includes(type) ? picked.target : $('f-target').value.trim(),
+      involves: picked.involves,
+      q: $('f-q').value.trim(),
+      from: $('f-from').value,
+      to: $('f-to').value,
+    };
+    // Text typed into a typeahead but never picked from its list names nobody.
+    const unpicked = [
+      mode === 'user' && $('f-actor').value.trim() && !picked.actor,
+      $('f-involves').value.trim() && !picked.involves,
+      PICKED.includes(type) && $('f-target').value.trim() && !picked.target,
+    ].some(Boolean);
+    return unpicked ? null : next;
+  }
+
+  $('f-actor-mode').addEventListener('change', showActorControls);
+  $('f-target-type').addEventListener('change', () => {
+    $('f-target').value = ''; picked.target = ''; showTargetControls();
+  });
+  $('auditFilters').addEventListener('submit', e => {
+    e.preventDefault();
+    const next = readControls();
+    if (!next) {
+      errEl.textContent = 'Choose each user, project or group from its list of suggestions.';
+      errEl.hidden = false;
+      return;
+    }
+    errEl.hidden = true;
+    Object.assign(state, next);
+    page = 1;
+    load();
+  });
+  $('f-clear').addEventListener('click', () => {
+    FILTERS.forEach(k => { state[k] = ''; });
+    ['f-actor', 'f-involves', 'f-target'].forEach(id => { $(id).value = ''; });
+    errEl.hidden = true;
+    setControls();
+    page = 1;
+    load();
+  });
+
+  function applyTarget(type, ref, ent) {
+    state.target_type = type;
+    state.target = ref;
+    setControls();
+    if (PICKED.includes(type)) $('f-target').value = ent.email || ent.name;
+    page = 1;
+    load();
+    $('f-target-type').focus();
+  }
+
+  // ── Rendering ──────────────────────────────────────────────────────────
+  // A reference as text, or as a link when it still resolves. Never innerHTML:
+  // names and messages are user-supplied.
+  function refNode(ref) {
+    if (!ref.url) return el('span', '', ref.name);
+    const a = el('a', '', ref.name);
+    a.href = ref.url;
+    return a;
+  }
+
+  const TOKEN = /\[(user|project|group):([^\]\s]+)\]/g;
+  function messageNodes(message, refs) {
+    const nodes = [];
+    let last = 0;
+    for (const m of message.matchAll(TOKEN)) {
+      if (m.index > last) nodes.push(document.createTextNode(message.slice(last, m.index)));
+      const ref = refs[m[1] + ':' + m[2]];
+      nodes.push(ref ? refNode(ref) : document.createTextNode(m[0]));
+      last = m.index + m[0].length;
+    }
+    if (last < message.length) nodes.push(document.createTextNode(message.slice(last)));
+    return nodes;
+  }
+
+  function whoCell(entry, refs) {
+    const td = el('td');
+    if (!entry.actor) { td.appendChild(el('span', 'text-muted', 'System')); return td; }
+    const ref = refs[entry.actor];
+    td.appendChild(refNode(ref));
+    if (ref.email) { td.appendChild(el('br')); td.appendChild(el('span', 'text-muted small', ref.email)); }
+    return td;
+  }
+
+  function targetCell(entry, refs) {
+    const td = el('td');
+    if (!entry.target_type) { td.textContent = '—'; return td; }
+    td.append(el('span', 'text-muted small', entry.target_type), ' ');
+    if (!entry.target) return td;
+    const ref = refs[entry.target];
+    // Only what still exists can be filtered on: an erased user or a deleted thing shows as text.
+    if (!ref.url && ref.type !== 'config') { td.appendChild(el('span', '', ref.name)); return td; }
+    const btn = el('button', 'btn btn-link btn-sm', ref.name);
+    btn.type = 'button';
+    btn.setAttribute('aria-label', `Show changes to ${entry.target_type} ${ref.name}`);
+    btn.addEventListener('click', () => applyTarget(entry.target_type, entry.target_ref, ref));
+    td.appendChild(btn);
+    return td;
+  }
+
+  function renderRows(data) {
+    tbody.replaceChildren();
+    if (!data.entries.length) {
+      const td = el('td', 'text-center text-muted py-3', 'No audit log entries match.');
+      td.colSpan = 5;
+      tbody.appendChild(el('tr')).appendChild(td);
+      return;
+    }
+    for (const entry of data.entries) {
+      const tr = el('tr');
+      const time = el('td', 'text-nowrap');
+      const span = el('span', 'local-datetime');
+      span.dataset.utc = entry.time;
+      time.appendChild(span);
+      tr.appendChild(time);
+      tr.appendChild(whoCell(entry, data.refs));
+      tr.appendChild(targetCell(entry, data.refs));
+      tr.appendChild(el('td')).appendChild(el('span', 'badge text-bg-secondary', entry.category));
+      const msg = el('td', 'audit-message');
+      msg.append(...messageNodes(entry.message, data.refs));
+      tr.appendChild(msg);
+      tbody.appendChild(tr);
+    }
+    window.renderLocalDatetimes(tbody);
+  }
+
+  function renderPagination(total) {
+    paginationEl.replaceChildren();
+    const pages = Math.ceil(total / perPage);
+    if (pages <= 1) return;
+    const btn = (p, label, disabled, active, aria) => {
+      const b = el('button', `btn btn-sm ${active ? 'btn-primary' : 'btn-outline-secondary'}`, String(label));
+      b.type = 'button';
+      b.disabled = disabled;
+      if (aria) b.setAttribute('aria-label', aria);
+      if (active) b.setAttribute('aria-current', 'page');
+      b.addEventListener('click', () => { page = p; load(); });
+      paginationEl.appendChild(b);
+    };
+    const gap = () => paginationEl.appendChild(el('span', 'px-1 text-muted', '…'));
+    btn(page - 1, '«', page === 1, false, 'Previous page');
+    const start = Math.max(1, page - 3), end = Math.min(pages, page + 3);
+    if (start > 1) { btn(1, 1, false, false); if (start > 2) gap(); }
+    for (let p = start; p <= end; p++) btn(p, p, false, p === page);
+    if (end < pages) { if (end < pages - 1) gap(); btn(pages, pages, false, false); }
+    btn(page + 1, '»', page === pages, false, 'Next page');
+  }
+
+  function query() {
+    const p = new URLSearchParams({ page, per_page: perPage, order });
+    FILTERS.forEach(k => { if (state[k]) p.set(k, state[k]); });
+    return p;
+  }
+
+  // A date picked in the browser covers that local day: send its bounds in UTC.
+  function localDayStart(value, plusDays) {
+    const [y, m, d] = value.split('-').map(Number);
+    return new Date(y, m - 1, d + plusDays).toISOString();
+  }
+
+  function load() {
+    const p = query();
+    history.replaceState(null, '', '?' + p.toString());
+    if (state.from) p.set('from', localDayStart(state.from, 0));
+    if (state.to) p.set('to', localDayStart(state.to, 1));
+    timeHeader.classList.toggle('sort-asc', order === 'asc');
+    timeHeader.classList.toggle('sort-desc', order === 'desc');
+    timeHeader.setAttribute('aria-sort', order === 'asc' ? 'ascending' : 'descending');
+    fetch('/admin/api/audit?' + p.toString())
+      .then(r => r.ok ? r.json() : Promise.reject(r))
+      .then(data => {
+        perPage = data.per_page;
+        $('perPage').value = String(perPage);
+        const first = (data.page - 1) * data.per_page + 1;
+        const last = Math.min(data.page * data.per_page, data.total);
+        rangeLabel.textContent = data.total
+          ? `Showing ${first.toLocaleString()} to ${last.toLocaleString()} of ${data.total.toLocaleString()} entries`
+          : 'No entries found';
+        fillPickerLabels(data.refs);
+        renderRows(data);
+        renderPagination(data.total);
+      })
+      .catch(() => {
+        rangeLabel.textContent = 'Failed to load the audit log.';
+        tbody.replaceChildren();
+      });
+  }
+
+  function flipOrder() { order = order === 'desc' ? 'asc' : 'desc'; page = 1; load(); }
+  timeHeader.addEventListener('click', flipOrder);
+  timeHeader.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); flipOrder(); } });
+  $('perPage').addEventListener('change', () => { perPage = parseInt($('perPage').value); page = 1; load(); });
+
+  setControls();
+  load();
+})();
+</script>
+{% endblock %}
