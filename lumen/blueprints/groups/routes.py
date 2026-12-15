@@ -20,7 +20,7 @@ from lumen.models.group_member import (
 )
 from lumen.models.group_rule import GroupRule
 from lumen.models.lookups import group_by_uuid_or_404
-from lumen.services.audit import format_changes, group_ref, record_audit, user_ref
+from lumen.services.audit import format_changes, group_ref, join_changes, record_audit, text_change, user_ref
 
 groups_bp = Blueprint("groups", __name__)
 
@@ -130,20 +130,6 @@ def _parse_rules(raw):
     return rows, None
 
 
-def _text_change(field, old, new):
-    """``field: (set)`` / ``(cleared)`` / ``(changed)`` for free text, or "" when unchanged.
-
-    A group's name and description are typed by people and can hold a name, an email
-    or a secret. Erasure only scrubs ``[user:…]`` tokens, so the text itself is never
-    written; the viewer shows the group's current name through its target.
-    """
-    if (old or None) == (new or None):
-        return ""
-    if not old:
-        return f"{field}: (set)"
-    return f"{field}: (cleared)" if not new else f"{field}: (changed)"
-
-
 def _rules_change(old_rules, new_rules):
     """The ``rules: …`` part of an audit message, or "" when the rule set is unchanged.
 
@@ -161,11 +147,6 @@ def _rules_change(old_rules, new_rules):
     if len(old) == len(new):
         return "rules: (changed)"
     return f"rules: {len(old)} → {len(new)}"
-
-
-def _join(*parts):
-    """Audit message parts joined with "; ", leaving out the empty ones."""
-    return "; ".join(p for p in parts if p)
 
 
 def _member_count_sq(group_ids=None):
@@ -377,9 +358,9 @@ def update_group(gid):
     if "active" in data:
         group.active = bool(data["active"])
 
-    changes = _join(
-        _text_change("name", before["name"], group.name),
-        _text_change("description", before["description"], group.description),
+    changes = join_changes(
+        text_change("name", before["name"], group.name),
+        text_change("description", before["description"], group.description),
         format_changes({"active": (before["active"], group.active)}),
     )
     if changes:
@@ -454,9 +435,9 @@ def create_group():
         if owner_user:
             db.session.add(GroupMember(group_id=group.id, entity_id=owner_user.id, is_owner=True))
         # Fields still at their default (no owner, auto-join off, no rules) are left out.
-        record_audit("group", "created: " + _join(
-            _text_change("name", None, group.name),
-            _text_change("description", None, group.description),
+        record_audit("group", "created: " + join_changes(
+            text_change("name", None, group.name),
+            text_change("description", None, group.description),
             format_changes({"active": (None, group.active), "owner": (None, owner_user),
                             "auto_join": (False, auto_join)}),
             _rules_change([], rules),
@@ -527,7 +508,7 @@ def set_group_rules(gid):
             .values(config_managed=False)
         )
 
-    changes = _join(
+    changes = join_changes(
         format_changes({"auto_join": (group.auto_join, auto_join)}),
         _rules_change(group.rules, rules),
     )
@@ -552,7 +533,7 @@ def delete_group(gid):
     _require_group_admin(entity_id, gid)
     if group.active:
         owner = get_group_owner(gid)
-        # The name is left out like everywhere else (see _text_change); the target names the group.
+        # The name is left out like everywhere else (see text_change); the target names the group.
         record_audit("group", f"deleted (owner {user_ref(owner)})" if owner else "deleted", target=group)
     group.active = False
     db.session.commit()

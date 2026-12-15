@@ -1129,11 +1129,15 @@ def _delete_entity_enforcing_fks(app, entity_id):
         from sqlalchemy import delete
 
         from lumen.extensions import db
+        from lumen.models.audit_log import AuditLog
         from lumen.models.entity import Entity
         conn = db.engine.connect()
         try:
             conn.exec_driver_sql("PRAGMA foreign_keys=ON")
             assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+            # The audit actor FK is ON DELETE RESTRICT (only erase-entity may remove a user
+            # who acted), so drop the rows the setup wrote before the raw delete.
+            conn.execute(delete(AuditLog).where(AuditLog.actor_entity_id == entity_id))
             conn.execute(delete(Entity).where(Entity.id == entity_id))
             conn.commit()
         finally:

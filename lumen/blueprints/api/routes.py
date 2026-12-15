@@ -11,7 +11,6 @@ from urllib.parse import quote
 import openai
 from flask import Blueprint, Response, current_app, g, jsonify, request
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 
 from lumen.blueprints.help.routes import DOCS_DIR, _substitute_actual_host
 from lumen.blueprints.metrics.middleware import observe_stream_abort
@@ -25,12 +24,15 @@ from lumen.extensions import (
     resolve_chat_limit,
 )
 from lumen.models.api_key import KEY_TYPE_NORMAL
+from lumen.models.entity import Entity
 from lumen.models.entity_balance import EntityBalance
 from lumen.models.entity_manager import get_project_role
 from lumen.models.entity_model_consent import EntityModelConsent
 from lumen.models.model_config import accepts_audio_input, is_embedding_model
 from lumen.services import model_cache, request_rates
 from lumen.services.api_auth import KeyRejected, resolve_api_key
+from lumen.services.audit import format_changes, record_audit
+from lumen.services.consent import fill_consent
 from lumen.services.cost import calculate_audio_cost, calculate_cost, usage_tokens
 from lumen.services.crypto import cache_salt_for_entity
 from lumen.services.live_state import get_live_state
@@ -53,7 +55,6 @@ from lumen.services.llm import (
 )
 from lumen.services.model_resolver import resolve_model_config
 from lumen.services.wsgi_disconnect import client_disconnect_event
-from lumen.timeutils import utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -637,39 +638,12 @@ def acknowledge_model(model_id):
             return _err("models for this project are acknowledged by a project owner or manager",
                         "permission_error", HTTPStatus.FORBIDDEN)
 
-    row = db.session.execute(select(EntityModelConsent).filter_by(entity_id=entity_id, model_config_id=config.id)).scalar_one_or_none()
-    if config.needs_ack or config.early_access:
-        now = utcnow()
-
-        def fill_missing(r):
-            if config.needs_ack and r.consented_at is None:
-                r.consented_at = now
-            if config.early_access and r.early_access_at is None:
-                r.early_access_at = now
-
-        if row is None:
-            row = EntityModelConsent(entity_id=entity_id, model_config_id=config.id)
-            fill_missing(row)
-            # Race-safe first insert (savepoint + IntegrityError): two
-            # concurrent first acks — overlapping retries, or two keys of one
-            # entity — would otherwise make the loser's commit raise
-            # IntegrityError and 500 instead of the promised idempotent 200.
-            try:
-                with db.session.begin_nested():
-                    db.session.add(row)
-            except IntegrityError:
-                # The winner's row may satisfy only some requirements (e.g. an
-                # earlier ack before the model gained early_access), so fill in
-                # whatever it lacks. If it vanished (winner aborted), the
-                # requirement is honestly open.
-                row = db.session.execute(
-                    select(EntityModelConsent).filter_by(entity_id=entity_id, model_config_id=config.id)
-                ).scalar_one_or_none()
-                if row is not None:
-                    fill_missing(row)
-        else:
-            fill_missing(row)
-        db.session.commit()
+    # Each missing timestamp is set by one transaction only (see fill_consent), so a
+    # repeat or a concurrent call that loses the race reports, and records, nothing.
+    row, changes = fill_consent(entity_id, config)
+    if changes:
+        _audit_consent(config, format_changes(changes))
+    db.session.commit()
 
     tags, acknowledged_at, notice = _ack_fields(config, row)
     resp = {
@@ -682,6 +656,18 @@ def acknowledge_model(model_id):
     if tags and notice:
         resp["notice"] = notice
     return jsonify(resp)
+
+
+def _audit_consent(config, changes):
+    """Record an API acknowledgement, targeting the consenting entity (the key's user or project).
+
+    The actor is the person behind the key: the user for a user key, the key's creator
+    for a project key (acknowledge_model has already checked that one exists).
+    """
+    entity = g.entity
+    actor = entity if entity.entity_type != "project" else db.session.get(Entity, g.api_key.created_by_entity_id)
+    record_audit("project" if entity.entity_type == "project" else "user",
+                 f"model {config.model_name} {changes} (api)", actor=actor, target=entity)
 
 
 def _snapshot_unavailable():
