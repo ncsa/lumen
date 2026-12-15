@@ -71,7 +71,7 @@ def test_create_writes_one_row(app, admin_client, admin_user):
     resp = admin_client.post("/groups", json={"name": "staff"})
     assert resp.status_code == HTTPStatus.CREATED
     assert _rows(app) == [
-        ("group", admin_user["id"], "group", resp.get_json()["id"], "created: name: — → staff; active: — → on"),
+        ("group", admin_user["id"], "group", resp.get_json()["id"], "created: name: (set); active: — → on"),
     ]
 
 
@@ -85,8 +85,8 @@ def test_create_with_owner_rules_and_pool(app, admin_client, admin_user, test_us
     gid = resp.get_json()["id"]
     assert _rows(app) == [
         ("group", admin_user["id"], "group", gid,
-         f"created: name: — → lab; description: — → the lab; active: — → on; owner: — → [user:{test_user['uuid']}]; "
-         "rules: — → affiliation equals"),
+         f"created: name: (set); description: (set); active: — → on; owner: — → [user:{test_user['uuid']}]; "
+         "rules: 0 → 1"),
         ("coins", admin_user["id"], "group", gid,
          "max_coins: — → 100; refresh_coins: — → 10; starting_coins: — → 100"),
     ]
@@ -122,7 +122,7 @@ def test_update_writes_one_row(app, owner_client, test_user):
     _, guuid = _group(app, "staff", owner_id=test_user["id"])
     resp = owner_client.patch(f"/groups/{guuid}", json={"name": "staff-2", "active": False})
     assert resp.status_code == HTTPStatus.OK
-    assert _rows(app) == [("group", test_user["id"], "group", guuid, "name: staff → staff-2; active: on → off")]
+    assert _rows(app) == [("group", test_user["id"], "group", guuid, "name: (changed); active: on → off")]
 
 
 def test_noop_update_writes_nothing(app, owner_client, test_user):
@@ -193,14 +193,14 @@ def test_toggle_writes_one_row(app, owner_client, test_user):
     ]
 
 
-def test_delete_keeps_name_and_owner_and_a_repeat_writes_nothing(app, owner_client, test_user):
+def test_delete_keeps_the_owner_and_a_repeat_writes_nothing(app, owner_client, test_user):
     _, guuid = _group(app, "staff", owner_id=test_user["id"])
     resp = owner_client.delete(f"/groups/{guuid}")
     assert resp.status_code == HTTPStatus.NO_CONTENT
     resp = owner_client.delete(f"/groups/{guuid}")
     assert resp.status_code == HTTPStatus.NO_CONTENT
     assert _rows(app) == [
-        ("group", test_user["id"], "group", guuid, f"deleted (name staff, owner [user:{test_user['uuid']}])"),
+        ("group", test_user["id"], "group", guuid, f"deleted (owner [user:{test_user['uuid']}])"),
     ]
 
 
@@ -208,7 +208,7 @@ def test_delete_of_an_ownerless_group(app, admin_client, admin_user):
     _, guuid = _group(app, "staff")
     resp = admin_client.delete(f"/groups/{guuid}")
     assert resp.status_code == HTTPStatus.NO_CONTENT
-    assert _rows(app) == [("group", admin_user["id"], "group", guuid, "deleted (name staff)")]
+    assert _rows(app) == [("group", admin_user["id"], "group", guuid, "deleted")]
 
 
 def test_rules_write_one_row_and_a_repeat_writes_nothing(app, admin_client, admin_user):
@@ -227,12 +227,12 @@ def test_rules_write_one_row_and_a_repeat_writes_nothing(app, admin_client, admi
     assert resp.status_code == HTTPStatus.OK
     row = ("group", admin_user["id"], "group", guuid)
     assert _rows(app) == [
-        (*row, "auto_join: off → on; rules: — → affiliation equals, email contains"),
-        (*row, "auto_join: on → off; rules: affiliation equals, email contains → affiliation equals"),
+        (*row, "auto_join: off → on; rules: 0 → 2"),
+        (*row, "auto_join: on → off; rules: 2 → 1"),
     ]
 
 
-def test_a_rule_value_change_alone_records_a_change_and_a_reorder_records_nothing(app, admin_client, admin_user):
+def test_a_rule_change_that_keeps_the_count_records_a_change_and_a_reorder_records_nothing(app, admin_client, admin_user):
     _, guuid = _group(app, "staff")
     rules = [{"field": "affiliation", "match": "equals", "value": "staff"},
              {"field": "email", "match": "contains", "value": "@x.edu"}]
@@ -241,7 +241,7 @@ def test_a_rule_value_change_alone_records_a_change_and_a_reorder_records_nothin
         assert resp.status_code == HTTPStatus.OK
     row = ("group", admin_user["id"], "group", guuid)
     assert _rows(app) == [
-        (*row, "auto_join: off → on; rules: — → affiliation equals, email contains"),
+        (*row, "auto_join: off → on; rules: 0 → 2"),
         (*row, "rules: (changed)"),
     ]
 
@@ -265,8 +265,7 @@ def test_rule_values_never_reach_the_log_before_or_after_erasure(app, admin_clie
         traces = [(u.name, u.email) for u in users]
         assert_audit_free_of(*users, secret, other_secret)
         assert [r[4] for r in audit_rows()] == [
-            "created: name: — → lab; active: — → on; auto_join: off → on; "
-            "rules: — → client_secret equals, email equals",
+            "created: name: (set); active: — → on; auto_join: off → on; rules: 0 → 2",
             "rules: (changed)",
         ]
 
@@ -276,6 +275,44 @@ def test_rule_values_never_reach_the_log_before_or_after_erasure(app, admin_clie
     with app.app_context():
         assert_audit_free_of(*(t for pair in traces for t in pair), test_user["uuid"], secret, other_secret)
         assert len(audit_rows()) == 3
+
+
+def test_group_free_text_never_reaches_the_log_before_or_after_erasure(app, admin_client, test_user, second_user):
+    """A name, description or rule field can hold an email or a secret; none of that text is written."""
+    secret = "group-secret-H2NV"
+    resp = admin_client.post("/groups", json={
+        "name": "Contact testuser@example.com", "description": f"Ask Test User, key {secret}",
+        "auto_join": True, "rules": [{"field": "testuser@example.com", "match": "equals", "value": "x"}],
+    })
+    assert resp.status_code == HTTPStatus.CREATED
+    guuid = resp.get_json()["id"]
+    resp = admin_client.patch(f"/groups/{guuid}", json={
+        "name": "Contact bertha.second@example.com", "description": "Ask Bertha Second",
+    })
+    assert resp.status_code == HTTPStatus.OK
+    resp = admin_client.put(f"/groups/{guuid}/rules", json={"auto_join": True, "rules": [
+        {"field": "bertha.second@example.com", "match": "equals", "value": "x"},
+    ]})
+    assert resp.status_code == HTTPStatus.OK
+    resp = admin_client.patch(f"/groups/{guuid}", json={"description": ""})
+    assert resp.status_code == HTTPStatus.OK
+    with app.app_context():
+        users = [db.session.get(Entity, test_user["id"]), db.session.get(Entity, second_user["id"])]
+        traces = [t for u in users for t in (u.name, u.email)]
+        assert_audit_free_of(*users, secret, "Contact", "Ask")
+        assert [r[4] for r in audit_rows()] == [
+            "created: name: (set); description: (set); active: — → on; auto_join: off → on; rules: 0 → 1",
+            "name: (changed); description: (changed)",
+            "rules: (changed)",
+            "description: (cleared)",
+        ]
+
+    result = app.test_cli_runner().invoke(erase_entity_cmd, [test_user["uuid"], "--yes"])
+
+    assert result.exit_code == 0, result.output
+    with app.app_context():
+        assert_audit_free_of(*traces, test_user["uuid"], secret, "Contact", "Ask")
+        assert len(audit_rows()) == 5
 
 
 @pytest.mark.parametrize("payload, status", [
@@ -448,6 +485,24 @@ def test_saving_the_same_max_on_a_group_pool_records_starting_coins(app, admin_c
     with app.app_context():
         limit = db.session.execute(select(GroupLimit).filter_by(group_id=gid)).scalar_one()
         assert (limit.max_coins, limit.starting_coins) == (50, 50)
+
+
+def test_a_signed_zero_save_over_a_zero_pool_writes_nothing(app, admin_client, test_user):
+    """-0 and 0.000000 store as 0, so saving them over an all-zero pool changes nothing."""
+    gid, guuid = _group(app, "staff")
+    with app.app_context():
+        db.session.add(EntityLimit(entity_id=test_user["id"], max_coins=0, refresh_coins=0, starting_coins=0))
+        db.session.add(GroupLimit(group_id=gid, max_coins=0, refresh_coins=0, starting_coins=0))
+        db.session.commit()
+    for url in (f"/admin/users/{test_user['uuid']}", f"/groups/{guuid}"):
+        resp = admin_client.patch(url, json={"max_coins": "-0", "refresh_coins": "-0.000000"})
+        assert resp.status_code == HTTPStatus.OK
+    assert _rows(app) == []
+    with app.app_context():
+        user_pool = db.session.execute(select(EntityLimit).filter_by(entity_id=test_user["id"])).scalar_one()
+        group_pool = db.session.execute(select(GroupLimit).filter_by(group_id=gid)).scalar_one()
+        for pool in (user_pool, group_pool):
+            assert (pool.max_coins, pool.refresh_coins, pool.starting_coins) == (0, 0, 0)
 
 
 def test_coin_values_beyond_six_decimals_are_refused(app, admin_client, admin_user, test_user):
