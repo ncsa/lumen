@@ -604,6 +604,7 @@ def set_key_ttl(api_key: APIKey):
         current = _key_expiry_state(api_key.id)
         if current.revoked_at is not None or current.expires_at == expires_at:
             break
+        # "= NULL" is never true in SQL, so a key with no expiry is matched with IS NULL.
         same_expiry = (APIKey.expires_at.is_(None) if current.expires_at is None
                        else APIKey.expires_at == current.expires_at)
         if db.session.execute(

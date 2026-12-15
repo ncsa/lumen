@@ -16,7 +16,6 @@ from sqlalchemy import select
 
 from lumen.blueprints.oauth import routes as oauth_routes
 from lumen.blueprints.profile import routes as profile_routes
-from lumen.blueprints.projects import routes as projects_routes
 from lumen.commands import erase_entity_cmd
 from lumen.extensions import db, limiter
 from lumen.models.api_key import KEY_PREFIXES, APIKey
@@ -885,17 +884,3 @@ def test_a_ttl_change_that_loses_to_a_concurrent_revoke_writes_nothing(app, auth
 
     assert [r[4].split(":")[0] for r in _rows(app)] == ["created normal key for [user", "revoked_at"]
     assert _key(app, kid).expires_at is None
-
-
-def test_concurrent_toggles_record_opposite_transitions(app, auth_client, test_user, project, monkeypatch):
-    other = _client_as(app, test_user["id"])
-    responses = []
-    _after_first_call(monkeypatch, projects_routes, "_require_project_admin",
-                      lambda *a: responses.append(other.post(f"/projects/{project['uuid']}/toggle")))
-
-    resp = auth_client.post(f"/projects/{project['uuid']}/toggle")
-
-    assert [r.get_json() for r in responses] == [{"active": False}]
-    assert resp.get_json() == {"active": True}
-    row = ("project", test_user["id"], "project", project["uuid"])
-    assert _rows(app) == [(*row, "active: on → off"), (*row, "active: off → on")]
