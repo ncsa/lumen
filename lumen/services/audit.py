@@ -6,7 +6,6 @@ the log is viewed. Projects and groups appear as ``[project:<uuid>]`` /
 ``[group:<uuid>]`` the same way.
 """
 
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -67,14 +66,20 @@ def record_audit(category, message, actor=None, target=None):
     system) outside a request. Routes authenticated by an API key pass it
     explicitly, because there ``g.entity`` can be a project. ``target`` is what
     the change affected: an Entity (user or project), Group, APIKey or
-    ModelConfig, or a ``("config", path)`` tuple.
+    ModelConfig, or a ``("config", path)`` tuple. Every email address in the
+    message becomes ``(email)``, and a target whose id holds one is stored
+    without its id.
     """
     if actor is None and has_request_context():
         actor = g.get("entity")
     target_type, target_ref = _target(target)
+    # Erasure can only scrub [user:…] tokens, so no email address is ever stored: one
+    # in a model name, alias, endpoint URL or config key would outlive the user.
+    if target_ref is not None and _email_spans(target_ref):
+        target_ref = None
     db.session.add(AuditLog(
         category=category,
-        message=message,
+        message=redact_emails(message),
         actor_entity_id=actor.id if actor is not None else None,
         target_type=target_type,
         target_ref=target_ref,
@@ -131,7 +136,44 @@ def key_created_message(api_key, owner, via=""):
 # so no row holds an address that erasure could not scrub. Both forms of app.dev_user
 # (an email, or a mapping with one) are covered by the path.
 IDENTITY_PATHS = frozenset({"admins", "app.dev_user", "app.email_themes"})
-_EMAIL = re.compile(r"[^\s@:/]+@[^\s@]+\.[^\s@]+")
+EMAIL_PLACEHOLDER = "(email)"
+
+
+def _email_spans(text):
+    """``(start, end)`` of every email address in ``text``, in one linear pass.
+
+    An address is a run of characters other than whitespace, ``@``, ``:`` and ``/``,
+    then ``@``, then a domain (letters, digits, ``.`` and ``-``) that has a dot with
+    a character on each side. Each scan stops at the neighbouring ``@``, so every
+    character is looked at a bounded number of times, however long the text.
+    """
+    spans = []
+    at = text.find("@")
+    while at != -1:
+        start, floor = at, spans[-1][1] if spans else 0
+        while start > floor and not text[start - 1].isspace() and text[start - 1] not in "@:/":
+            start -= 1
+        end = at + 1
+        while end < len(text) and (text[end].isalnum() or text[end] in ".-"):
+            end += 1
+        while end > at + 1 and text[end - 1] in ".-":  # a full stop ending a sentence
+            end -= 1
+        if start < at and "." in text[at + 2:end - 1]:
+            spans.append((start, end))
+        at = text.find("@", at + 1)
+    return spans
+
+
+def redact_emails(text):
+    """``text`` with every email address replaced by ``(email)``."""
+    spans = _email_spans(text)
+    if not spans:
+        return text
+    parts, last = [], 0
+    for start, end in spans:
+        parts += [text[last:start], EMAIL_PLACEHOLDER]
+        last = end
+    return "".join(parts) + text[last:]
 
 
 @dataclass(frozen=True)
@@ -150,6 +192,8 @@ class _Literal:
 
 
 _UNSET = _Literal("(unset)")
+# The path config_changes reports top-level keys holding an email address under.
+EMAIL_KEYS_PATH = "(keys with an email address)"
 
 
 def _under(field, paths):
@@ -229,7 +273,7 @@ def format_changes(changes):
 
 
 def _names_someone(text):
-    return isinstance(text, str) and _EMAIL.search(text) is not None
+    return isinstance(text, str) and bool(_email_spans(text))
 
 
 def _list_key(items):
@@ -254,7 +298,14 @@ def _flatten(value, path, out):
         # Opaque: its keys and values are never looked at, however it is shaped.
         out[path] = _Hidden(value)
     elif isinstance(value, Mapping) and value:
-        if path and any(_names_someone(key) for key in value):
+        if not path and any(_names_someone(key) for key in value):
+            # Top-level keys holding an address go into one opaque entry; the rest as usual.
+            named = {k: v for k, v in value.items() if _names_someone(k)}
+            out[EMAIL_KEYS_PATH] = _Hidden(named)
+            for key, item in value.items():
+                if key not in named:
+                    _flatten(item, str(key), out)
+        elif any(_names_someone(key) for key in value):
             out[path] = _Hidden(value)  # keyed by email address, like app.email_themes
         else:
             for key, item in value.items():
