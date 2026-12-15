@@ -14,12 +14,14 @@ import pytest
 import yaml
 from sqlalchemy import select
 
-from lumen.commands import _deactivate_removed_models, init_db_cmd, reassign_model_cmd, sync_models_from_yaml
+from lumen.commands import init_db_cmd, reassign_model_cmd, sync_models_from_yaml
 from lumen.extensions import db
 from lumen.models.api_key import KEY_TYPE_NORMAL, APIKey
 from lumen.models.audit_log import AuditLog
 from lumen.models.entity import Entity
+from lumen.models.model_config import ModelConfig
 from lumen.services import key_expiry
+from lumen.services.audit import _UNSET as UNSET
 from lumen.services.audit import config_changes, record_config_change
 from lumen.timeutils import utcnow
 from tests.conftest import assert_audit_free_of, audit_rows
@@ -59,9 +61,9 @@ def test_config_changes_lists_changed_leaves_as_dotted_paths():
     assert config_changes(old, new) == {
         "app.name": ("A", "B"),
         "rate_limiting.chat": ("60/minute", "120/minute"),
-        "chat.remove": (None, "hide"),
+        "chat.remove": (UNSET, "hide"),
     }
-    assert config_changes(new, old)["chat.remove"] == ("hide", None)
+    assert config_changes(new, old)["chat.remove"] == ("hide", UNSET)
     assert config_changes(old, old) == {}
     assert config_changes(None, {}) == {}
 
@@ -71,7 +73,7 @@ def test_config_changes_keys_models_by_name_and_endpoints_by_url():
     new = {"models": [_model("m2"), _model("m1", input_cost=5, input_modalities=["text", "image"])]}
     assert config_changes(old, new) == {
         "models[m1].input_cost_per_million": (1, 5),
-        "models[m1].input_modalities": (None, ["text", "image"]),
+        "models[m1].input_modalities": (UNSET, ["text", "image"]),
     }
     new["models"][1]["endpoints"][0]["api_key"] = KEY_B
     assert "models[m1].endpoints[http://a/v1].api_key" in config_changes(old, new)
@@ -97,7 +99,44 @@ def test_record_config_change_masks_secrets_and_targets_the_first_section(app):
     assert (category, actor, target_type, target_ref) == ("config", None, "config", "oauth2")
     assert message == ("oauth2.client_id: c1 → c2; oauth2.client_secret: (changed); "
                        "models[m1].endpoints[http://a/v1].api_key: (changed); "
-                       "app.database.url.nested: (changed); app.database.url: (changed)")
+                       "app.database.url: (changed)")
+
+
+@pytest.mark.parametrize("secret", [
+    {"value": "private-" + SECRET},
+    ["private-" + SECRET],
+    "private-" + SECRET,
+])
+def test_a_secret_of_any_shape_is_opaque(app, secret):
+    """A mapping or list where a secret belongs is never descended into, on either side of a change."""
+    with_secret = {"version": 3, "models": [_model(api_key=secret)], "oauth2": {"client_secret": secret}}
+    plain = {"version": 3, "models": [_model(api_key="other")], "oauth2": {"client_secret": "other"}}
+    with app.app_context():
+        for old, new in ((plain, with_secret), (with_secret, plain)):
+            assert record_config_change(old, new) is True
+        db.session.commit()
+        rows = audit_rows()
+    assert_audit_free_of("private-" + SECRET, "value")
+    assert [r[4] for r in rows] == [
+        "models[m1].endpoints[http://a/v1].api_key: (changed); oauth2.client_secret: (changed)",
+    ] * 2
+
+
+def test_null_and_absent_are_different_values(app):
+    """A key set to null where it was absent (or the reverse) is a change, rendered so it shows."""
+    assert config_changes({"app": {}}, {"app": {"config_editor": None}}) != {}
+    with app.app_context():
+        record_config_change({"app": {"name": "L"}}, {"app": {"name": "L", "config_editor": None}})
+        record_config_change({"app": {"name": "L", "config_editor": None}}, {"app": {"name": "L"}})
+        record_config_change({"app": {"x": [], "n": 1}}, {"app": {"n": 1}})
+        record_config_change({"app": {"x": {}}}, {"app": {"x": None}})
+        db.session.commit()
+        assert [r[4] for r in audit_rows()] == [
+            "app.config_editor: (unset) → null",
+            "app.config_editor: null → (unset)",
+            "app.x: [] → (unset)",
+            "app.x: {} → null",
+        ]
 
 
 def test_record_config_change_writes_nothing_when_equal(app):
@@ -176,8 +215,32 @@ def test_a_model_removed_from_the_config_is_recorded_as_disabled(app):
     assert _sync(app, _model("m1"))[1:] == []
     with app.app_context():
         assert len(audit_rows()) == 1
-        _deactivate_removed_models({"m1"}, "x: ")
-        assert len(db.session.new) == 0
+
+
+def _aliases(app):
+    with app.app_context():
+        return {c.model_name: sorted(a.alias for a in c.aliases)
+                for c in db.session.execute(select(ModelConfig)).scalars()}
+
+
+@pytest.mark.parametrize("taker_first", [True, False])
+def test_an_alias_moved_between_models_is_recorded_on_both(app, taker_first):
+    """An alias moving from B to A shows as −latest on B and +latest on A, in either YAML order."""
+    a, b = _model("a", url="http://a/v1"), _model("b", url="http://b/v1", aliases=["latest"])
+    _sync(app, a, b)
+    with app.app_context():
+        db.session.execute(AuditLog.__table__.delete())
+        db.session.commit()
+    a_new, b_new = {**a, "aliases": ["latest"]}, {**b, "aliases": []}
+    models = (a_new, b_new) if taker_first else (b_new, a_new)
+    rows = _sync(app, *models)
+    assert sorted(rows, key=lambda r: r[3]) == [
+        ("model", None, "model", "a", "config.yaml sync (reload): aliases: +latest"),
+        ("model", None, "model", "b", "config.yaml sync (reload): aliases: −latest"),
+    ]
+    assert _aliases(app) == {"a": ["latest"], "b": []}
+    # The same config again changes nothing and writes nothing.
+    assert _sync(app, *models) == rows
 
 
 def test_an_unknown_source_is_refused(app):

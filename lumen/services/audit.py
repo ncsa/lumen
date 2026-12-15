@@ -6,7 +6,9 @@ the log is viewed. Projects and groups appear as ``[project:<uuid>]`` /
 ``[group:<uuid>]`` the same way.
 """
 
+import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 
 from flask import g, has_request_context
@@ -125,10 +127,42 @@ def key_created_message(api_key, owner, via=""):
     return f"created {api_key.key_type} key for {_render(owner)}{via}, {expiry}"
 
 
+# config.yaml paths whose values name users by email: their changes show only as "(changed)",
+# so no row holds an address that erasure could not scrub. Both forms of app.dev_user
+# (an email, or a mapping with one) are covered by the path.
+IDENTITY_PATHS = frozenset({"admins", "app.dev_user", "app.email_themes"})
+_EMAIL = re.compile(r"[^\s@:/]+@[^\s@]+\.[^\s@]+")
+
+
+@dataclass(frozen=True)
+class _Hidden:
+    """A config value format_changes never renders, only reports as "(changed)"."""
+    value: object
+
+
+@dataclass(frozen=True)
+class _Literal:
+    """A config value that renders as fixed text: ``null``, ``{}``, ``[]`` or ``(unset)``."""
+    text: str
+
+    def __str__(self):
+        return self.text
+
+
+_UNSET = _Literal("(unset)")
+
+
+def _under(field, paths):
+    return any(field == p or field.startswith((p + ".", p + "[")) for p in paths)
+
+
+def _is_identity(field):
+    return _under(field, IDENTITY_PATHS)
+
+
 def _is_secret(field):
     # A path under a secret one (a mapping where config.yaml expects the secret) is secret too.
-    return (field.rsplit(".", 1)[-1] in SECRET_NAMES
-            or any(field == p or field.startswith((p + ".", p + "[")) for p in SECRET_PATHS))
+    return field.rsplit(".", 1)[-1] in SECRET_NAMES or _under(field, SECRET_PATHS)
 
 
 def _render(value):
@@ -183,7 +217,7 @@ def format_changes(changes):
     """
     parts = []
     for field, (old, new) in changes.items():
-        if _is_secret(field):
+        if _is_secret(field) or isinstance(old, _Hidden) or isinstance(new, _Hidden):
             if old != new:
                 parts.append(f"{field}: (changed)")
             continue
@@ -194,27 +228,44 @@ def format_changes(changes):
     return "; ".join(parts)
 
 
+def _names_someone(text):
+    return isinstance(text, str) and _EMAIL.search(text) is not None
+
+
 def _list_key(items):
     """How config_changes names the items of a list: by ``name``, by ``url``, or by position.
 
     A list of mappings that all carry a unique ``name`` (models) is keyed by it, one
     that all carry a unique ``url`` (endpoints) by that, so a reorder is no change and
-    a path names the model or endpoint. Anything else is keyed by position.
+    a path names the model or endpoint. Anything else, or a key holding an email
+    address, is keyed by position.
     """
     for field in ("name", "url"):
         keys = [item.get(field) if isinstance(item, Mapping) else None for item in items]
-        if all(isinstance(k, str) for k in keys) and len(set(keys)) == len(keys):
+        if (all(isinstance(k, str) and not _names_someone(k) for k in keys)
+                and len(set(keys)) == len(keys)):
             return keys
     return [str(i) for i in range(len(items))]
 
 
 def _flatten(value, path, out):
-    if isinstance(value, Mapping):
-        for key, item in value.items():
-            _flatten(item, f"{path}.{key}" if path else str(key), out)
+    """``{dotted path: leaf}`` of a config.yaml value; see config_changes."""
+    if path and (_is_secret(path) or _is_identity(path)):
+        # Opaque: its keys and values are never looked at, however it is shaped.
+        out[path] = _Hidden(value)
+    elif isinstance(value, Mapping) and value:
+        if path and any(_names_someone(key) for key in value):
+            out[path] = _Hidden(value)  # keyed by email address, like app.email_themes
+        else:
+            for key, item in value.items():
+                _flatten(item, f"{path}.{key}" if path else str(key), out)
     elif isinstance(value, list) and any(isinstance(item, (Mapping, list)) for item in value):
         for key, item in zip(_list_key(value), value):
             _flatten(item, f"{path}[{key}]", out)
+    elif value is None or value == {} or value == []:
+        out[path] = _Literal("null" if value is None else "{}" if value == {} else "[]")
+    elif _names_someone(value) or (isinstance(value, list) and any(_names_someone(v) for v in value)):
+        out[path] = _Hidden(value)
     else:
         out[path] = value
     return out
@@ -225,21 +276,25 @@ def config_changes(old, new):
 
     Nested mappings become dotted paths (``rate_limiting.chat``), lists of mappings
     are keyed as in ``_list_key`` (``models[m1].endpoints[http://a].api_key``), and
-    lists of plain values stay one value. A leaf only on one side is paired with
-    None. Paths follow the order of ``new``, then those only in ``old``. The result
-    goes to format_changes, which shows a secret path only as "(changed)".
+    lists of plain values stay one value. A path only on one side is paired with
+    ``(unset)``, which differs from an explicit null (``null``), ``{}`` and ``[]``.
+    Secret paths, paths that name users (IDENTITY_PATHS) and any key or value
+    holding an email address are opaque: format_changes shows them only as
+    "(changed)". Paths follow the order of ``new``, then those only in ``old``.
     """
-    before, after = _flatten(old or {}, "", {}), _flatten(new or {}, "", {})
+    before = _flatten(old, "", {}) if old else {}
+    after = _flatten(new, "", {}) if new else {}
     paths = list(after) + [p for p in before if p not in after]
-    return {p: (before.get(p), after.get(p)) for p in paths if before.get(p) != after.get(p)}
+    changes = {p: (before.get(p, _UNSET), after.get(p, _UNSET)) for p in paths}
+    return {p: pair for p, pair in changes.items() if pair[0] != pair[1]}
 
 
 def record_config_change(old, new, actor=None):
     """Add one ``config`` audit row for the change from config ``old`` to ``new``; never commits.
 
     The target is the first changed top-level section and the message lists every
-    changed dotted path as old → new, secrets as "(changed)". Writes nothing when
-    the two are equal. Returns whether a row was added.
+    changed dotted path as old → new, secrets and users as "(changed)". Writes
+    nothing when the two are equal. Returns whether a row was added.
     """
     changes = config_changes(old, new)
     if not changes:

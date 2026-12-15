@@ -22,6 +22,7 @@ from flask.cli import with_appcontext
 from flask_migrate import upgrade as migrate_upgrade
 from sqlalchemy import create_engine, delete, func, select, text, update
 from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.orm import selectinload
 from sqlalchemy.pool import NullPool
 
 from lumen.models.api_key import APIKey
@@ -280,23 +281,13 @@ def _reconcile_endpoints(config, model_def):
             ep.healthy = False  # retired rows are never probed again; drop stale health
 
 
-def _deactivate_removed_models(yaml_model_names, audit_prefix):
+def _deactivate_removed_models(yaml_model_names):
     stmt = select(ModelConfig)
     if yaml_model_names:
         stmt = stmt.where(ModelConfig.model_name.notin_(yaml_model_names))
-    deactivated = db.session.execute(stmt).scalars().all()
-    if not deactivated:
+    deactivated_ids = [c.id for c in db.session.execute(stmt).scalars().all()]
+    if not deactivated_ids:
         return
-    for config in deactivated:
-        # A model already disabled with no active endpoint is left as it is: no row.
-        removed = sorted(ep.url for ep in config.endpoints if ep.active)
-        message = join_changes(
-            format_changes({"disabled": (config.disabled, True)}),
-            removed and "endpoints: " + ", ".join(f"−{url}" for url in removed),
-        )
-        if message:
-            record_audit("model", audit_prefix + message, target=config)
-    deactivated_ids = [c.id for c in deactivated]
     db.session.execute(
         update(ModelEndpoint).where(ModelEndpoint.model_config_id.in_(deactivated_ids)).values(active=False, healthy=False)
     )
@@ -430,6 +421,14 @@ def _model_snapshot(config):
     }
 
 
+def _model_snapshots():
+    """``{model_name: (ModelConfig, _model_snapshot)}`` for every model in the database."""
+    configs = db.session.execute(
+        select(ModelConfig).options(selectinload(ModelConfig.endpoints), selectinload(ModelConfig.aliases))
+    ).scalars().all()
+    return {config.model_name: (config, _model_snapshot(config)) for config in configs}
+
+
 def _model_changes(before, after):
     """The audit text for one model's sync: ``field: old → new; endpoints: +a, −b; aliases: +c``.
 
@@ -470,10 +469,14 @@ def sync_models_from_yaml(yaml_data, source):
     if source not in SYNC_SOURCES:
         raise ValueError(f"unknown sync source {source!r}")
     validate_model_aliases(yaml_data)
-    audit_prefix = f"config.yaml sync ({source}): "
+    # Every model as it was before anything changed: reconciling one model can take an
+    # alias from another, so a snapshot taken when a model's turn comes could miss it.
+    before = _model_snapshots()
+    # Drop the loaded endpoints and aliases: reconciliation must read them as they are
+    # when each model's turn comes, after an earlier model may have moved an alias.
+    db.session.expire_all()
     for model_def in yaml_data.get("models", []):
         config = db.session.execute(select(ModelConfig).filter_by(model_name=model_def["name"])).scalar_one_or_none()
-        before = _model_snapshot(config) if config else None
         if not config:
             config = ModelConfig(model_name=model_def["name"])
             db.session.add(config)
@@ -481,15 +484,20 @@ def sync_models_from_yaml(yaml_data, source):
         db.session.flush()  # ensure config.id exists before reconciling endpoints
         _reconcile_endpoints(config, model_def)
         _reconcile_aliases(config, model_def)
-        # Reload what was written, so values compare in their stored form (a YAML
-        # float against a Numeric column) and new endpoints and aliases show up.
-        db.session.flush()
-        db.session.expire(config)
-        message = "created" if before is None else _model_changes(before, _model_snapshot(config))
+
+    yaml_names = list(dict.fromkeys(m["name"] for m in yaml_data.get("models", [])))
+    _deactivate_removed_models(set(yaml_names))
+    # Reload what was written, so values compare in their stored form (a YAML float
+    # against a Numeric column) and new endpoints and moved aliases show up.
+    db.session.flush()
+    db.session.expire_all()
+    after = _model_snapshots()
+    audit_prefix = f"config.yaml sync ({source}): "
+    for name in yaml_names + sorted(n for n in after if n not in yaml_names):
+        config, snapshot = after[name]
+        message = "created" if name not in before else _model_changes(before[name][1], snapshot)
         if message:
             record_audit("model", audit_prefix + message, target=config)
-
-    _deactivate_removed_models({m["name"] for m in yaml_data.get("models", [])}, audit_prefix)
     db.session.commit()
 
 
