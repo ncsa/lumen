@@ -14,7 +14,7 @@ Each row shows:
 - **Who** — the user who made the change, linking to their profile, or **System** for changes Lumen made itself (at startup, when `config.yaml` is reloaded, background jobs, operator commands).
 - **Target** — what the change affected: a user, project, group, API key, model or a `config.yaml` section. Click it to show only the changes to that target.
 - **Category** — the kind of change: `user`, `group`, `project`, `key`, `coins`, `model`, `config` or `chat`.
-- **Message** — what changed, as `field: old → new`. Users, projects and groups in the message link to their pages. Secrets are never shown, only `(changed)`. Free text that people type, such as the names and descriptions of groups, projects and API keys, is recorded only with a change marker (`name: (set)`, `(changed)` or `(cleared)`), and group rules only by their count (`rules: 1 → 2`).
+- **Message** — what changed, as `field: old → new`. Users, projects and groups in the message link to their pages. Secrets are never shown, only `(changed)`. Text that people type is never recorded: the names and descriptions of groups and projects show only a change marker (`name: (set)`, `(changed)` or `(cleared)`), group rules only their count (`rules: 1 → 2`), and an API key's name is left out (the **Target** column shows the key's current name).
 
 The log stores users by their ID only, never by name or email. Names are looked up when you view the page, so a renamed user shows their current name. Something deleted since shows as **deleted project**, **deleted group**, **deleted key** or **deleted model**.
 

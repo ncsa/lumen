@@ -125,18 +125,6 @@ def key_created_message(api_key, owner, via=""):
     return f"created {api_key.key_type} key for {_render(owner)}{via}, {expiry}"
 
 
-def consent_changes(before, consent):
-    """The ``consented_at`` / ``early_access_at`` part of a consent row, or "" when neither was set.
-
-    ``before`` is ``(consented_at, early_access_at)`` as they were before the call;
-    ``consent`` is the EntityModelConsent after it.
-    """
-    return format_changes({
-        "consented_at": (before[0], consent.consented_at),
-        "early_access_at": (before[1], consent.early_access_at),
-    })
-
-
 def _is_secret(field):
     return field in SECRET_PATHS or field.rsplit(".", 1)[-1] in SECRET_NAMES
 

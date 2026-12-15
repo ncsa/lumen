@@ -11,7 +11,6 @@ from urllib.parse import quote
 import openai
 from flask import Blueprint, Response, current_app, g, jsonify, request
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 
 from lumen.blueprints.help.routes import DOCS_DIR, _substitute_actual_host
 from lumen.blueprints.metrics.middleware import observe_stream_abort
@@ -32,7 +31,8 @@ from lumen.models.entity_model_consent import EntityModelConsent
 from lumen.models.model_config import accepts_audio_input, is_embedding_model
 from lumen.services import model_cache, request_rates
 from lumen.services.api_auth import KeyRejected, resolve_api_key
-from lumen.services.audit import consent_changes, record_audit
+from lumen.services.audit import format_changes, record_audit
+from lumen.services.consent import fill_consent
 from lumen.services.cost import calculate_audio_cost, calculate_cost, usage_tokens
 from lumen.services.crypto import cache_salt_for_entity
 from lumen.services.live_state import get_live_state
@@ -55,7 +55,6 @@ from lumen.services.llm import (
 )
 from lumen.services.model_resolver import resolve_model_config
 from lumen.services.wsgi_disconnect import client_disconnect_event
-from lumen.timeutils import utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -639,47 +638,12 @@ def acknowledge_model(model_id):
             return _err("models for this project are acknowledged by a project owner or manager",
                         "permission_error", HTTPStatus.FORBIDDEN)
 
-    row = db.session.execute(select(EntityModelConsent).filter_by(entity_id=entity_id, model_config_id=config.id)).scalar_one_or_none()
-    if config.needs_ack or config.early_access:
-        now = utcnow()
-        # What the row held before this call; on the race path, the winner's row as read.
-        before = (row.consented_at, row.early_access_at) if row is not None else (None, None)
-
-        def fill_missing(r):
-            if config.needs_ack and r.consented_at is None:
-                r.consented_at = now
-            if config.early_access and r.early_access_at is None:
-                r.early_access_at = now
-
-        if row is None:
-            row = EntityModelConsent(entity_id=entity_id, model_config_id=config.id)
-            fill_missing(row)
-            # Race-safe first insert (savepoint + IntegrityError): two
-            # concurrent first acks — overlapping retries, or two keys of one
-            # entity — would otherwise make the loser's commit raise
-            # IntegrityError and 500 instead of the promised idempotent 200.
-            try:
-                with db.session.begin_nested():
-                    db.session.add(row)
-            except IntegrityError:
-                # The winner's row may satisfy only some requirements (e.g. an
-                # earlier ack before the model gained early_access), so fill in
-                # whatever it lacks. If it vanished (winner aborted), the
-                # requirement is honestly open.
-                row = db.session.execute(
-                    select(EntityModelConsent).filter_by(entity_id=entity_id, model_config_id=config.id)
-                ).scalar_one_or_none()
-                if row is not None:
-                    before = (row.consented_at, row.early_access_at)
-                    fill_missing(row)
-        else:
-            fill_missing(row)
-        # Only a call that set a missing timestamp is recorded, so a repeat and a race
-        # loser whose winner already set everything write nothing.
-        changes = consent_changes(before, row) if row is not None else ""
-        if changes:
-            _audit_consent(config, changes)
-        db.session.commit()
+    # Each missing timestamp is set by one transaction only (see fill_consent), so a
+    # repeat or a concurrent call that loses the race reports, and records, nothing.
+    row, changes = fill_consent(entity_id, config)
+    if changes:
+        _audit_consent(config, format_changes(changes))
+    db.session.commit()
 
     tags, acknowledged_at, notice = _ack_fields(config, row)
     resp = {

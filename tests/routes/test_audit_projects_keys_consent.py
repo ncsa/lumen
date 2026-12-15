@@ -5,6 +5,7 @@ token and recording free text (project and key names) only as a change marker; a
 no-op save and a rejected request write nothing.
 """
 import secrets
+import sys
 import uuid
 from datetime import timedelta
 from http import HTTPStatus
@@ -13,7 +14,9 @@ import pytest
 from sqlalchemy import insert as sa_insert
 from sqlalchemy import select
 
+from lumen.blueprints.oauth import routes as oauth_routes
 from lumen.blueprints.profile import routes as profile_routes
+from lumen.blueprints.projects import routes as projects_routes
 from lumen.commands import erase_entity_cmd
 from lumen.extensions import db, limiter
 from lumen.models.api_key import KEY_PREFIXES, APIKey
@@ -23,6 +26,7 @@ from lumen.models.entity_limit import EntityLimit
 from lumen.models.entity_manager import EntityManager
 from lumen.models.entity_model_consent import EntityModelConsent
 from lumen.models.model_config import ModelConfig
+from lumen.services import consent as consent_service
 from lumen.services import model_cache
 from lumen.services.audit import format_changes, join_changes
 from lumen.services.crypto import hash_api_key
@@ -692,3 +696,206 @@ def test_erasing_a_user_removes_their_key_and_consent_rows_and_ghosts_their_proj
         ("project", admin_user["id"], "project", puuid, f"owner: [user:erased] → [user:{admin_user['uuid']}]"),
         ("user", None, "user", None, "a user was erased"),
     ]
+
+
+# ---------------------------------------------------------------------------
+# Concurrent requests
+#
+# A second client's request runs in its own app context, so it has its own
+# session and commits on its own. It is started from inside the first request,
+# right after that request has read the state it is about to change and before it
+# writes anything, which is the interleaving two simultaneous requests can have.
+# ---------------------------------------------------------------------------
+
+def _after_first_call(monkeypatch, module, name, competitor):
+    """Run ``competitor()`` once, right after the first call of ``module.name`` returns."""
+    real = getattr(module, name)
+    state = {"done": False}
+
+    def wrapped(*args, **kwargs):
+        result = real(*args, **kwargs)
+        if not state["done"]:
+            state["done"] = True
+            competitor()
+        return result
+
+    monkeypatch.setattr(module, name, wrapped)
+
+
+def _client_as(app, entity_id):
+    return _login_as(app.test_client(), entity_id)
+
+
+def test_concurrent_api_acks_record_a_new_requirement_once(app, client, test_user, test_model, monkeypatch):
+    """Two acknowledgements of a newly added early access both succeed; one row, no overwrite."""
+    token = _api_key(app, test_user["id"], test_user["id"])
+    _needs_ack(app, test_model["id"])
+    assert _ack(client, token).status_code == HTTPStatus.OK
+    _needs_ack(app, test_model["id"], early_access=True)
+    other = app.test_client()
+    responses = []
+    _after_first_call(monkeypatch, consent_service, "utcnow", lambda: responses.append(_ack(other, token)))
+
+    assert _ack(client, token).status_code == HTTPStatus.OK
+
+    assert [r.status_code for r in responses] == [HTTPStatus.OK]
+    _, early = _consent(app, test_user["id"], test_model["id"])
+    assert [r[4] for r in _rows(app)][1:] == [
+        f"model test-model early_access_at: — → {early:%Y-%m-%dT%H:%M:%SZ} (api)",
+    ]
+
+
+def test_concurrent_web_user_consents_record_once(app, auth_client, test_user, test_model, monkeypatch):
+    _needs_ack(app, test_model["id"])
+    assert auth_client.post(f"/profile/consent/{test_model['model_name']}").status_code == HTTPStatus.OK
+    _needs_ack(app, test_model["id"], early_access=True)
+    other = _client_as(app, test_user["id"])
+    url = f"/profile/consent/{test_model['model_name']}"
+    _after_first_call(monkeypatch, consent_service, "utcnow", lambda: other.post(url))
+
+    assert auth_client.post(url).status_code == HTTPStatus.OK
+
+    _, early = _consent(app, test_user["id"], test_model["id"])
+    assert [r[4] for r in _rows(app)][1:] == [
+        f"model test-model early_access_at: — → {early:%Y-%m-%dT%H:%M:%SZ} (web)",
+    ]
+
+
+def test_concurrent_project_consents_keep_the_first_manager(app, auth_client, test_user, project, second_user,
+                                                             test_model, monkeypatch):
+    _member(app, project["id"], second_user["id"], role="manager")
+    _needs_ack(app, test_model["id"], early_access=True)
+    url = f"/projects/{project['uuid']}/consent/{test_model['model_name']}"
+    other = _client_as(app, second_user["id"])
+    _after_first_call(monkeypatch, consent_service, "utcnow", lambda: other.post(url))
+
+    assert auth_client.post(url).status_code == HTTPStatus.OK
+
+    consented, early = _consent(app, project["id"], test_model["id"])
+    assert _rows(app) == [
+        ("project", second_user["id"], "project", project["uuid"],
+         f"model test-model consented_at: — → {consented:%Y-%m-%dT%H:%M:%SZ}; "
+         f"early_access_at: — → {early:%Y-%m-%dT%H:%M:%SZ} (web)"),
+    ]
+
+
+def test_overlapping_profile_revokes_record_once_and_keep_the_first(app, auth_client, test_user, monkeypatch):
+    kid = auth_client.post("/profile/keys", json={"name": "x", "key": _raw_key()}).get_json()["id"]
+    other = _client_as(app, test_user["id"])
+    responses = []
+    _after_first_call(monkeypatch, profile_routes, "utcnow",
+                      lambda: responses.append(other.post(f"/profile/keys/{kid}/revoke")))
+
+    assert auth_client.post(f"/profile/keys/{kid}/revoke").status_code == HTTPStatus.NO_CONTENT
+
+    assert [r.status_code for r in responses] == [HTTPStatus.NO_CONTENT]
+    key = _key(app, kid)
+    assert [r[4] for r in _rows(app)][1:] == [f"revoked_at: — → {key.revoked_at:%Y-%m-%dT%H:%M:%SZ}"]
+
+
+def test_overlapping_project_revokes_record_once_and_keep_the_first_revoker(app, client, auth_client, test_user,
+                                                                             project, second_user, monkeypatch):
+    """The member revokes their key while the owner does too; the owner's revoke, committed first, stands."""
+    _member(app, project["id"], second_user["id"])
+    member = _login_as(client, second_user["id"])
+    base = f"/projects/{project['uuid']}/keys"
+    kid = member.post(base, json={"name": "x", "key": _raw_key()}).get_json()["id"]
+    owner = _client_as(app, test_user["id"])
+    _after_first_call(monkeypatch, profile_routes, "utcnow", lambda: owner.post(f"{base}/{kid}/revoke"))
+
+    assert member.post(f"{base}/{kid}/revoke").status_code == HTTPStatus.NO_CONTENT
+
+    key = _key(app, kid)
+    assert key.revoked_by_entity_id == test_user["id"]
+    assert _rows(app)[1:] == [
+        ("key", test_user["id"], "key", kid, f"revoked_at: — → {key.revoked_at:%Y-%m-%dT%H:%M:%SZ}"),
+    ]
+
+
+def test_an_oauth_duplicate_revoked_concurrently_keeps_its_revoker(app, auth_client, test_user, second_user,
+                                                                   monkeypatch):
+    """The duplicate is revoked by someone else while the mint runs; the mint records no second revoke.
+
+    The mint holds the write lock from its claim onwards, so on SQLite the competing
+    revoke cannot commit from another session; it is applied in the mint's own
+    transaction instead, the state a READ COMMITTED update sees on PostgreSQL.
+    """
+    _device_key(app, auth_client)
+    with app.app_context():
+        first = db.session.execute(select(APIKey)).scalar_one()
+        older = APIKey(entity_id=test_user["id"], created_by_entity_id=test_user["id"], name=first.name,
+                       key_hash=hash_api_key(_raw_key()), created_at=first.created_at - timedelta(days=1))
+        db.session.add(older)
+        db.session.commit()
+        older_id, older_pk = str(older.uuid), older.id
+    revoked_at = utcnow() - timedelta(minutes=5)
+    real = oauth_routes.utcnow
+
+    def revoking_utcnow():
+        if sys._getframe(1).f_code.co_name == "_mint":
+            db.session.execute(APIKey.__table__.update().where(APIKey.id == older_pk)
+                               .values(revoked_at=revoked_at, revoked_by_entity_id=second_user["id"]))
+        return real()
+
+    monkeypatch.setattr(oauth_routes, "utcnow", revoking_utcnow)
+    _device_key(app, auth_client)
+
+    key = _key(app, older_id)
+    assert (key.revoked_at, key.revoked_by_entity_id) == (revoked_at, second_user["id"])
+    assert [r[3] for r in _rows(app)].count(older_id) == 0
+
+
+def test_concurrent_ttl_resets_record_one_expiry_removal(app, auth_client, test_user, monkeypatch):
+    kid = auth_client.post("/profile/keys", json={"name": "x", "key": _raw_key(), "ttl": 86400}).get_json()["id"]
+    created = _key(app, kid).expires_at
+    other = _client_as(app, test_user["id"])
+    responses = []
+    _after_first_call(monkeypatch, profile_routes, "_key_expiry_state",
+                      lambda: responses.append(other.post(f"/profile/keys/{kid}/ttl", json={"ttl": 0})))
+
+    assert auth_client.post(f"/profile/keys/{kid}/ttl", json={"ttl": 0}).status_code == HTTPStatus.OK
+
+    assert [r.status_code for r in responses] == [HTTPStatus.OK]
+    assert _key(app, kid).expires_at is None
+    assert [r[4] for r in _rows(app)][1:] == [f"expires_at: {created:%Y-%m-%dT%H:%M:%SZ} → —"]
+
+
+def test_a_ttl_change_that_lands_first_is_the_old_value_of_the_next(app, auth_client, test_user, monkeypatch):
+    kid = auth_client.post("/profile/keys", json={"name": "x", "key": _raw_key(), "ttl": 0}).get_json()["id"]
+    other = _client_as(app, test_user["id"])
+    _after_first_call(monkeypatch, profile_routes, "_key_expiry_state",
+                      lambda: other.post(f"/profile/keys/{kid}/ttl", json={"ttl": 86400}))
+
+    assert auth_client.post(f"/profile/keys/{kid}/ttl", json={"ttl": 3600}).status_code == HTTPStatus.OK
+
+    rows = [r[4] for r in _rows(app)][1:]
+    assert len(rows) == 2
+    middle = rows[0].split(" → ")[1]
+    assert rows[0].startswith("expires_at: — → ")
+    assert rows[1] == f"expires_at: {middle} → {_key(app, kid).expires_at:%Y-%m-%dT%H:%M:%SZ}"
+
+
+def test_a_ttl_change_that_loses_to_a_concurrent_revoke_writes_nothing(app, auth_client, test_user, monkeypatch):
+    kid = auth_client.post("/profile/keys", json={"name": "x", "key": _raw_key(), "ttl": 0}).get_json()["id"]
+    other = _client_as(app, test_user["id"])
+    _after_first_call(monkeypatch, profile_routes, "resolve_key_ttl",
+                      lambda: other.post(f"/profile/keys/{kid}/revoke"))
+
+    assert auth_client.post(f"/profile/keys/{kid}/ttl", json={"ttl": 3600}).status_code == HTTPStatus.CONFLICT
+
+    assert [r[4].split(":")[0] for r in _rows(app)] == ["created normal key for [user", "revoked_at"]
+    assert _key(app, kid).expires_at is None
+
+
+def test_concurrent_toggles_record_opposite_transitions(app, auth_client, test_user, project, monkeypatch):
+    other = _client_as(app, test_user["id"])
+    responses = []
+    _after_first_call(monkeypatch, projects_routes, "_require_project_admin",
+                      lambda *a: responses.append(other.post(f"/projects/{project['uuid']}/toggle")))
+
+    resp = auth_client.post(f"/projects/{project['uuid']}/toggle")
+
+    assert [r.get_json() for r in responses] == [{"active": False}]
+    assert resp.get_json() == {"active": True}
+    row = ("project", test_user["id"], "project", project["uuid"])
+    assert _rows(app) == [(*row, "active: on → off"), (*row, "active: off → on")]
