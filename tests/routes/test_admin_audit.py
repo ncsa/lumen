@@ -227,6 +227,8 @@ def test_unknown_or_malformed_uuid_gives_an_empty_result(admin_client, log, fiel
 
 @pytest.mark.parametrize("params", [
     {"target_type": "user", "target": "unknown_user"},
+    {"target": "unknown_user"},
+    {"target_type": "nonsense", "target": "unknown_user"},
     {"involves": "unknown_user"},
     {"actor": "unknown_user"},
 ])
@@ -239,6 +241,12 @@ def test_a_stored_uuid_of_no_user_matches_nothing(admin_client, log, params):
     by_day = dict(zip(_days(_get(admin_client)), _get(admin_client)["entries"]))
     assert by_day[10]["target"] == f"user:{log['unknown_user']}"
     assert f"[user:{log['unknown_user']}]" in by_day[12]["message"]
+
+
+@pytest.mark.parametrize("target", ["project", "group", "key", "model"])
+def test_a_target_without_its_type_matches_nothing(admin_client, log, target):
+    assert _get(admin_client, target=log[target])["total"] == 0
+    assert _get(admin_client, target_type=target, target=log[target])["total"] > 0
 
 
 def test_a_project_uuid_is_not_a_user(admin_client, log):

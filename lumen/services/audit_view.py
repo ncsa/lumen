@@ -12,7 +12,7 @@ from sqlalchemy import false, func, select
 
 from lumen.extensions import db
 from lumen.models.api_key import APIKey
-from lumen.models.audit_log import AuditLog
+from lumen.models.audit_log import AUDIT_TARGET_TYPES, AuditLog
 from lumen.models.entity import Entity
 from lumen.models.group import Group
 from lumen.models.model_config import ModelConfig
@@ -99,7 +99,11 @@ def _filters(args):
     if target_type:
         clauses.append(AuditLog.target_type == target_type)
     if target := args.get("target", "").strip():
-        if target_type == "config":
+        if target_type not in AUDIT_TARGET_TYPES:
+            # A target is only meaningful with its type: a bare one would match any kind of
+            # ref, including a stored uuid of a user who no longer exists.
+            clauses.append(false())
+        elif target_type == "config":
             clauses.append(AuditLog.target_ref.startswith(target, autoescape=True))
         elif target_type == "user":
             target_user = _user_uuid(target)

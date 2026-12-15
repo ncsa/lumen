@@ -153,6 +153,10 @@
 
   // The picked uuid of each typeahead; typing again clears it.
   const picked = { actor: '', involves: '', target: '' };
+  // The visible label of each applied uuid (state.actor, state.involves, state.target), so
+  // that redrawing the controls from the applied filters shows the user they really hold.
+  const applied = { actor: '', involves: '', target: '' };
+  const PICKERS = ['actor', 'involves', 'target'];
 
   function el(tag, cls, text) {
     const node = document.createElement(tag);
@@ -166,13 +170,13 @@
     const input = $('f-' + name);
     const opts = { inputId: 'f-' + name, listId: 'f-' + name + '-list', searchUrl,
                    onChoose: (email, item) => { picked[name] = item.id; } };
-    initUserSearch(opts);
+    opts.search = initUserSearch(opts);
     input.addEventListener('input', () => { picked[name] = ''; });
     return opts;
   }
-  pickerSetup('actor', '/admin/api/users/search?q=');
-  pickerSetup('involves', '/admin/api/users/search?q=');
-  const targetSearch = pickerSetup('target', '/admin/api/users/search?q=');
+  const pickers = {};
+  PICKERS.forEach(name => { pickers[name] = pickerSetup(name, '/admin/api/users/search?q='); });
+  const targetSearch = pickers.target;
 
   function showTargetControls() {
     const type = $('f-target-type').value;
@@ -182,20 +186,26 @@
                      key: 'Key ID', config: 'Config path prefix' };
     $('f-target-label').textContent = labels[type] || 'Target';
     $('f-target').placeholder = PICKED.includes(type) ? 'Type a name…' : '';
+    // A search still pending for the previous type must not offer its results for this one.
+    targetSearch.search.reset();
     targetSearch.searchUrl = type === 'user' ? '/admin/api/users/search?q='
       : PICKED.includes(type) ? `/admin/api/audit/targets?type=${type}&q=`
       : '';
   }
   function showActorControls() { $('f-actor-box').hidden = $('f-actor-mode').value !== 'user'; }
 
+  // Redraw every control from the applied filters: each picker's uuid with its label.
   function setControls() {
+    PICKERS.forEach(name => pickers[name].search.reset());
     $('f-category').value = state.category;
     $('f-actor-mode').value = state.actor === 'system' ? 'system' : state.actor ? 'user' : '';
     picked.actor = state.actor === 'system' ? '' : state.actor;
+    $('f-actor').value = picked.actor ? applied.actor : '';
     picked.involves = state.involves;
+    $('f-involves').value = picked.involves ? applied.involves : '';
     $('f-target-type').value = state.target_type;
     picked.target = PICKED.includes(state.target_type) ? state.target : '';
-    $('f-target').value = PICKED.includes(state.target_type) ? '' : state.target;
+    $('f-target').value = PICKED.includes(state.target_type) ? (picked.target ? applied.target : '') : state.target;
     $('f-model').value = state.target_type === 'model' ? state.target : '';
     $('f-q').value = state.q;
     $('f-from').value = state.from;
@@ -209,9 +219,16 @@
     if (labelsFilled) return;
     labelsFilled = true;
     const label = ref => ref ? (ref.email || ref.name) : '';
-    if (picked.actor) $('f-actor').value = label(refs['user:' + picked.actor]);
-    if (picked.involves) $('f-involves').value = label(refs['user:' + picked.involves]);
-    if (picked.target) $('f-target').value = label(refs[state.target_type + ':' + picked.target]);
+    applied.actor = state.actor && state.actor !== 'system' ? label(refs['user:' + state.actor]) : '';
+    applied.involves = state.involves ? label(refs['user:' + state.involves]) : '';
+    applied.target = PICKED.includes(state.target_type) && state.target
+      ? label(refs[state.target_type + ':' + state.target]) : '';
+    // Only where the control still holds the applied uuid: never relabel a newer pick.
+    PICKERS.forEach(name => {
+      if (picked[name] && picked[name] === (name === 'target' ? state.target : state[name])) {
+        $('f-' + name).value = applied[name];
+      }
+    });
   }
 
   function readControls() {
@@ -251,23 +268,28 @@
     }
     errEl.hidden = true;
     Object.assign(state, next);
+    // The labels now on screen are the ones these uuids were picked with.
+    PICKERS.forEach(name => { applied[name] = picked[name] ? $('f-' + name).value : ''; });
     page = 1;
     load();
   });
   $('f-clear').addEventListener('click', () => {
     FILTERS.forEach(k => { state[k] = ''; });
-    ['f-actor', 'f-involves', 'f-target'].forEach(id => { $(id).value = ''; });
+    PICKERS.forEach(name => { applied[name] = ''; });
     errEl.hidden = true;
     setControls();
     page = 1;
     load();
   });
 
+  // A target clicked in the table is added to the applied filters; anything edited in the
+  // form but not applied is dropped, so every control again shows what the request sends.
   function applyTarget(type, ref, ent) {
     state.target_type = type;
     state.target = ref;
+    applied.target = PICKED.includes(type) ? (ent.email || ent.name) : '';
+    errEl.hidden = true;
     setControls();
-    if (PICKED.includes(type)) $('f-target').value = ent.email || ent.name;
     page = 1;
     load();
     $('f-target-type').focus();
