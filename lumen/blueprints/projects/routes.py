@@ -394,8 +394,8 @@ def update_project(sid):
     caller = db.session.get(Entity, entity_id)
     if ("max_coins" in data or "refresh_coins" in data) and not is_admin(caller):
         return jsonify({"error": "Only administrators can change coin limits"}), HTTPStatus.FORBIDDEN
-    before = {"name": project.name, "active": project.active}
 
+    name = None
     if "name" in data:
         name = (data.get("name") or "").strip()
         if not name:
@@ -407,23 +407,30 @@ def update_project(sid):
         ).scalar_one_or_none()
         if duplicate:
             return jsonify({"error": "A project with this name already exists"}), HTTPStatus.CONFLICT
-        project.name = name
-        project.initials = name[:2].upper()
 
     error = apply_coin_pool_edit(sid, data)
     if error:
         return jsonify({"error": error}), HTTPStatus.BAD_REQUEST
 
+    # Each field is written only where the row does not hold the new value yet,
+    # and recorded only when that write happened: of two concurrent identical
+    # edits, the one that finds the row already changed records nothing.
+    changes = []
+    if name is not None and db.session.execute(
+        update(Entity).where(Entity.id == sid, Entity.name != name)
+        .values(name=name, initials=name[:2].upper())
+    ).rowcount:
+        # The name is free text, recorded only as a change marker (see text_change);
+        # a project always has one, so a rename is always "(changed)".
+        changes.append("name: (changed)")
     if "active" in data:
-        project.active = bool(data["active"])
-
-    # The name is free text, recorded only as a change marker (see text_change).
-    changes = join_changes(
-        text_change("name", before["name"], project.name),
-        format_changes({"active": (before["active"], project.active)}),
-    )
+        active = bool(data["active"])
+        if db.session.execute(
+            update(Entity).where(Entity.id == sid, Entity.active != active).values(active=active)
+        ).rowcount:
+            changes.append(format_changes({"active": (not active, active)}))
     if changes:
-        record_audit("project", changes, target=project)
+        record_audit("project", join_changes(*changes), target=project)
     db.session.commit()
     return jsonify({"ok": True, "name": project.name, "active": project.active})
 
@@ -500,11 +507,13 @@ def create_project():
 @admin_required
 def delete_project(sid):
     project = _project_or_404(sid)
-    if project.active:
-        # Deleting only deactivates; a repeat on an inactive project changes nothing.
+    # Deleting only deactivates. Guarded on the project still being active, so a
+    # repeat, or the second of two concurrent deletes, changes and records nothing.
+    if db.session.execute(
+        update(Entity).where(Entity.id == project.id, Entity.active.is_(True)).values(active=False)
+    ).rowcount:
         owner = db.session.get(Entity, project.owner_entity_id)
         record_audit("project", f"deleted (owner {user_ref(owner)})", target=project)
-    project.active = False
     db.session.commit()
     return "", HTTPStatus.NO_CONTENT
 
