@@ -25,6 +25,7 @@
       {% if is_admin %}
       <li><a href="{{ url_for('admin.users') }}">Users</a></li>
       <li><a href="{{ url_for('admin.config_editor') }}">Config</a></li>
+      <li><a href="{{ url_for('admin.audit') }}">Audit log</a></li>
       {% endif %}
       {% endif %}
     </ul>

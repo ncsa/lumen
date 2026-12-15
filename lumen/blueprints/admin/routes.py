@@ -19,6 +19,7 @@ from lumen.commands import write_config_yaml
 from lumen.decorators import admin_required
 from lumen.extensions import db
 from lumen.models.api_key import KEY_TYPE_ADMIN, KEY_TYPE_MONITORING, KEY_TYPE_NORMAL
+from lumen.models.audit_log import AUDIT_CATEGORIES, AUDIT_TARGET_TYPES
 from lumen.models.entity import Entity
 from lumen.models.entity_balance import EntityBalance
 from lumen.models.entity_limit import EntityLimit
@@ -29,6 +30,7 @@ from lumen.models.group_member import GroupMember
 from lumen.models.lookups import entity_by_uuid_or_404
 from lumen.models.model_config import ModelConfig
 from lumen.services import model_cache
+from lumen.services.audit_view import audit_page
 from lumen.services.config_watcher import (
     RESTART_REQUIRED,
     _find_unrestorable_masks,
@@ -633,7 +635,7 @@ def users_search_api():
         .limit(10)
     )
     users = db.session.execute(stmt).scalars().all()
-    return jsonify({"users": [{"name": u.name, "email": u.email} for u in users if u.email]})
+    return jsonify({"users": [{"id": str(u.uuid), "name": u.name, "email": u.email} for u in users if u.email]})
 
 
 def _model_access_payload(mc):
@@ -764,3 +766,52 @@ def config_api_post():
     except OSError as e:
         return jsonify({"error": str(e)}), HTTPStatus.INTERNAL_SERVER_ERROR
     return jsonify({"ok": True})
+
+
+# ---------------------------------------------------------------------------
+# Audit log
+# ---------------------------------------------------------------------------
+
+@admin_bp.route("/audit")
+@admin_required
+def audit():
+    model_names = db.session.execute(select(ModelConfig.model_name).order_by(ModelConfig.model_name)).scalars().all()
+    return render_template(
+        "admin/audit.html",
+        categories=AUDIT_CATEGORIES,
+        target_types=AUDIT_TARGET_TYPES,
+        model_names=model_names,
+    )
+
+
+@admin_bp.route("/api/audit")
+@admin_required
+def api_audit():
+    """One page of audit_logs, newest first by default, with every reference on the page resolved."""
+    page = max(1, request.args.get("page", 1, type=int))
+    per_page = request.args.get("per_page", 25, type=int)
+    if per_page not in _VALID_PER_PAGE:
+        per_page = 25
+    order = "asc" if request.args.get("order") == "asc" else "desc"
+    try:
+        data = audit_page(request.args, page, per_page, order)
+    except ValueError:
+        return jsonify({"error": "from and to must be ISO dates"}), HTTPStatus.BAD_REQUEST
+    return jsonify({**data, "page": page, "per_page": per_page, "order": order})
+
+
+@admin_bp.route("/api/audit/targets")
+@admin_required
+def audit_targets_api():
+    """Typeahead over projects or groups by name, for the audit log's target filter."""
+    kind = request.args.get("type", "")
+    q = (request.args.get("q") or "").strip()
+    if len(q) < 2 or kind not in ("project", "group"):
+        return jsonify({"users": []})
+    if kind == "project":
+        stmt = select(Entity.uuid, Entity.name).where(Entity.entity_type == "project", Entity.name.icontains(q, autoescape=True))
+    else:
+        stmt = select(Group.uuid, Group.name).where(Group.name.icontains(q, autoescape=True))
+    matches = db.session.execute(stmt.order_by("name").limit(10)).all()
+    # Shaped like /admin/api/users/search so user-search.js can show it.
+    return jsonify({"users": [{"id": str(uid), "name": name} for uid, name in matches]})
