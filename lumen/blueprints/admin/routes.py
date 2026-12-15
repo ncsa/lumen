@@ -52,8 +52,9 @@ _BIGINT_MAX = 9223372036854775807
 _VALID_PER_PAGE = {25, 50, 100, 200}
 
 
-# Coin fields must fit Numeric(12, 6): 6 integer digits.
+# Coin fields must fit Numeric(12, 6): 6 integer digits and 6 decimal places.
 _COIN_MAX_MAGNITUDE = Decimal(10) ** 6
+_COIN_QUANTUM = Decimal("0.000001")
 
 
 class _ClearPool:
@@ -97,6 +98,10 @@ def _parse_coin_pool_edit(data):
         return None, "refresh_coins must be >= 0"
     if any(v.copy_abs() >= _COIN_MAX_MAGNITUDE for v in values.values()):
         return None, "coin values must be less than 1,000,000"
+    # The column would round away the extra digits, so the stored amount (and the
+    # audit row) would differ from what was typed.
+    if any(v != v.quantize(_COIN_QUANTUM) for v in values.values()):
+        return None, "coin values allow at most 6 decimal places"
     return (max_coins, refresh_coins), None
 
 
@@ -108,20 +113,30 @@ def _coins(value):
     return "unlimited" if value == -2 else format(value.normalize(), "f")
 
 
-def _record_pool_change(limit_before, limit, target):
-    """A ``coins`` audit row for a pool edit; ``limit_before`` is ``(max_coins, refresh_coins)`` or None."""
-    old = limit_before or (None, None)
-    new = (limit.max_coins, limit.refresh_coins) if limit is not None else (None, None)
-    changes = format_changes({
-        "max_coins": (_coins(old[0]), _coins(new[0])),
-        "refresh_coins": (_coins(old[1]), _coins(new[1])),
-    })
-    if changes:
-        record_audit("coins", changes, target=target)
+_NO_POOL = {"max_coins": None, "refresh_coins": None, "starting_coins": None, "config_managed": False}
 
 
 def _pool_values(limit):
-    return (limit.max_coins, limit.refresh_coins) if limit is not None else None
+    """What a pool edit can change on an EntityLimit/GroupLimit (or None: no pool), as audit values.
+
+    starting_coins (what Reset coins refills to) and config_managed (an EntityLimit
+    taken over from config.yaml) are included because a save can change them even
+    when max_coins and refresh_coins stay the same.
+    """
+    if limit is None:
+        return dict(_NO_POOL)
+    values = {k: _coins(getattr(limit, k)) for k in ("max_coins", "refresh_coins", "starting_coins")}
+    if isinstance(limit, EntityLimit):
+        values["config_managed"] = bool(limit.config_managed)
+    return values
+
+
+def _record_pool_change(before, limit, target):
+    """A ``coins`` audit row for a pool edit; ``before`` is ``_pool_values`` of the pool before it."""
+    after = _pool_values(limit)
+    changes = format_changes({k: (before.get(k, _NO_POOL[k]), after.get(k, _NO_POOL[k])) for k in after})
+    if changes:
+        record_audit("coins", changes, target=target)
 
 
 def apply_coin_pool_edit(entity_id, data):
