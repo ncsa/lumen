@@ -395,10 +395,14 @@ def toggle_group(gid):
     group = group_by_uuid_or_404(gid)
     gid = group.id
     _require_group_admin(entity_id, gid)
-    group.active = not group.active
-    record_audit("group", format_changes({"active": (not group.active, group.active)}), target=group)
+    # Flipped in SQL and the new value read back in the same statement, so two
+    # concurrent toggles apply (and record) opposite transitions.
+    active = db.session.execute(
+        sa_update(Group).where(Group.id == gid).values(active=~Group.active).returning(Group.active)
+    ).scalar_one()
+    record_audit("group", format_changes({"active": (not active, active)}), target=group)
     db.session.commit()
-    return jsonify({"active": group.active})
+    return jsonify({"active": active})
 
 
 @groups_bp.route("/groups", methods=["POST"])
