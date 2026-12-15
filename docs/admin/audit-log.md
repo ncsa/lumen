@@ -2,7 +2,7 @@
 
 > 🔒 **Admin only.** The audit log is an administrator page, at **Audit log** in the top menu (`/admin/audit`).
 
-The audit log records who changed Lumen's configuration, what they changed and when: users, groups, projects, keys, coins, models, consent and `config.yaml`, with the old and new values, as well as users' chat deletions.
+The audit log records who changed Lumen's configuration, what they changed and when: users, groups, projects, keys, coins, models, consent and `config.yaml`, with the old and new values, as well as users' chat deletions and their **Disable storing conversations** setting. Chat rows never hold a conversation's title or text, only how many conversations were deleted.
 
 ![Audit log page](../img/audit-log.png)
 
