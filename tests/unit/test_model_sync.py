@@ -222,14 +222,15 @@ def test_no_price_update_when_all_zero(monkeypatch):
     assert "output_cost_per_million" not in result["updates"]
 
 
-def test_embedding_model_gets_no_output_price(monkeypatch):
-    """An embedding model's output price is always 0: auto price proposes only the
-    input price, and the models.dev hint reports an output price of 0."""
+@pytest.mark.parametrize("kind", ["embedding", "decision"])
+def test_embedding_model_gets_no_output_price(monkeypatch, kind):
+    """An embedding or decision model's output price is always 0: auto price
+    proposes only the input price, and the models.dev hint reports an output price of 0."""
     dev_models = [{"id": "p/bge-m3", "cost": {"input": 0.1, "output": 0.5}}]
     _patch_price(monkeypatch, dev_models, dev_models[0])
     result = model_sync.sync_model({
         "name": "bge-m3", "auto_price": True, "output_cost_per_million": 0,
-        "input_modalities": ["text"], "output_modalities": ["embedding"],
+        "input_modalities": ["text"], "output_modalities": [kind],
         "endpoints": [{"url": "http://x"}],
     })
     assert result["updates"]["input_cost_per_million"] == 0.1
@@ -769,6 +770,30 @@ def test_server_embedding_replaces_legacy_empty_output(monkeypatch):
     })
     assert "input_modalities" not in result["updates"]
     assert result["updates"]["output_modalities"] == ["embedding"]
+
+
+def test_decision_marker_survives_embedding_server(monkeypatch):
+    """SGLang serves a decision checkpoint in embedding mode (is_embedding=True,
+    as Clef reports): Update keeps the hand-set decision marker and image input
+    instead of turning the model into a text-only embedding model."""
+    _patch_ep(monkeypatch,
+              ep_model={"id": "clef", "max_model_len": 16378, "backend": "sglang", "is_embedding": True,
+                        "enable_multimodal": None},
+              dev_match=None)
+    result = model_sync.sync_model({
+        "name": "clef", "input_modalities": ["text", "image"], "output_modalities": ["decision"],
+        "endpoints": [{"url": "http://x"}],
+    })
+    assert "output_modalities" not in result["updates"]
+    assert "input_modalities" not in result["updates"]
+
+
+def test_decision_marker_is_not_replaced_by_modelsdev(monkeypatch):
+    _patch_ep(monkeypatch, ep_model=None, dev_match={"modalities": {"input": ["text"], "output": ["text"]}})
+    result = model_sync.sync_model({
+        "name": "clef", "output_modalities": ["decision"], "endpoints": [{"url": "http://x"}],
+    })
+    assert "output_modalities" not in result["updates"]
 
 
 def test_server_multimodal_null_keeps_dev_image(monkeypatch):

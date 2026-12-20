@@ -28,7 +28,7 @@ from lumen.models.api_key import KEY_TYPE_NORMAL
 from lumen.models.entity_balance import EntityBalance
 from lumen.models.entity_manager import get_project_role
 from lumen.models.entity_model_consent import EntityModelConsent
-from lumen.models.model_config import accepts_audio_input, is_embedding_model
+from lumen.models.model_config import accepts_audio_input, is_decision_model, is_embedding_model
 from lumen.services import model_cache, request_rates
 from lumen.services.api_auth import KeyRejected, resolve_api_key
 from lumen.services.cost import calculate_audio_cost, calculate_cost, usage_tokens
@@ -141,12 +141,36 @@ def _forward_params(data: dict, entity_id: int) -> dict:
     """
     kwargs = {k: data[k] for k in _FORWARD_NATIVE if k in data}
     extra_body = {k: data[k] for k in _FORWARD_EXTRA_BODY if k in data}
-
-    client_salt = data.get("cache_salt")
-    extra_body["cache_salt"] = client_salt if isinstance(client_salt, str) and client_salt else cache_salt_for_entity(entity_id)
-
+    extra_body["cache_salt"] = _cache_salt(data, entity_id)
     kwargs["extra_body"] = extra_body
     return kwargs
+
+
+def _cache_salt(data: dict, entity_id: int) -> str:
+    """The client's non-empty ``cache_salt``, else the entity's stable salt."""
+    client_salt = data.get("cache_salt")
+    return client_salt if isinstance(client_salt, str) and client_salt else cache_salt_for_entity(entity_id)
+
+
+# Request fields forwarded to /v1/systemone, an allowlist like _FORWARD_NATIVE.
+# `model` and `cache_salt` are set by the view.
+_FORWARD_SYSTEMONE = (
+    "state", "questions", "instructions", "chat_template_kwargs", "joint",
+    "images", "audio", "videos",
+)
+# Upstream statuses that mean the backend cannot answer decisions for the model.
+_NO_DECISIONS = (HTTPStatus.NOT_FOUND, HTTPStatus.METHOD_NOT_ALLOWED, HTTPStatus.NOT_IMPLEMENTED)
+# The backend fetches media URLs itself, and may read a bare path from its own
+# disk, so only these schemes are forwarded. Private hosts are the backend's to restrict.
+_MEDIA_URL_SCHEMES = ("http://", "https://", "data:")
+
+
+def _valid_media(items) -> bool:
+    """A list of URLs, each a string or an ``{"url": ...}`` object, with an allowed scheme."""
+    if not isinstance(items, list):
+        return False
+    urls = [item.get("url") if isinstance(item, dict) else item for item in items]
+    return all(isinstance(url, str) and url.lower().startswith(_MEDIA_URL_SCHEMES) for url in urls)
 
 
 def _api_key_id():
@@ -189,9 +213,10 @@ def _category_scope(endpoint: str, category: str) -> str:
 
 
 # One per-key budget shared by every /v1 route that generates (chat, completions
-# and Anthropic messages), so a key gets the chat limit once in total rather than
-# once per route. Embeddings and audio each get a separate per-key bucket, so
-# indexing a large document cannot starve chat and vice versa (#756).
+# and Anthropic messages) and by decisions, so a key gets the chat limit once in
+# total rather than once per route. Embeddings and audio each get a separate
+# per-key bucket, so indexing a large document cannot starve chat and vice versa
+# (#756).
 api_generation_limit = limiter.shared_limit(_api_limit, scope="api", key_func=_api_key_id)
 api_embedding_limit = limiter.shared_limit(
     lambda: _category_limit("embedding"),
@@ -342,8 +367,9 @@ def _err(msg: str, err_type: str = "invalid_request_error", status: HTTPStatus =
 def _upstream_error_detail(exc):
     """Pull (message, type) from an upstream error body.
 
-    Handles both the OpenAI shape ``{"error": {"message", "type"}}`` and the
-    flat vLLM shape ``{"message", "type"}``.
+    Handles the OpenAI shape ``{"error": {"message", "type"}}``, the flat
+    vLLM shape ``{"message", "type"}`` and FastAPI's validation shape
+    ``{"detail": [{"loc", "msg"}]}``.
     """
     body = getattr(exc, "body", None)
     if isinstance(body, dict):
@@ -352,7 +378,21 @@ def _upstream_error_detail(exc):
             return err.get("message") or str(exc), err.get("type")
         if body.get("message"):
             return body["message"], body.get("type")
+        detail = body.get("detail")
+        if isinstance(detail, str) and detail:
+            return detail, None
+        if isinstance(detail, list):
+            msgs = [_validation_message(d) for d in detail if isinstance(d, dict) and d.get("msg")]
+            if msgs:
+                return "; ".join(msgs), None
     return str(exc), None
+
+
+def _validation_message(item: dict) -> str:
+    """One FastAPI validation error as ``loc.path: msg``, or the bare msg without a loc."""
+    loc = item.get("loc")
+    path = ".".join(map(str, loc)) if isinstance(loc, (list, tuple)) else ""
+    return f"{path}: {item['msg']}" if path else str(item["msg"])
 
 
 def _classify_upstream_error(exc, context: str):
@@ -699,13 +739,21 @@ def _snapshot_unavailable():
 def _purpose_refusal(model_name: str, model_config, purpose: str):
     """400 when the model cannot serve ``purpose``, else None.
 
-    ``"generate"`` (chat, completions, messages) and ``"audio"`` refuse an
-    embedding model; ``"audio"`` (transcriptions, translations) also refuses a
-    model whose ``input_modalities`` does not include ``"audio"``, unset
-    included. The embedding message wins for an embedding model.
-    ``"embeddings"`` checks nothing.
+    A decision model is refused everywhere but ``"decision"`` (systemone), and
+    an embedding model everywhere but ``"embeddings"``. ``"audio"``
+    (transcriptions, translations) also refuses a model whose
+    ``input_modalities`` does not include ``"audio"``, unset included; the
+    embedding message wins for an embedding model. Any other model may ask
+    for decisions: the backend refuses one it cannot serve.
     """
-    if purpose in ("generate", "audio") and is_embedding_model(model_config):
+    if is_decision_model(model_config):
+        if purpose == "decision":
+            return None
+        return _err(
+            f"Model '{model_name}' is a decision model; call it through /v1/systemone",
+            status=HTTPStatus.BAD_REQUEST, err_code="model_not_supported",
+        )
+    if purpose != "embeddings" and is_embedding_model(model_config):
         return _err(
             f"Model '{model_name}' is an embedding model; call it through /v1/embeddings",
             status=HTTPStatus.BAD_REQUEST, err_code="model_not_supported",
@@ -725,10 +773,11 @@ def _preflight(model_name: str, purpose: str = "generate"):
     so neither is read from the database here.
 
     ``purpose`` names the route family: ``"generate"`` (chat, completions,
-    messages), ``"audio"`` (transcriptions, translations) or ``"embeddings"``.
-    A model that cannot serve it (an embedding model on a generation or audio
-    route, a model without the ``"audio"`` input marker on an audio route)
-    gets a 400 (see _purpose_refusal). That check
+    messages), ``"audio"`` (transcriptions, translations), ``"embeddings"`` or
+    ``"decision"`` (systemone). A model that cannot serve it (an embedding
+    model anywhere but embeddings, a decision model anywhere but systemone, a
+    model without the ``"audio"`` input marker on an audio route) gets a 400
+    (see _purpose_refusal). That check
     runs only after the access and budget check, so an entity without access
     gets the 404/403 and never learns the model's type, and before an endpoint
     is picked, so nothing goes upstream.
@@ -1356,6 +1405,109 @@ def embeddings():
         # warnings=False: with encoding_format "base64" each embedding is a
         # string where the SDK's type says list[float]; it is passed through as is.
         payload = response.model_dump(warnings=False)
+        # Report the requested name (which may be an alias), not the backend's.
+        payload["model"] = model_name
+        return jsonify(payload)
+    finally:
+        live_state.release(ticket)
+
+
+@api_bp.route("/systemone", methods=["POST"])
+@api_key_required
+@api_generation_limit
+def systemone():
+    """System One decisions, billed from the reported usage at the model's rates.
+
+    Same shape as the other non-streaming paths: preflight, admit, upstream
+    call, bill_request. A decision model's output price is always 0, so it is
+    billed for input only. The backend validates the questions and its 4xx is
+    passed through.
+    """
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data:
+        return _err("Invalid request body")
+
+    model_name = data.get("model")
+    if not model_name or not isinstance(model_name, str):
+        return _err("model is required")
+    if not isinstance(data.get("questions"), dict) or not data["questions"]:
+        return _err("questions must be a non-empty object")
+    for key in ("images", "audio", "videos"):
+        if key in data and not _valid_media(data[key]):
+            return _err(f"{key} must be a list of http://, https:// or data: URLs")
+
+    model_config, endpoint, effective, err = _preflight(model_name, purpose="decision")
+    if err:
+        return err
+
+    entity_id = g.entity.id
+    ak_id = g.api_key.id
+    forward = {k: data[k] for k in _FORWARD_SYSTEMONE if k in data}
+    forward["cache_salt"] = _cache_salt(data, entity_id)
+    # Forward the endpoint's override name, else the CANONICAL model name.
+    remote_model   = endpoint.model_name or model_config.model_name
+    ep_api_key     = endpoint.api_key
+    ep_url         = endpoint.url
+    ep_id          = endpoint.id
+    mc_id          = model_config.id
+    mc_in_cost     = float(model_config.input_cost_per_million)
+    mc_out_cost    = float(model_config.output_cost_per_million)
+    mc_cached_cost = (float(model_config.cached_input_cost_per_million)
+                      if model_config.cached_input_cost_per_million is not None else None)
+    mc_write_cost  = (float(model_config.cache_write_cost_per_million)
+                      if model_config.cache_write_cost_per_million is not None else None)
+    timeout, max_retries = upstream_call_bounds(streaming=False)
+    # Read while the request context is current, like the paths above.
+    timing = capture_request_timing()
+    db.session.remove()
+    # Admitted only now, as on the embeddings path: _preflight owns every
+    # rejection, and the finally runs when the request itself finishes.
+    live_state = get_live_state()
+    ticket = live_state.admit(model_config.model_name, entity_id)
+
+    try:
+        try:
+            t0 = _time.monotonic()
+            with openai.OpenAI(api_key=ep_api_key, base_url=ep_url,
+                               timeout=timeout, max_retries=max_retries) as client:
+                # Not an OpenAI API: the SDK's generic POST keeps its timeout,
+                # retries and error types. cast_to=object returns the parsed JSON.
+                payload = client.post("/systemone", cast_to=object,
+                                      body={"model": remote_model, **forward})
+            duration = _time.monotonic() - t0
+            if not isinstance(payload, dict):
+                raise ValueError(f"non-JSON-object response: {str(payload)[:200]!r}")
+        except openai.APIStatusError as exc:
+            if exc.status_code not in _NO_DECISIONS:
+                return _err(*_classify_upstream_error(
+                    exc, f"upstream systemone error (endpoint={ep_id} {ep_url} model={remote_model})"))
+            logger.warning("upstream systemone unsupported (endpoint=%s %s model=%s, upstream %s)",
+                           ep_id, ep_url, remote_model, exc.status_code)
+            return _err(f"Model '{model_name}' does not support decisions",
+                        status=HTTPStatus.BAD_REQUEST, err_code="model_not_supported")
+        except Exception as exc:
+            return _err(*_classify_upstream_error(
+                exc, f"upstream systemone error (endpoint={ep_id} {ep_url} model={remote_model})"))
+
+        usage = payload.get("usage")
+        if usage is None:
+            logger.warning("Upstream did not return usage data (model=%s, entity_id=%s)", model_name, entity_id)
+        usage_prompt, cached_prompt, usage_completion, write_prompt = usage_tokens(usage)
+        cost = calculate_cost(
+            usage_prompt, usage_completion, mc_in_cost, mc_out_cost,
+            cached_input_tokens=cached_prompt,
+            cached_input_cost_per_million=mc_cached_cost,
+            cache_write_tokens=write_prompt,
+            cache_write_cost_per_million=mc_write_cost,
+        )
+        bill_request(entity_id, mc_id, "api", usage_prompt, usage_completion, cost,
+                     effective=effective, api_key_id=ak_id,
+                     cached_input_tokens=cached_prompt,
+                     cache_write_tokens=write_prompt,
+                     endpoint_id=ep_id, duration=duration,
+                     timing=timing, upstream_t0=t0,
+                     ttft=duration, ttft_visible=duration, outcome="ok")
+
         # Report the requested name (which may be an alias), not the backend's.
         payload["model"] = model_name
         return jsonify(payload)

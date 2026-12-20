@@ -3,8 +3,10 @@
 An embedding model (``output_modalities: ["embedding"]``) gets a 400 from
 chat, completions, messages and both audio routes, after the access check and
 before anything goes upstream; /v1/embeddings and /v1/messages/count_tokens
-do not check the marker. The audio routes also refuse any model whose
-``input_modalities`` does not include ``"audio"`` (unset included).
+do not check the marker. A decision model (``output_modalities: ["decision"]``)
+gets the same 400 from those routes and from /v1/embeddings. The audio routes
+also refuse any model whose ``input_modalities`` does not include ``"audio"``
+(unset included).
 """
 from http import HTTPStatus
 from io import BytesIO
@@ -30,6 +32,7 @@ from tests.routes.test_api_auth import (
 __all__ = ["api_key", "fresh_rate_limit"]
 
 EMBEDDING_MESSAGE = "Model '{}' is an embedding model; call it through /v1/embeddings"
+DECISION_MESSAGE = "Model '{}' is a decision model; call it through /v1/systemone"
 AUDIO_MESSAGE = "Model '{}' does not accept audio input"
 ANTHROPIC_HEADERS = {"anthropic-version": "2023-06-01"}
 
@@ -93,6 +96,13 @@ CASES = {
 }
 
 
+DECISION_CASES = {
+    **CASES,
+    "embeddings": lambda c, t, m: c.post("/v1/embeddings", headers={"Authorization": f"Bearer {t}"},
+                                         json={"model": m, "input": "hi"}),
+}
+
+
 def _balances():
     return sorted((b.entity_id, b.coins_left) for b in db.session.execute(select(EntityBalance)).scalars())
 
@@ -129,6 +139,34 @@ def test_embedding_model_refused(
     assert state.admits == 0
     with app.app_context():
         assert _balances() == before
+        assert _usage_rows() == 0
+
+
+@pytest.mark.parametrize("case", list(DECISION_CASES))
+def test_decision_model_refused(
+    app, client, monkeypatch, test_user, test_model, test_model_endpoint, api_key, case,
+):
+    token, _ = api_key
+    with app.app_context():
+        _grant_finite_pool(app, test_user["id"])
+    _mark(app, test_model, input_modalities=["text", "audio"], output_modalities=["decision"])
+    calls = _upstream(monkeypatch)
+    state = _live_state(monkeypatch)
+
+    resp = DECISION_CASES[case](client, token, test_model["model_name"])
+
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    body = resp.get_json()
+    message = DECISION_MESSAGE.format(test_model["model_name"])
+    if case.startswith("messages"):
+        assert body == {"type": "error",
+                        "error": {"type": "invalid_request_error", "message": message}}
+    else:
+        assert body["error"] == {"message": message, "type": "invalid_request_error",
+                                 "code": "model_not_supported"}
+    assert calls == []
+    assert state.admits == 0
+    with app.app_context():
         assert _usage_rows() == 0
 
 

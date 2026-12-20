@@ -184,9 +184,10 @@ def test_apply_model_fields_embedding_marker(app, inp, output, stored, embedding
         assert is_embedding_model(mc) is embedding
 
 
-def test_apply_model_fields_embedding_output_cost_forced_to_zero(app, caplog):
-    """An embedding model stores an output price of 0 whatever the YAML says,
-    and a nonzero YAML value logs one warning, however often the sync runs."""
+@pytest.mark.parametrize("kind", ["embedding", "decision"])
+def test_apply_model_fields_embedding_output_cost_forced_to_zero(app, caplog, kind):
+    """An embedding or decision model stores an output price of 0 whatever the
+    YAML says, and a nonzero YAML value logs one warning, however often the sync runs."""
     import logging
 
     from lumen.commands import _apply_model_fields, _warned
@@ -194,14 +195,14 @@ def test_apply_model_fields_embedding_output_cost_forced_to_zero(app, caplog):
     with app.app_context():
         _warned.clear()
         model_def = {"name": "emb", "input_cost_per_million": 0.1, "output_cost_per_million": 2.0,
-                     "input_modalities": ["text"], "output_modalities": ["embedding"]}
+                     "input_modalities": ["text"], "output_modalities": [kind]}
         with caplog.at_level(logging.WARNING):
             for _ in range(3):
                 mc = ModelConfig(model_name="emb")
                 _apply_model_fields(mc, model_def)
                 assert mc.output_cost_per_million == 0
                 assert mc.input_cost_per_million == 0.1
-        warnings = [r for r in caplog.records if "embedding model 'emb'" in r.getMessage()]
+        warnings = [r for r in caplog.records if "model 'emb' produces no output tokens" in r.getMessage()]
         assert len(warnings) == 1
         assert "output_cost_per_million" in warnings[0].getMessage()
 
@@ -260,6 +261,20 @@ def test_is_embedding_model_shapes(value, embedding):
 
     from lumen.models.model_config import is_embedding_model
     assert is_embedding_model(SimpleNamespace(output_modalities=value)) is embedding
+
+
+@pytest.mark.parametrize("value, decision, input_only", [
+    (["decision"], True, True), (("text", "decision"), True, True),
+    (["embedding"], False, True),
+    (["text"], False, False), (None, False, False), ("decision", False, False),
+])
+def test_is_decision_model_shapes(value, decision, input_only):
+    from types import SimpleNamespace
+
+    from lumen.models.model_config import bills_input_only, is_decision_model
+    config = SimpleNamespace(output_modalities=value)
+    assert is_decision_model(config) is decision
+    assert bills_input_only(config) is input_only
 
 
 def test_apply_model_access_legacy_active_false_maps_to_disabled(app, caplog):

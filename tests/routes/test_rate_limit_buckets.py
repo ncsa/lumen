@@ -1,6 +1,6 @@
 """Which /v1 routes share a per-key rate-limit bucket (#601, #756).
 
-Chat, completions and Anthropic messages share one per-key bucket of
+Chat, completions, Anthropic messages and decisions share one per-key bucket of
 ``rate_limiting.chat``. Embeddings and audio each have a per-key bucket of their
 own, sized by ``rate_limiting.embedding`` / ``rate_limiting.audio`` or, when unset,
 by the chat value; both audio routes share the one audio bucket. count_tokens and
@@ -54,6 +54,7 @@ def caller(app, client, test_user, audio_model, test_model_endpoint, api_key, mo
                    upstream.audio.transcriptions.create, upstream.audio.translations.create,
                    upstream.embeddings.create):
         create.return_value = _Response()
+    upstream.post.return_value = {"answers": {}, "usage": {"input_tokens": 1, "output_tokens": 0}}
     monkeypatch.setattr(routes.openai, "OpenAI", MagicMock(return_value=upstream))
     monkeypatch.setattr(extensions, "_rate_limit_warned", set())
     _set_limits(app, monkeypatch, chat="2 per minute")
@@ -78,6 +79,9 @@ def _call(client, token, route):
     if route == "embeddings":
         return client.post("/v1/embeddings", headers={"Authorization": f"Bearer {token}"},
                            json={"model": model, "input": "hi"})
+    if route == "systemone":
+        return client.post("/v1/systemone", headers={"Authorization": f"Bearer {token}"},
+                           json={"model": model, "state": "hi", "questions": {"q": {"type": "noul"}}})
     if route in ("transcriptions", "translations"):
         return client.post(f"/v1/audio/{route}", headers={"Authorization": f"Bearer {token}"},
                            data={"model": model, "file": (BytesIO(b"audio"), "a.flac")},
@@ -94,6 +98,8 @@ def _call(client, token, route):
     ("transcriptions", "translations", "transcriptions"),
     ("translations", "transcriptions", "translations"),
     ("embeddings", "embeddings", "embeddings"),
+    ("systemone", "chat", "systemone"),
+    ("messages", "systemone", "completions"),
 ])
 def test_generating_routes_share_one_budget(client, caller, first, second, third):
     assert _call(client, caller, first).status_code == HTTPStatus.OK

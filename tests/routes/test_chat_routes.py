@@ -788,15 +788,16 @@ def _mark_embedding(app, model_id):
         db.session.commit()
 
 
-def test_chat_page_excludes_embedding_model(app, auth_client, test_user, test_model, test_model_endpoint):
-    """An embedding model cannot chat, so the picker leaves it out; a chat model stays."""
+@pytest.mark.parametrize("kind", ["embedding", "decision"])
+def test_chat_page_excludes_embedding_model(app, auth_client, test_user, test_model, test_model_endpoint, kind):
+    """An embedding or decision model cannot chat, so the picker leaves it out; a chat model stays."""
     from lumen.extensions import db
     from lumen.models.model_config import ModelConfig
     from lumen.models.model_endpoint import ModelEndpoint
     _grant_unlimited_pool(app, test_user["id"])
     with app.app_context():
         embed = ModelConfig(model_name="embed-model", input_cost_per_million=0.1, output_cost_per_million=0,
-                            input_modalities=["text"], output_modalities=["embedding"])
+                            input_modalities=["text"], output_modalities=[kind])
         db.session.add(embed)
         db.session.flush()
         db.session.add(ModelEndpoint(model_config_id=embed.id, url="http://localhost:9999/v1",
@@ -826,6 +827,29 @@ def test_chat_stream_rejects_embedding_model(app, auth_client, test_user, test_m
     error = resp.get_json()["error"]
     assert "embedding model" in error
     assert "/v1/embeddings" in error
+
+
+def test_chat_stream_rejects_decision_model(app, auth_client, test_user, test_model, test_model_endpoint, monkeypatch):
+    """A chat request naming a decision model is a clear 400 before any upstream call."""
+    from lumen.extensions import db
+    from lumen.models.model_config import ModelConfig
+    _grant_unlimited_pool(app, test_user["id"])
+    with app.app_context():
+        db.session.get(ModelConfig, test_model["id"]).output_modalities = ["decision"]
+        db.session.commit()
+
+    def _no_upstream(*a, **kw):
+        raise AssertionError("a decision model must not reach the upstream")
+    monkeypatch.setattr("lumen.blueprints.chat.routes.send_message_stream", _no_upstream)
+
+    resp = auth_client.post("/chat/stream", json={
+        "messages": [{"role": "user", "content": "hi"}],
+        "model": test_model["model_name"],
+    })
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    error = resp.get_json()["error"]
+    assert "decision model" in error
+    assert "/v1/systemone" in error
 
 
 @pytest.mark.parametrize("own", [True, False])

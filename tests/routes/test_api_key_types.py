@@ -43,6 +43,7 @@ PROXY_ROUTES = [
     ("post", "/v1/chat/completions", {"json": {}}, HTTPStatus.BAD_REQUEST),
     ("post", "/v1/completions", {"json": {}}, HTTPStatus.BAD_REQUEST),
     ("post", "/v1/embeddings", {"json": {}}, HTTPStatus.BAD_REQUEST),
+    ("post", "/v1/systemone", {"json": {}}, HTTPStatus.BAD_REQUEST),
     ("post", "/v1/audio/transcriptions", {"data": {}}, HTTPStatus.BAD_REQUEST),
     ("post", "/v1/audio/translations", {"data": {}}, HTTPStatus.BAD_REQUEST),
     ("post", "/v1/messages", {"json": {}}, HTTPStatus.BAD_REQUEST),
