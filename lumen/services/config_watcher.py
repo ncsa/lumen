@@ -11,6 +11,7 @@ from markupsafe import Markup
 from lumen.commands import model_alias_config_errors, sync_models_from_yaml
 from lumen.extensions import is_valid_rate_limit
 from lumen.services import model_cache
+from lumen.services.audit import record_config_change
 from lumen.services.key_expiry import ADMIN_KEY_MAX_TTL, parse_key_ttl
 from lumen.services.stats_fold import DEFAULT_FOLD_INTERVAL, DEFAULT_FOLD_LAG
 
@@ -720,7 +721,10 @@ def _watcher(app, config_path):
                 continue
             try:
                 with app.app_context():
-                    sync_models_from_yaml(pending_data)
+                    # One transaction: the config row, then the model rows, committed by
+                    # the sync. A failed sync rolls back both when the context ends.
+                    record_config_change(app.config.get("YAML_DATA"), pending_data)
+                    sync_models_from_yaml(pending_data, "reload")
             except Exception as e:
                 first_failure = retry_wait == 0
                 retry_wait = 1 if first_failure else min(retry_wait * 2, _MAX_RETRY_POLLS)

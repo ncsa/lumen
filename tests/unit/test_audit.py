@@ -157,7 +157,8 @@ def test_free_of_helper_catches_a_name_an_email_or_a_secret(app, leak):
     """The shared assertion later sub-issues rely on actually fails on a leak."""
     with app.app_context():
         user = _user()
-        record_audit("user", leak, actor=user)
+        # Planted directly: record_audit itself would replace the email with "(email)".
+        db.session.add(AuditLog(category="user", message=leak, actor_entity_id=user.id))
         db.session.commit()
         with pytest.raises(AssertionError, match="audit row holds"):
             assert_audit_free_of(user, "s3cret-value")

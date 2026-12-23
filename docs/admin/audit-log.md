@@ -16,6 +16,8 @@ Each row shows:
 - **Category** — the kind of change: `user`, `group`, `project`, `key`, `coins`, `model`, `config` or `chat`.
 - **Message** — what changed, as `field: old → new`. Users, projects and groups in the message link to their pages. Secrets are never shown, only `(changed)`. Text that people type is never recorded: the names and descriptions of groups and projects show only a change marker (`name: (set)`, `(changed)` or `(cleared)`), group rules only their count (`rules: 1 → 2`), and an API key's name is left out (the **Target** column shows the key's current name).
 
+A save in the config editor shows up twice: once as the admin's `config` row, and again as a **System** `config` row when Lumen reloads the file a few seconds later, followed by one `model` row (`config.yaml sync (reload): …`) for each model the reload changed. In `config` rows a setting that was removed shows as `(unset)`, and one set to nothing as `null`. Email addresses are never recorded. The `admins`, `app.email_themes` and `app.dev_user` settings show only `(changed)`, and an address anywhere else (another setting, a model name, an alias or an endpoint URL) shows as `(email)`. Model rows also say when the change came from startup or `flask init-db`. Lowering a key type's maximum TTL adds one `key` row per key it shortened (`expires_at: … → … (max TTL lowered)`).
+
 The log stores users by their ID only, never by name or email. Names are looked up when you view the page, so a renamed user shows their current name. Something deleted since shows as **deleted project**, **deleted group**, **deleted key** or **deleted model**.
 
 ## Filtering
