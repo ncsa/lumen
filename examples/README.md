@@ -7,6 +7,8 @@ the repository and follow its README.
 |--------|------------|
 | [`rag/`](rag/README.md) | `rag.py`: ask questions about your own files (RAG) through `/v1/embeddings` and `/v1/chat/completions` |
 | [`auth/`](auth/README.md) | A browser page that gets an API key with the OAuth (PKCE) flow, with a reusable JS module |
+| [`python/`](python/README.md) | `lumen_client.py`: list models, show usage and chat (optionally streamed) with only the Python standard library |
+| [`openai/`](openai/README.md) | `openai_client.py`: the same commands with the OpenAI Python SDK |
 
 ## Settings
 
