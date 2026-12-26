@@ -179,20 +179,26 @@ def test_users_named_in_the_config_leave_no_trace_after_erasure(app, admin_clien
 
 
 def test_an_email_alias_or_endpoint_in_a_model_change_is_redacted(app, config_file, restore_config, test_user):
-    """A changed model's rows never hold an address, whatever field it came from."""
+    """A changed model's rows never hold an address or a URL credential, whatever field it came from.
+
+    An endpoint URL with user info (an address) or a query records only as a change
+    marker; an alias holding an address records "(email)".
+    """
     email = _email_of(app, test_user)
     model = _config()["models"][0]
     with app.app_context():
         sync_models_from_yaml({"models": [model]}, "startup")
         changed = {**model, "aliases": [f"m1-{email}"],
-                   "endpoints": [{"url": f"http://{email}/v1", "api_key": ENDPOINT_KEY}]}
+                   "endpoints": [{"url": f"http://{email}/v1", "api_key": ENDPOINT_KEY},
+                                 {"url": f"http://b/v1?key={ENDPOINT_KEY}", "api_key": ENDPOINT_KEY}]}
         sync_models_from_yaml({"models": [changed]}, "reload")
         assert audit_tree()[-1][1] == [
-            (None, "model", "m1", "endpoint", None, "http://(email)/v1", None),
+            (None, "model", "m1", "endpoint", None, "(set)", None),
+            (None, "model", "m1", "endpoint", None, "(set)", None),
             (None, "model", "m1", "endpoint", "http://a/v1", None, None),
             (None, "model", "m1", "alias", None, "(email)", None),
         ]
-        assert_audit_free_of(email)
+        assert_audit_free_of(email, ENDPOINT_KEY)
         assert_no_childless_parents()
 
 
