@@ -7,6 +7,7 @@ from datetime import datetime
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from sqlalchemy import select
 
 from lumen.extensions import db
 from lumen.models.api_key import APIKey
@@ -213,6 +214,35 @@ def test_clicking_a_key_filters_by_it_and_marks_the_matching_change(audit_page):
     assert [children.nth(i).get_attribute("class") for i in range(3)] == [
         "audit-child audit-dim", "audit-child audit-match", "audit-child audit-dim"]
     assert children.nth(1).locator(".badge").inner_text() == "match"
+    assert not errors
+
+
+def test_a_key_naming_a_user_shows_the_name_and_filters_by_the_stored_key(audit_page, app, admin_user, test_user):
+    page, errors, requests, ids, _ = audit_page
+    with app.app_context():
+        admin = db.session.get(Entity, admin_user["id"])
+        group = db.session.execute(select(Group).where(Group.name == "audit-group")).scalar_one()
+        user = db.session.get(Entity, test_user["id"])
+        record_audit(group, "role " + user_ref(user), "member", "manager", actor=admin,
+                     created_at=datetime(2026, 12, 5, 12))
+        record_audit(group, "role " + ERASED_USER_TOKEN, "member", None, actor=admin,
+                     created_at=datetime(2026, 12, 6, 12))
+        db.session.commit()
+    page.reload()
+    page.wait_for_function("document.querySelectorAll('#auditBody tr.audit-action').length === 6")
+    erased, live = _cells(_actions(page).nth(0)).nth(4), _cells(_actions(page).nth(1)).nth(4)
+    # A live user is a link to the profile; an erased one is plain text.
+    assert live.locator(".audit-key").inner_text() == "role Test User"
+    assert live.locator("a").get_attribute("href") == f"/admin/users/{ids['user']}/profile"
+    assert erased.locator(".audit-key").inner_text() == "role Erased user"
+    assert erased.locator("a").count() == 0
+    # The filter sends the key as stored, token and all.
+    stored = f"role [user:{ids['user']}]"
+    with page.expect_response(lambda r: "key=role" in r.url):
+        live.get_by_role("button", name="Show changes with key role Test User").click()
+    page.wait_for_function("document.querySelectorAll('#auditBody tr.audit-action').length === 1")
+    assert requests[-1]["key"] == [stored]
+    assert page.locator("#f-key").input_value() == stored
     assert not errors
 
 

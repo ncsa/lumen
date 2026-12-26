@@ -403,13 +403,28 @@
     return td;
   }
 
-  function keyCell(entry) {
+  // A key that names a user, project or group shows the names (with their links) and
+  // gets a separate filter button; the filter always sends the key as stored.
+  function keyCell(entry, refs) {
     const td = cell('Key');
     if (!entry.key) return finish(td);
-    const btn = el('button', 'btn btn-link btn-sm audit-key', entry.key);
+    const filter = () => applyFilter({ key: entry.key }, 'f-key');
+    if (!/\[(user|project|group):[^\]\s]+\]/.test(entry.key)) {
+      const btn = el('button', 'btn btn-link btn-sm audit-key', entry.key);
+      btn.type = 'button';
+      btn.setAttribute('aria-label', `Show changes with key ${entry.key}`);
+      btn.addEventListener('click', filter);
+      td.appendChild(btn);
+      return td;
+    }
+    const span = el('span', 'audit-key');
+    span.append(...valueNodes(entry.key, refs));
+    td.appendChild(span);
+    const btn = el('button', 'btn btn-link btn-sm ms-1');
     btn.type = 'button';
-    btn.setAttribute('aria-label', `Show changes with key ${entry.key}`);
-    btn.addEventListener('click', () => applyFilter({ key: entry.key }, 'f-key'));
+    btn.setAttribute('aria-label', `Show changes with key ${span.textContent}`);
+    btn.appendChild(el('i', 'bi bi-funnel')).setAttribute('aria-hidden', 'true');
+    btn.addEventListener('click', filter);
     td.appendChild(btn);
     return td;
   }
@@ -436,7 +451,7 @@
     tr.appendChild(child ? finish(cell('Who')) : whoCell(entry, refs));
     tr.appendChild(cell('Target')).textContent = entry.target;
     tr.appendChild(idCell(entry, refs, parent && parent.ref));
-    tr.appendChild(keyCell(entry));
+    tr.appendChild(keyCell(entry, refs));
     tr.appendChild(valueCell('Old value', entry.old_value, refs));
     tr.appendChild(valueCell('New value', entry.new_value, refs));
     tr.appendChild(valueCell('Note', entry.note, refs));
