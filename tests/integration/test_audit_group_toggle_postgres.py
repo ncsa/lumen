@@ -88,9 +88,10 @@ def test_two_concurrent_toggles_record_opposite_transitions(pg_app, monkeypatch)
     assert sorted(r.status_code for r in responses) == [HTTPStatus.OK, HTTPStatus.OK]
     assert sorted(r.get_json()["active"] for r in responses) == [False, True]
     with pg_app.app_context():
-        messages = db.session.execute(
-            select(AuditLog.message).where(AuditLog.target_type == "group", AuditLog.target_ref == group_uuid)
+        changes = db.session.execute(
+            select(AuditLog.key, AuditLog.old_value, AuditLog.new_value, AuditLog.part_of)
+            .where(AuditLog.target == "group", AuditLog.target_ref == group_uuid)
             .order_by(AuditLog.id)
-        ).scalars().all()
-        assert messages == ["active: on → off", "active: off → on"]
+        ).all()
+        assert [tuple(c) for c in changes] == [("active", "on", "off", None), ("active", "off", "on", None)]
         assert db.session.get(Group, group_id).active is True

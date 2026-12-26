@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy import update as sa_update
 from sqlalchemy.exc import IntegrityError
 
-from lumen.blueprints.admin.routes import apply_group_coin_pool_edit
+from lumen.blueprints.admin.routes import apply_group_coin_pool_edit, pool_values, record_pool_change
 from lumen.decorators import admin_required, is_admin, login_required
 from lumen.extensions import db
 from lumen.models.entity import Entity
@@ -20,7 +20,7 @@ from lumen.models.group_member import (
 )
 from lumen.models.group_rule import GroupRule
 from lumen.models.lookups import group_by_uuid_or_404
-from lumen.services.audit import format_changes, group_ref, record_audit, user_ref
+from lumen.services.audit import audit_action, record_audit, record_changes, text_change
 
 groups_bp = Blueprint("groups", __name__)
 
@@ -130,42 +130,23 @@ def _parse_rules(raw):
     return rows, None
 
 
-def _text_change(field, old, new):
-    """``field: (set)`` / ``(cleared)`` / ``(changed)`` for free text, or "" when unchanged.
-
-    A group's name and description are typed by people and can hold a name, an email
-    or a secret. Erasure only scrubs ``[user:…]`` tokens, so the text itself is never
-    written; the viewer shows the group's current name through its target.
-    """
-    if (old or None) == (new or None):
-        return ""
-    if not old:
-        return f"{field}: (set)"
-    return f"{field}: (cleared)" if not new else f"{field}: (changed)"
-
-
 def _rules_change(old_rules, new_rules):
-    """The ``rules: …`` part of an audit message, or "" when the rule set is unchanged.
+    """The ``(old, new)`` audit pair for a group's rule set; equal values when unchanged.
 
     Rule fields and values are typed text (a value is an identity-provider claim value,
     so it can be an email, a name or a secret), and erasure only scrubs tokens, so only
-    the number of rules is written: ``rules: 0 → 2``. The full rules are compared,
-    ignoring order, so a change that keeps the count records ``rules: (changed)``.
+    the number of rules is written: ``0 → 2``. The full rules are compared, ignoring
+    order, so a change that keeps the count records ``(changed)``.
     """
     def full(rules):
         return sorted((r.field, r.match, r.value) for r in rules)
 
     old, new = full(old_rules), full(new_rules)
     if old == new:
-        return ""
+        return None, None
     if len(old) == len(new):
-        return "rules: (changed)"
-    return f"rules: {len(old)} → {len(new)}"
-
-
-def _join(*parts):
-    """Audit message parts joined with "; ", leaving out the empty ones."""
-    return "; ".join(p for p in parts if p)
+        return None, "(changed)"
+    return len(old), len(new)
 
 
 def _member_count_sq(group_ids=None):
@@ -370,20 +351,20 @@ def update_group(gid):
     if "description" in data:
         group.description = (data.get("description") or "").strip() or None
 
-    error = apply_group_coin_pool_edit(gid, data)
-    if error:
-        return jsonify({"error": error}), HTTPStatus.BAD_REQUEST
-
     if "active" in data:
         group.active = bool(data["active"])
 
-    changes = _join(
-        _text_change("name", before["name"], group.name),
-        _text_change("description", before["description"], group.description),
-        format_changes({"active": (before["active"], group.active)}),
-    )
-    if changes:
-        record_audit("group", changes, target=group)
+    # One change is a plain row; several (pool fields included) one "updated" action.
+    with audit_action(group, "updated") as action:
+        record_changes(group, {
+            "name": text_change(before["name"], group.name),
+            "description": text_change(before["description"], group.description),
+            "active": (before["active"], group.active),
+        }, parent=action)
+        error = apply_group_coin_pool_edit(gid, data, parent=action)
+    if error:
+        db.session.rollback()
+        return jsonify({"error": error}), HTTPStatus.BAD_REQUEST
     db.session.commit()
     return jsonify({"ok": True, "name": group.name, "active": group.active})
 
@@ -400,7 +381,7 @@ def toggle_group(gid):
     active = db.session.execute(
         sa_update(Group).where(Group.id == gid).values(active=~Group.active).returning(Group.active)
     ).scalar_one()
-    record_audit("group", format_changes({"active": (not active, active)}), target=group)
+    record_audit(group, "active", not active, active)
     db.session.commit()
     return jsonify({"active": active})
 
@@ -453,16 +434,19 @@ def create_group():
 
         if owner_user:
             db.session.add(GroupMember(group_id=group.id, entity_id=owner_user.id, is_owner=True))
-        # Fields still at their default (no owner, auto-join off, no rules) are left out.
-        record_audit("group", "created: " + _join(
-            _text_change("name", None, group.name),
-            _text_change("description", None, group.description),
-            format_changes({"active": (None, group.active), "owner": (None, owner_user),
-                            "auto_join": (False, auto_join)}),
-            _rules_change([], rules),
-        ), target=group)
+        # A "created" row with one child per initial field; fields still at their
+        # default (no owner, auto-join off, no rules, no pool) are left out.
+        created = record_audit(group, "created")
+        record_changes(group, {
+            "name": text_change(None, group.name),
+            "description": text_change(None, group.description),
+            "active": (None, group.active),
+            "owner": (None, owner_user),
+            "auto_join": (None, auto_join or None),
+            "rules": (None, len(rules) or None),
+        }, parent=created)
 
-        error = apply_group_coin_pool_edit(group.id, data)
+        error = apply_group_coin_pool_edit(group.id, data, parent=created)
         if error:
             db.session.rollback()
             return jsonify({"error": error}), HTTPStatus.BAD_REQUEST
@@ -527,14 +511,12 @@ def set_group_rules(gid):
             .values(config_managed=False)
         )
 
-    changes = _join(
-        format_changes({"auto_join": (group.auto_join, auto_join)}),
-        _rules_change(group.rules, rules),
-    )
+    record_changes(group, {
+        "auto_join": (group.auto_join, auto_join),
+        "rules": _rules_change(group.rules, rules),
+    })
     group.rules = rules
     group.auto_join = auto_join
-    if changes:
-        record_audit("group", changes, target=group)
     db.session.commit()
     return jsonify({
         "auto_join": group.auto_join,
@@ -551,9 +533,15 @@ def delete_group(gid):
     gid = group.id
     _require_group_admin(entity_id, gid)
     if group.active:
-        owner = get_group_owner(gid)
-        # The name is left out like everywhere else (see _text_change); the target names the group.
-        record_audit("group", f"deleted (owner {user_ref(owner)})" if owner else "deleted", target=group)
+        # A "deleted" row with one child per last value still set. The name and
+        # description are free text and never written; the target names the group.
+        deleted = record_audit(group, "deleted")
+        record_changes(group, {
+            "owner": (get_group_owner(gid), None),
+            "auto_join": (group.auto_join or None, None),
+            "rules": (len(group.rules) or None, None),
+        }, parent=deleted)
+        record_pool_change(pool_values(group.limit), None, group, parent=deleted)
     group.active = False
     db.session.commit()
     return "", HTTPStatus.NO_CONTENT
@@ -712,7 +700,7 @@ def add_group_member(gid):
         return jsonify({"error": "Already a member of this group"}), HTTPStatus.CONFLICT
 
     db.session.add(GroupMember(group_id=gid, entity_id=member.id))
-    record_audit("group", f"added to {group_ref(group)}", target=member)
+    record_audit(member, "group", None, group)
     try:
         db.session.commit()
     except IntegrityError:
@@ -754,7 +742,7 @@ def remove_group_member(gid, eid):
     if target.is_owner:
         return jsonify({"error": "Transfer ownership before removing the owner"}), HTTPStatus.CONFLICT
 
-    record_audit("group", f"removed from {group_ref(group)}", target=target.entity)
+    record_audit(target.entity, "group", group, None)
     db.session.delete(target)
     db.session.commit()
     return "", HTTPStatus.NO_CONTENT
@@ -841,7 +829,7 @@ def transfer_ownership(gid):
         return jsonify({"error": "User is already the owner"}), HTTPStatus.CONFLICT
 
     old_owner = old_owner_assoc.entity if old_owner_assoc else None
-    record_audit("group", format_changes({"owner": (old_owner, new_owner)}), target=group)
+    record_audit(group, "owner", old_owner, new_owner)
     if old_owner_assoc:
         # Demote and flush BEFORE promoting: SQLAlchemy flushes UPDATEs in
         # primary-key order, so promoting a lower-id row first would

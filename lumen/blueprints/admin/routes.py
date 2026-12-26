@@ -30,7 +30,7 @@ from lumen.models.group_member import GroupMember
 from lumen.models.lookups import entity_by_uuid_or_404
 from lumen.models.model_config import ModelConfig
 from lumen.services import model_cache
-from lumen.services.audit import format_changes, record_audit
+from lumen.services.audit import audit_action, record_audit, record_changes
 from lumen.services.audit_view import audit_keys, audit_page
 from lumen.services.config_watcher import (
     RESTART_REQUIRED,
@@ -121,7 +121,7 @@ def _coins(value):
 _NO_POOL = {"max_coins": None, "refresh_coins": None, "starting_coins": None, "config_managed": False}
 
 
-def _pool_values(limit):
+def pool_values(limit):
     """What a pool edit can change on an EntityLimit/GroupLimit (or None: no pool), as audit values.
 
     starting_coins (what Reset coins refills to) and config_managed (an EntityLimit
@@ -136,15 +136,20 @@ def _pool_values(limit):
     return values
 
 
-def _record_pool_change(before, limit, target):
-    """A ``coins`` audit row for a pool edit; ``before`` is ``_pool_values`` of the pool before it."""
-    after = _pool_values(limit)
-    changes = format_changes({k: (before.get(k, _NO_POOL[k]), after.get(k, _NO_POOL[k])) for k in after})
-    if changes:
-        record_audit("coins", changes, target=target)
+def record_pool_change(before, limit, target, parent=None):
+    """Audit a pool edit under the pool owner's target; ``before`` is ``pool_values`` of the pool before it.
+
+    ``limit`` is the pool after the edit (None: no pool). One changed field is a plain
+    row, several an ``updated`` action; with ``parent`` (an added row or an
+    audit_action collector) every changed field is its child.
+    """
+    after = pool_values(limit)
+    keys = list(after) + [k for k in before if k not in after]
+    record_changes(target, {k: (before.get(k, _NO_POOL[k]), after.get(k, _NO_POOL[k])) for k in keys},
+                   parent=parent)
 
 
-def apply_coin_pool_edit(entity_id, data):
+def apply_coin_pool_edit(entity_id, data, parent=None):
     """Validate max_coins/refresh_coins from a UI edit payload and upsert the
     entity's coin pool as UI-managed (config_managed=False).
 
@@ -167,7 +172,7 @@ def apply_coin_pool_edit(entity_id, data):
             select(EntityLimit).filter_by(entity_id=entity_id)
         ).scalar_one_or_none()
         if limit is not None:
-            _record_pool_change(_pool_values(limit), None, db.session.get(Entity, entity_id))
+            record_pool_change(pool_values(limit), None, db.session.get(Entity, entity_id), parent)
             db.session.delete(limit)
         return None
     max_coins, refresh_coins = parsed
@@ -175,7 +180,7 @@ def apply_coin_pool_edit(entity_id, data):
     limit = db.session.execute(
         select(EntityLimit).filter_by(entity_id=entity_id)
     ).scalar_one_or_none()
-    before = _pool_values(limit)
+    before = pool_values(limit)
     if limit is None:
         if max_coins is None:
             return "max_coins is required when no coin pool exists yet"
@@ -188,7 +193,7 @@ def apply_coin_pool_edit(entity_id, data):
     if refresh_coins is not None:
         limit.refresh_coins = refresh_coins
     limit.config_managed = False
-    _record_pool_change(before, limit, db.session.get(Entity, entity_id))
+    record_pool_change(before, limit, db.session.get(Entity, entity_id), parent)
 
     if max_coins is not None and max_coins >= 0:
         balance = db.session.execute(
@@ -254,7 +259,7 @@ def _clamp_group_member_balances(group_id):
         )
 
 
-def apply_group_coin_pool_edit(group_id, data):
+def apply_group_coin_pool_edit(group_id, data, parent=None):
     """Validate max_coins/refresh_coins from a UI edit payload and upsert the
     group's coin pool.
 
@@ -276,7 +281,7 @@ def apply_group_coin_pool_edit(group_id, data):
             select(GroupLimit).filter_by(group_id=group_id)
         ).scalar_one_or_none()
         if limit is not None:
-            _record_pool_change(_pool_values(limit), None, db.session.get(Group, group_id))
+            record_pool_change(pool_values(limit), None, db.session.get(Group, group_id), parent)
             db.session.delete(limit)
             # Members fall back to their other pools (or defaults.tokens) —
             # clamp them to the new, lower ceiling just like an edit would.
@@ -287,7 +292,7 @@ def apply_group_coin_pool_edit(group_id, data):
     limit = db.session.execute(
         select(GroupLimit).filter_by(group_id=group_id)
     ).scalar_one_or_none()
-    before = _pool_values(limit)
+    before = pool_values(limit)
     if limit is None:
         if max_coins is None:
             return "max_coins is required when no coin pool exists yet"
@@ -299,7 +304,7 @@ def apply_group_coin_pool_edit(group_id, data):
             limit.starting_coins = max_coins
     if refresh_coins is not None:
         limit.refresh_coins = refresh_coins
-    _record_pool_change(before, limit, db.session.get(Group, group_id))
+    record_pool_change(before, limit, db.session.get(Group, group_id), parent)
 
     if max_coins is not None and max_coins >= 0:
         _clamp_group_member_balances(group_id)
@@ -348,7 +353,7 @@ def toggle_user(eid):
     active = db.session.execute(
         update(Entity).where(Entity.id == entity.id).values(active=~Entity.active).returning(Entity.active)
     ).scalar_one()
-    record_audit("user", format_changes({"active": (not active, active)}), target=entity)
+    record_audit(entity, "active", not active, active)
     db.session.commit()
     return jsonify({"active": active})
 
@@ -417,19 +422,15 @@ def apply_group_membership_edit(entity_id, data):
                     HTTPStatus.CONFLICT)
     if not added and not removed:
         return None, None
-    all_before = db.session.execute(
-        select(Group).join(GroupMember, GroupMember.group_id == Group.id)
-        .where(GroupMember.entity_id == entity_id).order_by(Group.id)
-    ).scalars().all()
-    all_after = sorted(
-        [g for g in all_before if g.id not in removed] + [groups[gid] for gid in added], key=lambda g: g.id
-    )
     for gid in added:
         db.session.add(GroupMember(group_id=gid, entity_id=entity_id))
     for gid in removed:
         db.session.delete(current[gid])
-    record_audit("group", format_changes({"groups": (all_before, all_after)}),
-                 target=db.session.get(Entity, entity_id))
+    # One "group" row per membership added or removed, under a "groups" action when several.
+    entity = db.session.get(Entity, entity_id)
+    with audit_action(entity, "groups") as action:
+        record_changes(entity, [("group", (None, groups[gid])) for gid in sorted(added)]
+                       + [("group", (groups[gid], None)) for gid in sorted(removed)], parent=action)
     return None, None
 
 
@@ -439,16 +440,20 @@ def update_user(eid):
     """Edit a user's active flag, coin pool and groups from the Edit User dialog."""
     entity = entity_by_uuid_or_404(eid, "user")
     data = request.get_json() or {}
-    error = apply_coin_pool_edit(entity.id, data)
+    # The pool fields and the active flag are one action: a plain row for one change,
+    # an "updated" action for several. Group memberships are their own action.
+    with audit_action(entity, "updated") as action:
+        error = apply_coin_pool_edit(entity.id, data, parent=action)
+        if not error and "active" in data:
+            record_changes(entity, {"active": (entity.active, bool(data["active"]))}, parent=action)
+            entity.active = bool(data["active"])
     if error:
+        db.session.rollback()
         return jsonify({"error": error}), HTTPStatus.BAD_REQUEST
     error, status = apply_group_membership_edit(entity.id, data)
     if error:
         db.session.rollback()
         return jsonify({"error": error}), status
-    if "active" in data and entity.active != bool(data["active"]):
-        record_audit("user", format_changes({"active": (entity.active, bool(data["active"]))}), target=entity)
-        entity.active = bool(data["active"])
     try:
         db.session.commit()
     except IntegrityError:
@@ -483,9 +488,8 @@ def _reset_tokens(entity):
         return jsonify({"error": "User has unlimited coins"}), HTTPStatus.BAD_REQUEST
     new_balance = starting_coins
     balance = db.session.execute(select(EntityBalance).filter_by(entity_id=eid)).scalar_one_or_none()
-    changes = format_changes({"coins_left": (_coins(balance.coins_left) if balance else None, _coins(new_balance))})
-    if changes:
-        record_audit("coins", changes, target=entity)
+    record_changes(entity, {"coins_left": (_coins(balance.coins_left) if balance else None, _coins(new_balance))},
+                   note="admin reset")
     if balance:
         balance.coins_left = new_balance
         balance.last_refill_at = utcnow()
@@ -740,12 +744,10 @@ def apply_model_access_edit(mc, data):
         if owner is None:
             return "no user with that email"
     old_owner = db.session.get(Entity, mc.owner_entity_id) if mc.owner_entity_id else None
-    changes = format_changes({
+    record_changes(mc, {
         "owner": (old_owner, owner),
         "access": ("restricted" if old_owner else "public", "restricted" if owner else "public"),
     })
-    if changes:
-        record_audit("model", changes, target=mc)
     mc.owner_entity_id = owner.id if owner else None
     return None
 
