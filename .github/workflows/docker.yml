@@ -21,8 +21,8 @@ on:
 env:
   SLIM_BUILD_BASE: python:3.14-slim
   SLIM_RUNTIME_BASE: python:3.14-slim
-  DHI_BUILD_BASE: dhi.io/python:3.14-debian13-dev
-  DHI_RUNTIME_BASE: dhi.io/python:3.14-debian13
+  DHI_BUILD_BASE: dhi.io/python:3.14-debian13-dev@sha256:2d7d46645faf564051fb39c5cdff3b190157895c284e49b6f3ebe9af031d36eb
+  DHI_RUNTIME_BASE: dhi.io/python:3.14-debian13@sha256:bf4416bd7ce36caca8adbcca7d0f1266e908da7d12f9418dd5048b2af7162833
 
 jobs:
   docker:
