@@ -1,9 +1,16 @@
-"""record_audit, the ref helpers and format_changes in lumen/services/audit.py, and the audit_logs model."""
+"""The helpers in lumen/services/audit.py and the audit_logs model.
+
+record_audit, record_changes, audit_action, record_config_change, text_change,
+the value rendering and masking, and redact_emails.
+"""
+import time
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
+import yaml
 from flask import g
+from sqlalchemy import event, select
 from sqlalchemy.exc import IntegrityError
 
 from lumen.extensions import db
@@ -12,18 +19,36 @@ from lumen.models.audit_log import AuditLog
 from lumen.models.entity import Entity
 from lumen.models.group import Group
 from lumen.models.model_config import ModelConfig
+from lumen.services.audit import _UNSET as UNSET
 from lumen.services.audit import (
+    CONTAINER_ACTIONS,
+    EMAIL_KEYS_PATH,
     ERASED_USER_TOKEN,
     MAX_VALUE_LENGTH,
     SECRET_PATHS,
-    format_changes,
+    audit_action,
+    config_changes,
     group_ref,
     project_ref,
     record_audit,
+    record_changes,
+    record_config_change,
+    redact_emails,
+    text_change,
     user_ref,
 )
 from lumen.services.config_watcher import SENSITIVE_KEYS
-from tests.conftest import assert_audit_free_of, audit_rows, make_project
+from tests.conftest import (
+    assert_audit_free_of,
+    assert_no_childless_parents,
+    audit_rows,
+    audit_tree,
+    make_project,
+)
+
+SECRET = "oauth-secret-Z3K8"
+KEY_A = "sk-endpoint-secret-A7Q2"
+KEY_B = "sk-endpoint-secret-B9X4"
 
 
 def _user(name="Audrey Auditor", email="audrey.auditor@example.com"):
@@ -33,34 +58,70 @@ def _user(name="Audrey Auditor", email="audrey.auditor@example.com"):
     return user
 
 
+def _group(name="Auditors"):
+    group = Group(name=name, active=True)
+    db.session.add(group)
+    db.session.commit()
+    return group
+
+
+def _model(name="m1", input_cost=1, url="http://a/v1", api_key=KEY_A, **extra):
+    return {"name": name, "input_cost_per_million": input_cost, "output_cost_per_million": 2,
+            "endpoints": [{"url": url, "api_key": api_key}], **extra}
+
+
+@pytest.fixture
+def statements(app):
+    """Every SQL statement run on the engine while the test runs, upper-cased."""
+    seen = []
+
+    def listen(conn, cursor, statement, parameters, context, executemany):
+        seen.append(statement.upper())
+
+    with app.app_context():
+        engine = db.engine
+    event.listen(engine, "before_cursor_execute", listen)
+    yield seen
+    event.remove(engine, "before_cursor_execute", listen)
+
+
+def _no_update_or_delete(statements):
+    assert [s for s in statements if s.startswith("INSERT INTO AUDIT_LOGS")], "the listener saw no audit insert"
+    assert not [s for s in statements if s.startswith(("UPDATE AUDIT_LOGS", "DELETE FROM AUDIT_LOGS"))]
+
+
 # --------------------------------------------------------------------------- #
 # record_audit                                                                 #
 # --------------------------------------------------------------------------- #
+
+def test_record_audit_adds_one_row_and_returns_it(app):
+    with app.app_context():
+        user = _user()
+        row = record_audit(user, "active", True, False, note="admin", actor=user)
+        assert row in db.session.new
+        db.session.commit()
+        assert audit_rows() == [(user.id, "user", str(user.uuid), "active", "on", "off", "admin")]
+        assert row.part_of is None
+
 
 def test_actor_defaults_to_the_session_user(app):
     with app.app_context():
         user = _user()
         with app.test_request_context("/"):
             g.entity = user
-            record_audit("user", "did a thing")
+            record_audit(user, "signup")
         db.session.commit()
-        assert audit_rows() == [("user", user.id, None, None, "did a thing")]
+        assert audit_rows()[0][0] == user.id
 
 
-def test_actor_is_none_in_a_request_without_a_user(app):
+def test_actor_is_none_in_a_request_without_a_user_and_outside_a_request(app):
     with app.app_context():
         with app.test_request_context("/"):
             g.entity = None
-            record_audit("config", "anonymous")
+            record_audit("config", "config save")
+        record_audit("model", "created")
         db.session.commit()
-        assert audit_rows() == [("config", None, None, None, "anonymous")]
-
-
-def test_actor_is_none_outside_a_request(app):
-    with app.app_context():
-        record_audit("model", "system change")
-        db.session.commit()
-        assert audit_rows() == [("model", None, None, None, "system change")]
+        assert [r[0] for r in audit_rows()] == [None, None]
 
 
 def test_explicit_actor_wins_over_the_session_user(app):
@@ -69,14 +130,14 @@ def test_explicit_actor_wins_over_the_session_user(app):
         other = _user("Other Person", "other.person@example.com")
         with app.test_request_context("/"):
             g.entity = session_user
-            record_audit("key", "made by other", actor=other)
+            record_audit("key", "created", actor=other)
         db.session.commit()
-        assert audit_rows() == [("key", other.id, None, None, "made by other")]
+        assert audit_rows()[0][0] == other.id
 
 
 def test_record_audit_never_commits_and_a_rollback_writes_nothing(app):
     with app.app_context():
-        record_audit("user", "rolled back")
+        record_audit("user", "erased")
         db.session.rollback()
         assert audit_rows() == []
 
@@ -85,106 +146,72 @@ def test_target_is_derived_for_each_kind(app):
     with app.app_context():
         user = _user()
         project = make_project("Ledger Lab")
-        group = Group(name="Auditors", active=True)
+        group = _group()
         model = ModelConfig(model_name="audit-model", input_cost_per_million=1, output_cost_per_million=1)
         key = APIKey(entity_id=user.id, name="k", key_hash="0" * 64)
-        db.session.add_all([group, model, key])
+        db.session.add_all([model, key])
         db.session.commit()
-        for target in (user, project, group, key, model, ("config", "rate_limiting.chat")):
-            record_audit("config", "x", target=target)
+        for target in (user, project, group, key, model, ("config", "rate_limiting"), ("model", "gone"), "config"):
+            record_audit(target, "x")
         db.session.commit()
-        assert [(row[2], row[3]) for row in audit_rows()] == [
+        assert [(row[1], row[2]) for row in audit_rows()] == [
             ("user", str(user.uuid)),
             ("project", str(project.uuid)),
             ("group", str(group.uuid)),
             ("key", str(key.uuid)),
             ("model", "audit-model"),
-            ("config", "rate_limiting.chat"),
+            ("config", "rate_limiting"),
+            ("model", "gone"),
+            ("config", None),
         ]
 
 
-@pytest.mark.parametrize("target", ["a string", ("model", "m1"), 42])
+@pytest.mark.parametrize("target", ["a string", ("chat", "m1"), 42, None])
 def test_an_unknown_target_is_refused(app, target):
     with app.app_context(), pytest.raises(TypeError, match="not an audit target"):
-        record_audit("config", "x", target=target)
+        record_audit(target, "x")
 
 
-def test_created_at_is_naive_utc(app):
+def test_created_at_is_naive_utc_and_can_be_given(app):
     with app.app_context():
-        record_audit("user", "timed")
+        record_audit("user", "erased")
+        record_audit("user", "erased", created_at=datetime(2027, 1, 1))
         db.session.commit()
-        row = db.session.execute(db.select(AuditLog)).scalar_one()
-        assert row.created_at is not None
-        assert row.created_at.tzinfo is None
+        first, second = db.session.execute(select(AuditLog).order_by(AuditLog.id)).scalars()
+        assert first.created_at.tzinfo is None
+        assert second.created_at == datetime(2027, 1, 1)
 
 
-@pytest.mark.parametrize("fields", [{"category": "nonsense"}, {"category": "user", "target_type": "nonsense"}])
-def test_unknown_category_or_target_type_is_refused(app, fields):
+def test_an_unknown_target_is_refused_by_the_database(app):
     with app.app_context():
-        db.session.add(AuditLog(message="bad", **fields))
+        db.session.add(AuditLog(target="nonsense", key="x"))
         with pytest.raises(IntegrityError):
             db.session.commit()
         db.session.rollback()
 
 
-# --------------------------------------------------------------------------- #
-# Refs and the no-personal-data helper                                         #
-# --------------------------------------------------------------------------- #
-
-def test_refs(app):
+def test_a_child_takes_its_parents_actor_and_time(app):
     with app.app_context():
         user = _user()
-        group = Group(name="Auditors", active=True)
-        db.session.add(group)
+        other = _user("Other Person", "other.person@example.com")
+        parent = record_audit(user, "signup", actor=user)
+        child = record_audit(user, "group", None, "x", actor=other, part_of=parent)
         db.session.commit()
-        project = make_project("Ledger Lab")
-        assert user_ref(user) == f"[user:{user.uuid}]"
-        assert group_ref(group) == f"[group:{group.uuid}]"
-        assert project_ref(project) == f"[project:{project.uuid}]"
-        assert ERASED_USER_TOKEN == "[user:erased]"
-
-
-def test_user_ref_keeps_name_and_email_out_of_rows(app):
-    with app.app_context():
-        user = _user()
-        record_audit("group", f"added {user_ref(user)}", actor=user, target=user)
-        db.session.commit()
-        assert_audit_free_of(user, "s3cret-value")
-
-
-@pytest.mark.parametrize("leak", ["Audrey Auditor joined", "audrey.auditor@example.com joined", "key s3cret-value"])
-def test_free_of_helper_catches_a_name_an_email_or_a_secret(app, leak):
-    """The shared assertion later sub-issues rely on actually fails on a leak."""
-    with app.app_context():
-        user = _user()
-        record_audit("user", leak, actor=user)
-        db.session.commit()
-        with pytest.raises(AssertionError, match="audit row holds"):
-            assert_audit_free_of(user, "s3cret-value")
+        assert child.part_of == parent.id
+        assert (child.actor_entity_id, child.created_at) == (user.id, parent.created_at)
+        assert_no_childless_parents()
 
 
 # --------------------------------------------------------------------------- #
-# format_changes                                                               #
+# Values                                                                       #
 # --------------------------------------------------------------------------- #
 
-def test_format_changes_lists_only_changed_fields():
-    assert format_changes({"name": ("staff", "staff-2"), "active": (True, True), "max": (100, 200)}) \
-        == "name: staff → staff-2; max: 100 → 200"
-
-
-def test_format_changes_is_empty_when_nothing_changed():
-    assert format_changes({}) == ""
-    assert format_changes({"name": ("a", "a"), "active": (False, False)}) == ""
-
-
-def test_format_changes_renders_values(app):
+def test_values_render_as_short_text(app):
     with app.app_context():
         user = _user()
         project = make_project("Ledger Lab")
-        group = Group(name="Auditors", active=True)
-        db.session.add(group)
-        db.session.commit()
-        assert format_changes({
+        group = _group()
+        record_changes(user, {
             "owner": (None, user),
             "project": (project, None),
             "group": (None, group),
@@ -192,82 +219,455 @@ def test_format_changes_renders_values(app):
             "expires_at": (datetime(2027, 1, 1, 12, 30), None),
             "day": (None, date(2026, 12, 14)),
             "groups": ([], ["a", "b"]),
+            "tags": (set(), {"b", "a", "c"}),
             "coins": (Decimal("12.5"), 50),
-        }) == (
-            f"owner: — → {user_ref(user)}; project: {project_ref(project)} → —; group: — → {group_ref(group)}; "
-            "active: on → off; expires_at: 2027-01-01T12:30:00Z → —; day: — → 2026-12-14; "
-            "groups: — → a, b; coins: 12.5 → 50"
-        )
-        assert user.name not in format_changes({"owner": (None, user)})
+            "items": (["x", None], ["x"]),
+        })
+        db.session.commit()
+        assert [r[3:6] for r in audit_rows()[1:]] == [
+            ("owner", None, user_ref(user)),
+            ("project", project_ref(project), None),
+            ("group", None, group_ref(group)),
+            ("active", "on", "off"),
+            ("expires_at", "2027-01-01T12:30:00Z", None),
+            ("day", None, "2026-12-14"),
+            ("groups", "—", "a, b"),
+            ("tags", "—", "a, b, c"),
+            ("coins", "12.5", "50"),
+            ("items", "x, —", "x"),
+        ]
+        assert_audit_free_of(user)
 
 
-@pytest.mark.parametrize("field", [
-    "api_key", "models.m1.endpoints.api_key", "client_secret", "oauth2.client_secret",
+def test_aware_datetimes_are_converted_to_utc(app):
+    plus3 = timezone(timedelta(hours=3))
+    with app.app_context():
+        record_audit("key", "expires_at", None, datetime(2027, 1, 1, 3, 0, tzinfo=plus3))
+        db.session.commit()
+        assert audit_rows()[0][5] == "2027-01-01T00:00:00Z"
+
+
+@pytest.mark.parametrize("key", [
+    "api_key", "endpoints[http://a].api_key", "client_secret", "oauth2.client_secret",
     "app.secret_key", "app.database.url", "api.monitoring.token", "rate_limiting.storage_url",
 ])
-def test_format_changes_masks_secrets(field):
-    text = format_changes({field: ("old-s3cret", "new-s3cret")})
-    assert text == f"{field}: (changed)"
-    assert format_changes({field: ("same-s3cret", "same-s3cret")}) == ""
+def test_secrets_are_masked(app, key):
+    with app.app_context():
+        record_changes("config", {key: ("old-" + SECRET, "new-" + SECRET)})
+        record_changes("config", {key: (None, SECRET)})
+        record_changes("config", {key: (SECRET, "")})
+        record_changes("config", {key: (SECRET, SECRET)})
+        db.session.commit()
+        assert [r[4:6] for r in audit_rows()] == [(None, "(changed)"), (None, "(set)"), (None, "(cleared)")]
+        assert_audit_free_of(SECRET)
 
 
 def test_secret_paths_cover_every_masked_config_path():
     assert {".".join(path) for path in SENSITIVE_KEYS} <= SECRET_PATHS
 
 
-def test_format_changes_bounds_each_rendered_side():
-    text = format_changes({"note": ("x" * 500, "short")})
-    old = text.removeprefix("note: ").split(" → ")[0]
-    assert len(old) == MAX_VALUE_LENGTH
-    assert old.endswith("…")
-    assert text.endswith(" → short")
+@pytest.mark.parametrize("old, new, pair", [
+    ("a", "b", (None, "(changed)")),
+    (None, "b", (None, "(set)")),
+    ("", "b", (None, "(set)")),
+    ("a", None, (None, "(cleared)")),
+    ("a", "", (None, "(cleared)")),
+    ("a", "a", (None, None)),
+    ("", None, (None, None)),
+])
+def test_text_change_maps_free_text_to_a_marker(old, new, pair):
+    assert text_change(old, new) == pair
 
 
-def test_format_changes_bounds_a_rendered_collection_as_a_whole():
-    """Two 130-character items render to more than 200 characters: the joined side is cut."""
-    text = format_changes({"aliases": ([], ["a" * 130, "b" * 130])})
-    new = text.split(" → ")[1]
-    assert len(new) == MAX_VALUE_LENGTH and new.endswith("…")
+def test_free_text_never_reaches_a_row(app):
+    with app.app_context():
+        group = _group()
+        record_changes(group, {"name": text_change("Audrey's group", "s3cret group"),
+                               "description": text_change("same", "same")})
+        db.session.commit()
+        assert audit_rows() == [(None, "group", str(group.uuid), "name", None, "(changed)", None)]
+        assert_audit_free_of("audrey", "s3cret")
 
 
-def test_format_changes_never_cuts_through_a_token(app):
+def test_every_column_is_cut_to_200_characters(app):
+    with app.app_context():
+        record_audit("config", "k" * 500, "o" * 500, "n" * 500, note="x" * 500)
+        db.session.commit()
+        for value in audit_rows()[0][3:]:
+            assert len(value) == MAX_VALUE_LENGTH and value.endswith("…")
+
+
+def test_a_collection_is_cut_as_a_whole(app):
+    with app.app_context():
+        record_audit("model", "aliases", [], ["a" * 130, "b" * 130])
+        db.session.commit()
+        new = audit_rows()[0][5]
+        assert len(new) == MAX_VALUE_LENGTH and new.endswith("…")
+
+
+def test_a_cut_never_splits_a_token(app):
     """A token cut in half could not be scrubbed by erasure: the cut stops before it."""
     with app.app_context():
         users = [_user(f"User {i}", f"user{i}@example.com") for i in range(6)]
-        new = format_changes({"members": (None, users)}).split(" → ")[1]
+        record_audit("group", "members", None, users)
+        db.session.commit()
+        new = audit_rows()[0][5]
         assert len(new) <= MAX_VALUE_LENGTH and new.endswith("…")
         body = new.removesuffix("…")
         assert body.count("[") == body.count("]")
-        for token in body.split(", "):
-            if token:
-                assert token in {user_ref(u) for u in users}
-
-
-def test_format_changes_converts_aware_datetimes_to_utc():
-    plus3 = timezone(timedelta(hours=3))
-    assert format_changes({"expires_at": (None, datetime(2027, 1, 1, 3, 0, tzinfo=plus3))}) \
-        == "expires_at: — → 2027-01-01T00:00:00Z"
-
-
-def test_format_changes_sorts_sets():
-    assert format_changes({"tags": (set(), {"b", "a", "c"})}) == "tags: — → a, b, c"
+        assert all(token in {user_ref(u) for u in users} for token in body.split(", ") if token)
 
 
 @pytest.mark.parametrize("value", [
     {"endpoints": [{"api_key": "nested-s3cret"}]},
     [{"url": "http://a", "api_key": "nested-s3cret"}],
-    [{"oauth2": {"client_secret": "nested-s3cret"}}],
 ])
-def test_format_changes_refuses_mappings_so_nested_secrets_cannot_leak(value):
-    """Secrets are recognised by field name only, so values must be flat dotted fields."""
-    with pytest.raises(TypeError, match="flat values"):
-        format_changes({"models": ([], value)})
-    with pytest.raises(TypeError, match="flat values"):
-        format_changes({"models": (value, value)})
+def test_a_mapping_is_refused_so_nested_secrets_cannot_leak(app, value):
+    with app.app_context(), pytest.raises(TypeError, match="must be flat"):
+        record_audit("model", "models", None, value)
 
 
-def test_format_changes_masks_flattened_nested_secrets():
-    assert format_changes({
-        "models.m1.endpoints.http://a.api_key": ("old-s3cret", "new-s3cret"),
-        "oauth2.client_secret": (None, "new-s3cret"),
-    }) == "models.m1.endpoints.http://a.api_key: (changed); oauth2.client_secret: (changed)"
+def test_emails_are_redacted_in_every_column(app):
+    with app.app_context():
+        db.session.add(ModelConfig(model_name="ann@example.com", input_cost_per_million=1,
+                                   output_cost_per_million=1))
+        db.session.flush()
+        config = db.session.execute(select(ModelConfig)).scalar_one()
+        record_audit(config, "ann@example.com", "bob@example.com", "to cid@example.com", note="by dee@example.com")
+        record_audit(("config", "eve@example.com"), "x")
+        db.session.commit()
+        assert audit_rows() == [
+            (None, "model", None, "(email)", "(email)", "to (email)", "by (email)"),
+            (None, "config", None, "x", None, None, None),
+        ]
+        assert_audit_free_of("@example.com")
+
+
+@pytest.mark.parametrize("text, redacted", [
+    ("mail a@b.com, or c.d@e-f.org.", "mail (email), or (email)."),
+    ("http://u:pw@db.example.com/x", "http://u:(email)/x"),
+    ("http://ann@host.example/v1", "http://(email)/v1"),
+    ("@example.org and a@b and a@.com and a@b.", "@example.org and a@b and a@.com and a@b."),
+    ("a@b.c@d.e", "(email)@d.e"),
+    ("[user:0b7e] and no address", "[user:0b7e] and no address"),
+])
+def test_redact_emails(text, redacted):
+    assert redact_emails(text) == redacted
+
+
+def test_the_email_scan_is_linear():
+    """Long text without an address, or with many separators, scans in linear time."""
+    texts = ["a" * (1 << 20), "a" * (1 << 20) + "@", ("a" * 50 + "@") * 20000, "@" * (1 << 20)]
+    start = time.perf_counter()
+    for text in texts:
+        assert redact_emails(text) == text
+    assert time.perf_counter() - start < 2  # a backtracking regex takes minutes here
+
+
+# --------------------------------------------------------------------------- #
+# record_changes                                                               #
+# --------------------------------------------------------------------------- #
+
+def test_record_changes_writes_nothing_when_nothing_changed(app):
+    with app.app_context():
+        assert record_changes("config", {}) == []
+        assert record_changes("config", {"a": (1, 1), "b": (None, None)}, action="updated") == []
+        db.session.commit()
+        assert audit_rows() == []
+
+
+def test_record_changes_writes_one_plain_row_for_a_single_change(app):
+    with app.app_context():
+        group = _group()
+        (row,) = record_changes(group, {"active": (True, False), "max_coins": (100, 100)}, note="admin")
+        db.session.commit()
+        assert audit_tree() == [((None, "group", str(group.uuid), "active", "on", "off", "admin"), [])]
+        assert row.part_of is None
+
+
+def test_record_changes_writes_a_parent_and_children_for_several(app, statements):
+    with app.app_context():
+        user = _user()
+        group = _group()
+        rows = record_changes(group, {"max_coins": (100, 200), "refill": (1, 2), "active": (True, True)},
+                              action="updated", note="pool", actor=user)
+        db.session.commit()
+        ref = str(group.uuid)
+        assert audit_tree() == [((user.id, "group", ref, "updated", None, None, "pool"), [
+            (user.id, "group", ref, "max_coins", "100", "200", None),
+            (user.id, "group", ref, "refill", "1", "2", None),
+        ])]
+        assert len({row.created_at for row in rows}) == 1
+        assert_no_childless_parents()
+    _no_update_or_delete(statements)
+
+
+def test_record_changes_names_the_parent_updated_without_an_action(app):
+    with app.app_context():
+        record_changes(("model", "m1"), {"a": (1, 2), "b": (3, 4)})
+        db.session.commit()
+        assert [parent[3] for parent, _ in audit_tree()] == ["updated"]
+        assert "updated" in CONTAINER_ACTIONS
+
+
+def test_record_changes_with_a_single_change_and_an_action_still_has_a_parent(app):
+    with app.app_context():
+        record_changes(("model", "m1"), {"a": (1, 2)}, action="consent")
+        db.session.commit()
+        ((parent, children),) = audit_tree()
+        assert parent[3] == "consent" and [c[3] for c in children] == ["a"]
+
+
+def test_record_changes_adds_children_to_an_existing_parent(app):
+    with app.app_context():
+        user = _user()
+        group, lab = _group(), _group("Lab")
+        signup = record_audit(user, "signup", actor=user)
+        rows = record_changes(user, [("group", (None, group)), ("group", (None, lab)), ("group", (lab, lab))],
+                              note="auto-join", parent=signup)
+        db.session.commit()
+        ref = str(user.uuid)
+        assert audit_tree() == [((user.id, "user", ref, "signup", None, None, None), [
+            (user.id, "user", ref, "group", None, group_ref(group), "auto-join"),
+            (user.id, "user", ref, "group", None, group_ref(lab), "auto-join"),
+        ])]
+        assert len(rows) == 2
+
+
+# --------------------------------------------------------------------------- #
+# audit_action                                                                 #
+# --------------------------------------------------------------------------- #
+
+def test_an_empty_action_writes_nothing(app, statements):
+    with app.app_context():
+        with audit_action("config", "config.yaml reload", note="reload") as parent:
+            record_changes("config", {"a": (1, 1)}, parent=parent)
+        db.session.commit()
+        assert audit_rows() == []
+    assert not [s for s in statements if "AUDIT_LOGS" in s.split(" WHERE ")[0] and not s.startswith("SELECT")]
+
+
+def test_a_single_change_is_written_plain_with_the_actions_note(app, statements):
+    with app.app_context():
+        with audit_action("config", "config.yaml reload", note="reload") as parent:
+            record_audit(("model", "m1"), "input_cost_per_million", 0.054335, 0.056721, part_of=parent)
+        with audit_action("config", "config.yaml sync", note="startup") as parent:
+            record_audit(("model", "m2"), "disabled", False, True, note="own", part_of=parent)
+        db.session.commit()
+        assert audit_tree() == [
+            ((None, "model", "m1", "input_cost_per_million", "0.054335", "0.056721", "reload"), []),
+            ((None, "model", "m2", "disabled", "off", "on", "own"), []),
+        ]
+    _no_update_or_delete(statements)
+
+
+def test_nothing_is_in_the_session_while_the_block_runs(app):
+    with app.app_context():
+        with audit_action("config", "config save") as parent:
+            assert record_audit(("config", "app"), "app.name", "A", "B", part_of=parent) is None
+            assert record_changes("config", {"x": (1, 2), "y": (3, 4)}, parent=parent) == []
+            assert not db.session.new
+        assert len(db.session.new) == 3  # the parent was flushed; its three children wait for the commit
+
+
+def test_several_changes_are_written_under_their_parent(app, statements):
+    with app.app_context():
+        admin = _user()
+        with app.test_request_context("/"):
+            g.entity = admin
+            with audit_action("config", "config save") as parent:
+                record_audit(("config", "rate_limiting"), "rate_limiting.chat", "60/minute", "120/minute",
+                             part_of=parent)
+                record_changes(("model", "m1"), {"input_cost_per_million": (1, 2)}, parent=parent)
+        db.session.commit()
+        assert audit_tree() == [((admin.id, "config", None, "config save", None, None, None), [
+            (admin.id, "config", "rate_limiting", "rate_limiting.chat", "60/minute", "120/minute", None),
+            (admin.id, "model", "m1", "input_cost_per_million", "1", "2", None),
+        ])]
+        assert len({row.created_at for row in db.session.scalars(select(AuditLog))}) == 1
+        assert_no_childless_parents()
+    _no_update_or_delete(statements)
+
+
+def test_a_raising_block_writes_nothing_and_the_exception_propagates(app, statements):
+    with app.app_context():
+        with pytest.raises(RuntimeError, match="sync failed"):
+            with audit_action("config", "config.yaml sync", note="startup") as parent:
+                record_changes(("model", "m1"), {"a": (1, 2), "b": (3, 4)}, parent=parent)
+                raise RuntimeError("sync failed")
+        assert not db.session.new
+        db.session.commit()
+        assert audit_rows() == []
+    assert not [s for s in statements if "AUDIT_LOGS" in s.split(" WHERE ")[0] and not s.startswith("SELECT")]
+
+
+# --------------------------------------------------------------------------- #
+# config_changes / record_config_change                                        #
+# --------------------------------------------------------------------------- #
+
+def test_config_changes_lists_changed_leaves_as_dotted_paths():
+    old = {"version": 3, "app": {"name": "A", "debug": False}, "rate_limiting": {"chat": "60/minute"}}
+    new = {"version": 3, "app": {"name": "B", "debug": False}, "rate_limiting": {"chat": "120/minute"},
+           "chat": {"remove": "hide"}}
+    assert config_changes(old, new) == {
+        "app.name": ("A", "B"),
+        "rate_limiting.chat": ("60/minute", "120/minute"),
+        "chat.remove": (UNSET, "hide"),
+    }
+    assert config_changes(new, old)["chat.remove"] == ("hide", UNSET)
+    assert config_changes(old, old) == {}
+    assert config_changes(None, {}) == {}
+
+
+def test_config_changes_keys_models_by_name_and_other_lists_by_position():
+    old = {"models": [_model("m1"), _model("m2")], "x": [{"a": 1}, {"a": 2}], "y": [[1], [2]]}
+    new = {"models": [_model("m2"), _model("m1", input_cost=5)], "x": [{"a": 1}, {"a": 3}], "y": [[1], [3]]}
+    assert config_changes(old, new) == {
+        "models[m1].input_cost_per_million": (1, 5), "x[1].a": (2, 3), "y[1]": ([2], [3]),
+    }
+
+
+def _config_rows(app, old, new, models=True):
+    with app.app_context():
+        with audit_action("config", "config save") as parent:
+            count = record_config_change(old, new, parent, models=models)
+        db.session.commit()
+        assert_no_childless_parents()
+        return count, audit_tree()
+
+
+def test_a_model_price_is_a_model_row_only_with_models(app):
+    old = {"version": 3, "models": [_model("m1", input_cost=0.054335)]}
+    new = {"version": 3, "models": [_model("m1", input_cost=0.056721)]}
+    assert _config_rows(app, old, new, models=False) == (0, [])
+    assert _config_rows(app, old, new) == (1, [
+        ((None, "model", "m1", "input_cost_per_million", "0.054335", "0.056721", None), []),
+    ])
+
+
+def test_config_paths_are_config_rows_by_section_and_model_changes_model_rows(app):
+    old = {"rate_limiting": {"chat": "60/minute"}, "oauth2": {"client_secret": "old-" + SECRET},
+           "models": [_model("m1"), _model("gone")]}
+    new = {"rate_limiting": {"chat": "120/minute"}, "oauth2": {"client_secret": SECRET},
+           "models": [_model("m1", api_key=KEY_B), _model("fresh")]}
+    count, tree = _config_rows(app, old, new)
+    assert count == 5
+    ((parent, children),) = tree
+    assert parent[1:4] == ("config", None, "config save")
+    assert sorted(children, key=str) == sorted([
+        (None, "config", "rate_limiting", "rate_limiting.chat", "60/minute", "120/minute", None),
+        (None, "config", "oauth2", "oauth2.client_secret", None, "(changed)", None),
+        (None, "model", "m1", "endpoints[http://a/v1].api_key", None, "(changed)", None),
+        (None, "model", "fresh", "created", None, None, None),
+        (None, "model", "gone", "deleted", None, None, None),
+    ], key=str)
+    with app.app_context():
+        assert_audit_free_of(SECRET, KEY_A, KEY_B)
+
+
+def test_the_models_section_is_skipped_without_models(app):
+    old = {"rate_limiting": {"chat": "60/minute"}, "models": [_model("m1")]}
+    new = {"rate_limiting": {"chat": "120/minute"}, "models": []}
+    count, tree = _config_rows(app, old, new, models=False)
+    assert (count, [p[3] for p, _ in tree]) == (1, ["rate_limiting.chat"])
+
+
+@pytest.mark.parametrize("secret", [{"value": "private-" + SECRET}, ["private-" + SECRET], "private-" + SECRET])
+def test_a_secret_of_any_shape_is_opaque(app, secret):
+    with_secret = {"models": [_model(api_key=secret)], "oauth2": {"client_secret": secret}}
+    plain = {"models": [_model(api_key="other")], "oauth2": {"client_secret": "other"}}
+    _config_rows(app, plain, with_secret)
+    _config_rows(app, with_secret, plain)
+    with app.app_context():
+        assert_audit_free_of("private-" + SECRET, "value")
+        assert {r[5] for r in audit_rows() if r[3] != "config save"} == {"(changed)"}
+
+
+def test_null_absent_and_empty_are_different_values(app):
+    _config_rows(app, {"app": {"name": "L"}}, {"app": {"name": "L", "config_editor": None}})
+    _config_rows(app, {"app": {"x": [], "n": 1}}, {"app": {"n": 1}})
+    _config_rows(app, {"app": {"x": {}}}, {"app": {"x": None}})
+    with app.app_context():
+        assert [r[3:6] for r in audit_rows()] == [
+            ("app.config_editor", None, "null"),
+            ("app.x", "[]", None),
+            ("app.x", "{}", "null"),
+        ]
+
+
+def test_record_config_change_writes_nothing_when_equal(app):
+    data = {"version": 3, "app": {"name": "Same"}, "models": [_model()]}
+    assert _config_rows(app, data, yaml.safe_load(yaml.dump(data))) == (0, [])
+
+
+def test_identities_and_email_keys_are_opaque(app):
+    old = {"admins": ["ann@example.com"], "app": {"name": "A", "dev_user": "bob@example.com"}}
+    new = {"ann@example.com": {"theme": "uic"}, "admins": ["cid@example.com"],
+           "app": {"name": "B", "dev_user": {"email": "dee@example.com"}}}
+    count, ((_, children),) = _config_rows(app, old, new)
+    assert sorted(c[3:6] for c in children) == sorted([
+        (EMAIL_KEYS_PATH, None, "(set)"),
+        ("admins", None, "(changed)"),
+        ("app.name", "A", "B"),
+        ("app.dev_user", None, "(changed)"),
+    ])
+    with app.app_context():
+        assert_audit_free_of("@example.com")
+
+
+def test_a_model_list_keyed_by_position_is_still_model_rows(app):
+    """Models without unique names are keyed by position, like any other list."""
+    old = {"models": [{"name": "same", "x": 1}, {"name": "same", "x": 2}]}
+    new = {"models": [{"name": "same", "x": 1}, {"name": "same", "x": 3}]}
+    count, tree = _config_rows(app, old, new)
+    assert tree == [((None, "model", "1", "x", "2", "3", None), [])]
+
+
+def test_a_models_section_that_is_not_a_list_is_a_config_row(app):
+    count, tree = _config_rows(app, {"models": None}, {"models": "x"})
+    assert tree == [((None, "config", "models", "models", "null", "x", None), [])]
+
+
+# --------------------------------------------------------------------------- #
+# Refs and the shared test helpers                                             #
+# --------------------------------------------------------------------------- #
+
+def test_refs(app):
+    with app.app_context():
+        user = _user()
+        group = _group()
+        project = make_project("Ledger Lab")
+        assert user_ref(user) == f"[user:{user.uuid}]"
+        assert group_ref(group) == f"[group:{group.uuid}]"
+        assert project_ref(project) == f"[project:{project.uuid}]"
+        assert ERASED_USER_TOKEN == "[user:erased]"
+
+
+@pytest.mark.parametrize("leak", ["Audrey Auditor", "audrey.auditor@example.com", "s3cret-value"])
+@pytest.mark.parametrize("column", ["key", "old_value", "new_value", "note", "target_ref"])
+def test_free_of_helper_catches_a_name_an_email_or_a_secret_in_any_column(app, leak, column):
+    """The shared assertion later sub-issues rely on actually fails on a leak."""
+    with app.app_context():
+        user = _user()
+        db.session.add(AuditLog(target="user", **{column: f"x {leak} y"}))
+        db.session.commit()
+        with pytest.raises(AssertionError, match="audit row holds"):
+            assert_audit_free_of(user, "s3cret-value")
+
+
+@pytest.mark.parametrize("rows, message", [
+    ([{"key": "config.yaml reload"}], "container without children"),
+    ([{"key": "signup"}, {"key": "group", "part_of": 1}, {"key": "x", "part_of": 2}], "child of a child"),
+    ([{"key": "signup"}, {"key": "group", "part_of": 1, "actor": True}], "actor or time"),
+])
+def test_no_childless_parents_helper_catches_malformed_actions(app, rows, message):
+    with app.app_context():
+        user = _user()
+        when = datetime(2027, 1, 1)
+        for fields in rows:
+            actor = user.id if fields.pop("actor", False) else None
+            db.session.add(AuditLog(target="config", created_at=when, actor_entity_id=actor, **fields))
+            db.session.flush()
+        db.session.commit()
+        with pytest.raises(AssertionError, match=message):
+            assert_no_childless_parents()

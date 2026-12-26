@@ -9,8 +9,9 @@ never appears next to real users.
 
 import secrets
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import aliased
 
 from lumen.extensions import db
 from lumen.models.api_key import APIKey
@@ -157,52 +158,71 @@ def own_key_refs(user_id):
 
 
 def erase_audit_trail(user, ghost_id, key_refs):
-    """Remove every trace of ``user`` from audit_logs, leaving only "a user was erased".
+    """Remove every trace of ``user`` from audit_logs, leaving only the row ``user / erased``.
 
     The one exception to audit_logs being append-only (a guard test allows it only in
     this file). In order:
 
-    1. Delete the rows about the user: target user U, or target one of U's own keys
-       (their key rows hold key names the user typed).
-    2. Move the remaining rows the user made (on someone else's project, group, model or
-       config) to the ghost, so that object's history survives with "Erased user" as
+    1. Collect the rows to delete: those about the user (target user U, or target one
+       of U's own keys, whose rows describe the user's keys), and every child of those.
+    2. A parent not about the user whose children were all among them is deleted too:
+       it would describe an action with no visible change.
+    3. Delete the children before their parents (part_of is RESTRICT).
+    4. Move the remaining rows the user made (on someone else's project, group, model
+       or config) to the ghost, so that object's history survives with "Erased user" as
        actor. The ghost is shared, so its rows cannot be grouped back to one person.
-    3. Replace the user's token in the remaining messages with ERASED_USER_TOKEN, the
-       same for every erased user.
-    4. Append one row, "a user was erased", with no actor and no target ref.
+    5. Replace the user's token in old_value, new_value and note with
+       ERASED_USER_TOKEN, the same for every erased user.
+    6. Append one row ``user / erased``, with no actor and no id.
 
     ``key_refs`` are the user's own keys, from own_key_refs. Returns
-    ``(rows deleted, rows moved to the ghost, messages scrubbed)``. Does not commit.
+    ``(rows deleted, rows moved to the ghost, rows scrubbed)``. Does not commit.
     """
-    token = user_ref(user)
-    about_user = (AuditLog.target_type == "user") & (AuditLog.target_ref == str(user.uuid))
+    row = aliased(AuditLog)  # the subquery's own name, so it never correlates with the outer statement
+    about = (row.target == "user") & (row.target_ref == str(user.uuid))
     if key_refs:
-        about_user = about_user | ((AuditLog.target_type == "key") & AuditLog.target_ref.in_(key_refs))
+        about = about | ((row.target == "key") & row.target_ref.in_(key_refs))
+    about_ids = select(row.id).where(about)
+    doomed = AuditLog.id.in_(about_ids) | AuditLog.part_of.in_(about_ids)
+
+    # Parents (not about the user) of the rows about the user, and those of them that keep a child.
+    parents = set(db.session.execute(
+        select(AuditLog.part_of).where(AuditLog.id.in_(about_ids), AuditLog.part_of.is_not(None))).scalars())
+    kept = set(db.session.execute(
+        select(AuditLog.part_of).where(AuditLog.part_of.in_(parents), AuditLog.id.not_in(about_ids))).scalars())
+    childless = parents - kept
+
     deleted = db.session.execute(
-        delete(AuditLog).where(about_user).execution_options(synchronize_session=False)).rowcount
+        delete(AuditLog).where(AuditLog.part_of.is_not(None), doomed)
+        .execution_options(synchronize_session=False)).rowcount
+    deleted += db.session.execute(
+        delete(AuditLog).where(AuditLog.part_of.is_(None), doomed | AuditLog.id.in_(childless))
+        .execution_options(synchronize_session=False)).rowcount
     moved = db.session.execute(
         update(AuditLog).where(AuditLog.actor_entity_id == user.id).values(actor_entity_id=ghost_id)
         .execution_options(synchronize_session=False)).rowcount
+    token = user_ref(user)
+    columns = (AuditLog.old_value, AuditLog.new_value, AuditLog.note)
     scrubbed = db.session.execute(
-        update(AuditLog).where(AuditLog.message.contains(token, autoescape=True))
-        .values(message=func.replace(AuditLog.message, token, ERASED_USER_TOKEN))
+        update(AuditLog).where(or_(*(c.contains(token, autoescape=True) for c in columns)))
+        .values({c: func.replace(c, token, ERASED_USER_TOKEN) for c in columns})
         .execution_options(synchronize_session=False)).rowcount
-    db.session.add(AuditLog(category="user", actor_entity_id=None, target_type="user", target_ref=None,
-                            message="a user was erased"))
+    db.session.add(AuditLog(target="user", key="erased", actor_entity_id=None, created_at=utcnow()))
     db.session.flush()
     return deleted, moved, scrubbed
 
 
 def audit_leftovers(user_id, user_uuid, key_refs):
-    """Audit rows that still point at the erased user: as actor, as target, or in a message.
+    """Audit rows that still point at the erased user: as actor, as id, or in a value or note.
 
     ``key_refs`` are the uuids of the user's own keys, collected before erasure.
     """
     refs = [str(user_uuid), *key_refs]
+    columns = (AuditLog.old_value, AuditLog.new_value, AuditLog.note)
     return db.session.scalar(select(func.count()).select_from(AuditLog).where(
         (AuditLog.actor_entity_id == user_id)
         | AuditLog.target_ref.in_(refs)
-        | AuditLog.message.contains(str(user_uuid), autoescape=True)
+        | or_(*(c.contains(str(user_uuid), autoescape=True) for c in columns))
     ))
 
 

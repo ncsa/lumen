@@ -257,31 +257,35 @@ def test_sync_warns_even_with_manual_membership(app, user, caplog):
 
 
 def test_auto_join_changes_write_group_rows_targeting_the_user(app, user):
-    """Each auto-join add or remove writes one group row targeting the user, with the user as actor."""
+    """A later login's auto-join changes: one plain ``group`` row, or an ``auto-join`` parent with children.
+
+    The rows target the user, with the user as actor; the group is the old or new value.
+    """
     from lumen.extensions import db
     from lumen.models.entity import Entity
     from lumen.services.audit import group_ref
-    from tests.conftest import assert_audit_free_of, audit_rows
+    from tests.conftest import assert_audit_free_of, assert_no_childless_parents, audit_tree
 
     with app.app_context():
         staff = _make_group("Staff Auto", auto_join=True, rules=[("eppn", "contains", "illinois.edu")])
         lab = _make_group("Lab Auto", auto_join=True, rules=[("eppn", "contains", "@lab.illinois.edu")])
         entity = db.session.get(Entity, user)
-        target = ("user", str(entity.uuid))
+        ref = str(entity.uuid)
 
         _sync(app, user, userinfo={"eppn": "sync@lab.illinois.edu"})
         # Added in group id order: staff was created first.
-        assert audit_rows() == [
-            ("group", user, *target, f"added to {group_ref(staff)} (auto-join)"),
-            ("group", user, *target, f"added to {group_ref(lab)} (auto-join)"),
-        ]
+        assert audit_tree() == [((user, "user", ref, "auto-join", None, None, None), [
+            (user, "user", ref, "group", None, group_ref(staff), None),
+            (user, "user", ref, "group", None, group_ref(lab), None),
+        ])]
 
         _sync(app, user, userinfo={"eppn": "sync@lab.illinois.edu"})
-        assert len(audit_rows()) == 2
+        assert len(audit_tree()) == 1
 
         _sync(app, user, userinfo={"eppn": "sync@illinois.edu"})
-        assert audit_rows()[2:] == [("group", user, *target, f"removed from {group_ref(lab)} (auto-join)")]
+        assert audit_tree()[1:] == [((user, "user", ref, "group", group_ref(lab), None, "auto-join"), [])]
         assert_audit_free_of(entity)
+        assert_no_childless_parents()
 
 
 def test_manual_membership_is_not_reconciled_or_audited(app, user):

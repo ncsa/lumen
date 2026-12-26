@@ -112,20 +112,20 @@ def test_erasure_is_the_one_file_that_writes_to_existing_rows():
 
 PLANTED = {
     "delete statement": "db.session.execute(delete(AuditLog).where(AuditLog.id == 1))",
-    "update statement": "db.session.execute(update(AuditLog).values(message='x'))",
+    "update statement": "db.session.execute(update(AuditLog).values(note='x'))",
     "qualified delete": "db.session.execute(sa.delete(AuditLog))",
     "multiline delete": "db.session.execute(\n    delete(\n        AuditLog\n    ).where(AuditLog.id == 1)\n)",
     "table delete": "db.session.execute(AuditLog.__table__.delete())",
     "query delete": "db.session.execute(select(AuditLog).where(x)).delete()",
-    "instance attribute": "row = db.session.get(AuditLog, 1)\nrow.message = 'edited'",
+    "instance attribute": "row = db.session.get(AuditLog, 1)\nrow.new_value = 'edited'",
     "instance delete": "row = db.session.get(AuditLog, 1)\ndb.session.delete(row)",
-    "instance merge": "row = AuditLog(message='x')\ndb.session.merge(row)",
+    "instance merge": "row = AuditLog(note='x')\ndb.session.merge(row)",
     "loop variable": "rows = db.session.execute(select(AuditLog)).scalars()\nfor r in rows:\n    r.actor_entity_id = 2",
-    "derived name": "q = select(AuditLog)\nrows = db.session.scalars(q).all()\nrows[0].message = 'x'",
-    "augmented": "entry = db.session.get(AuditLog, 1)\nentry.message += '!'",
-    "setattr": "entry = db.session.get(AuditLog, 1)\nsetattr(entry, 'message', 'x')",
-    "attribute delete": "entry = db.session.get(AuditLog, 1)\ndel entry.message",
-    "class attribute": "AuditLog.message = None",
+    "derived name": "q = select(AuditLog)\nrows = db.session.scalars(q).all()\nrows[0].new_value = 'x'",
+    "augmented": "entry = db.session.get(AuditLog, 1)\nentry.new_value += '!'",
+    "setattr": "entry = db.session.get(AuditLog, 1)\nsetattr(entry, 'note', 'x')",
+    "attribute delete": "entry = db.session.get(AuditLog, 1)\ndel entry.new_value",
+    "class attribute": "AuditLog.new_value = None",
 }
 
 
@@ -135,9 +135,9 @@ def test_guard_catches_planted_writes():
 
 
 CLEAN = {
-    "insert": "db.session.add(AuditLog(category='user', message='joined'))",
+    "insert": "db.session.add(AuditLog(target='user', key='signup'))",
     "read": "rows = db.session.execute(select(AuditLog).order_by(AuditLog.id)).scalars().all()\nn = len(rows)",
-    "compare": "row = db.session.get(AuditLog, 1)\nok = row.message == 'joined'",
+    "compare": "row = db.session.get(AuditLog, 1)\nok = row.key == 'signup'",
     "comment": "# never delete(AuditLog) outside erasure\nx = 1",
     "helper": "record_audit('user', 'joined', actor=entity, target=entity)",
     "other model": "user = db.session.get(Entity, 1)\nuser.name = 'x'\ndb.session.delete(user)",

@@ -9,7 +9,7 @@ All notable changes to Lumen will be documented in this file.
 ### Added
 
 - The API Reference endpoint table marks each `/v1/` endpoint as OpenAI-compatible, Anthropic-compatible or Lumen only.
-- Append-only audit log of who changed what (users, groups, projects, keys, coins, models, consent and config, with old and new values) and of chat deletions, viewable and filterable by actor or target at **Admin → Audit log**; users are recorded by ID only, and erasing a user removes every trace of them from the log. (#862)
+- Append-only audit log at **Admin → Audit log**: each action with its individual changes (who, target, id, key, old and new value, note) in a collapsible list, covering users, groups, projects, keys, coins, models, consent and config, plus chat deletions; users are recorded by ID only. (#862)
 
 ### Changed
 

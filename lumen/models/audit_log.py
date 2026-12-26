@@ -7,39 +7,40 @@ from lumen.timeutils import utcnow
 
 from ..extensions import db
 
-AUDIT_CATEGORIES = ("user", "group", "project", "key", "coins", "model", "config", "chat")
-AUDIT_TARGET_TYPES = ("user", "project", "group", "key", "model", "config")
-
-
-def _in(column, values):
-    return f"{column} IN (" + ", ".join(f"'{v}'" for v in values) + ")"
+AUDIT_TARGETS = ("user", "project", "group", "key", "model", "config")
 
 
 class AuditLog(db.Model):
-    """One change to Lumen's configuration: who did it, to what, when, and what changed.
+    """One change: when, who, the kind of object and its id, the field, its old and new value.
 
-    Append-only: rows are written by lumen.services.audit.record_audit in the
-    same transaction as the change, and no app path updates or deletes them.
-    The single exception is erase-entity (lumen/services/erasure.py), which
-    removes every trace of the erased user. Messages name users only by their
-    UUID token ([user:<uuid>]), never by name or email.
+    Rows of one action point at the action's parent row through part_of (one level
+    only). Append-only: rows are added by lumen.services.audit in the same transaction
+    as the change, and no app path updates or deletes them. The single exception is
+    erase-entity (lumen/services/erasure.py), which removes every trace of the erased
+    user. Values name users only by their UUID token ([user:<uuid>]), never by name or
+    email.
     """
 
     __tablename__ = "audit_logs"
 
     id: Mapped[int] = mapped_column(db.Integer, primary_key=True, comment="Primary key")
-    created_at: Mapped[datetime] = mapped_column(db.DateTime, default=utcnow, nullable=False, comment="UTC timestamp when the change was made")
+    created_at: Mapped[datetime] = mapped_column(db.DateTime, default=utcnow, nullable=False, comment="UTC timestamp when the change was made; the same for every row of one action")
     actor_entity_id: Mapped[Optional[int]] = mapped_column(db.Integer, db.ForeignKey("entities.id", ondelete="RESTRICT"), comment="Entity that made the change; null when the system made it (startup, config watcher, background jobs, CLI). RESTRICT: erase-entity moves an erased user's rows to the ghost first")
-    category: Mapped[str] = mapped_column(db.String(32), nullable=False, comment="Kind of change: user, group, project, key, coins, model, config or chat")
-    target_type: Mapped[Optional[str]] = mapped_column(db.String(16), comment="Kind of thing the change affected: user, project, group, key, model or config; null when there is none")
-    target_ref: Mapped[Optional[str]] = mapped_column(db.String(128), comment="Public id of the affected thing: a uuid, a model_name or a config path; never a name or email, and not a foreign key")
-    message: Mapped[str] = mapped_column(db.Text, nullable=False, comment="What changed, with old and new values; users appear only as [user:<uuid>] tokens, never by name or email")
+    part_of: Mapped[Optional[int]] = mapped_column(db.Integer, db.ForeignKey("audit_logs.id", ondelete="RESTRICT"), comment="Parent row of the action this row belongs to; null for a parent row or a single-row action. One level only: a parent is never itself a child")
+    target: Mapped[str] = mapped_column(db.String(16), nullable=False, comment="Kind of object the change affected: user, project, group, key, model or config")
+    target_ref: Mapped[Optional[str]] = mapped_column(db.String(128), comment="Public id of the affected object: a uuid, a model_name or a top-level config section; null when there is none. Never a name or email, and not a foreign key")
+    key: Mapped[Optional[str]] = mapped_column(db.String(255), comment="Field that changed (a column or a dotted config path); for a parent row the action (signup, created, deleted, config save, ...)")
+    old_value: Mapped[Optional[str]] = mapped_column(db.Text, comment="Value before the change, as short text; null when there was none. Users appear only as [user:<uuid>] tokens; secrets and free text are never stored")
+    new_value: Mapped[Optional[str]] = mapped_column(db.Text, comment="Value after the change, as short text; (set), (changed) or (cleared) for secrets and free text; null when there is none")
+    note: Mapped[Optional[str]] = mapped_column(db.String(255), comment="Extra information for the viewer only, for example auto-join, reload or web; usually null")
 
     __table_args__ = (
-        db.CheckConstraint(_in("category", AUDIT_CATEGORIES), name="ck_audit_logs_category"),
-        db.CheckConstraint(_in("target_type", AUDIT_TARGET_TYPES), name="ck_audit_logs_target_type"),
+        db.CheckConstraint("target IN (" + ", ".join(f"'{t}'" for t in AUDIT_TARGETS) + ")",
+                           name="ck_audit_logs_target"),
         db.Index("ix_audit_logs_created_at", "created_at"),
         db.Index("ix_audit_logs_actor_entity_id_created_at", "actor_entity_id", "created_at"),
-        db.Index("ix_audit_logs_target_type_target_ref_created_at", "target_type", "target_ref", "created_at"),
-        {"comment": "Append-only audit log of every change to Lumen's configuration, and of users' chat deletions"},
+        db.Index("ix_audit_logs_target_target_ref_created_at", "target", "target_ref", "created_at"),
+        db.Index("ix_audit_logs_target_key_created_at", "target", "key", "created_at"),
+        db.Index("ix_audit_logs_part_of", "part_of"),
+        {"comment": "Append-only audit log: one row per changed field, grouped into actions through part_of"},
     )

@@ -1,28 +1,46 @@
 """Write rows to the append-only audit log (audit_logs).
 
-Messages never contain a user's name or email: a user appears only as the
-token ``[user:<uuid>]`` from ``user_ref``, resolved to the current name when
-the log is viewed. Projects and groups appear as ``[project:<uuid>]`` /
-``[group:<uuid>]`` the same way.
+Each row records one change: the kind of object (``target``) and its id
+(``target_ref``), the field (``key``), its old and new value and an optional
+note. Rows of one action point at that action's parent row through
+``part_of``. Values never contain a user's name or email: a user appears only
+as the token ``[user:<uuid>]``, resolved to the current name when the log is
+viewed; projects and groups appear as ``[project:<uuid>]`` / ``[group:<uuid>]``.
+Rows are only ever inserted here; only lumen/services/erasure.py removes them.
 """
 
 from collections.abc import Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 
 from flask import g, has_request_context
 
 from lumen.extensions import db
 from lumen.models.api_key import APIKey
-from lumen.models.audit_log import AuditLog
+from lumen.models.audit_log import AUDIT_TARGETS, AuditLog
 from lumen.models.entity import Entity
 from lumen.models.group import Group
 from lumen.models.model_config import ModelConfig
+from lumen.timeutils import utcnow
 
 # What erasure puts in place of an erased user's token; the same for every erased user.
 ERASED_USER_TOKEN = "[user:erased]"
 
-# config.yaml paths whose values are never written to the log, only "(changed)". Kept equal
-# to config_watcher.SENSITIVE_KEYS by a test (importing it here would be circular).
+# Parent keys that only group changes and never stand alone without children.
+CONTAINER_ACTIONS = frozenset({
+    "config.yaml reload",
+    "config.yaml sync",
+    "config save",
+    "max TTL clamp",
+    "auto-join",
+    "updated",
+    "groups",
+    "consent",
+})
+
+# config.yaml paths whose values are never written to the log, only "(changed)". Kept a
+# superset of config_watcher.SENSITIVE_KEYS by a test (importing it here would be circular).
 SECRET_PATHS = frozenset({
     "app.secret_key",
     "app.encryption_key",
@@ -35,72 +53,137 @@ SECRET_PATHS = frozenset({
 })
 # Field names that are secret wherever they appear (an endpoint's api_key, for one).
 SECRET_NAMES = frozenset({"api_key", "client_secret"})
+# config.yaml paths whose values name users by email: their changes show only as "(changed)",
+# so no row holds an address that erasure could not scrub.
+IDENTITY_PATHS = frozenset({"admins", "app.dev_user", "app.email_themes"})
+EMAIL_PLACEHOLDER = "(email)"
+# The path config_changes reports top-level keys holding an email address under.
+EMAIL_KEYS_PATH = "(keys with an email address)"
 
 MAX_VALUE_LENGTH = 200
 
 
+@dataclass(frozen=True)
+class _Hidden:
+    """A value that is never rendered, only reported as (set), (changed) or (cleared)."""
+    value: object
+
+
+@dataclass(frozen=True)
+class _Literal:
+    """A config value that renders as fixed text: ``null``, ``{}`` or ``[]``."""
+    text: str
+
+    def __str__(self):
+        return self.text
+
+
+# A config path present on one side only; renders blank.
+_UNSET = _Literal("")
+
+
+def user_ref(entity):
+    """The token that names a user in an audit value: ``[user:<uuid>]``."""
+    return f"[user:{entity.uuid}]"
+
+
+def project_ref(project):
+    """The token that names a project in an audit value: ``[project:<uuid>]``."""
+    return f"[project:{project.uuid}]"
+
+
+def group_ref(group):
+    """The token that names a group in an audit value: ``[group:<uuid>]``."""
+    return f"[group:{group.uuid}]"
+
+
 def _target(target):
-    """``(target_type, target_ref)`` for a record_audit target."""
-    if target is None:
-        return None, None
+    """``(target, target_ref)`` for a record_audit target.
+
+    An Entity (user or project), Group, APIKey or ModelConfig gives its kind and
+    public id; a ``(kind, ref)`` tuple is taken as-is; a bare kind has no id. An id
+    holding an email address (a model named after someone) is dropped.
+    """
+    kind, ref = _kind_and_ref(target)
+    return kind, None if ref is None or _email_spans(ref) else ref[:128]
+
+
+def _kind_and_ref(target):
     if isinstance(target, Entity):
-        return target.entity_type, str(target.uuid)
+        return ("project" if target.entity_type == "project" else "user"), str(target.uuid)
     if isinstance(target, Group):
         return "group", str(target.uuid)
     if isinstance(target, APIKey):
         return "key", str(target.uuid)
     if isinstance(target, ModelConfig):
         return "model", target.model_name
-    if isinstance(target, tuple) and len(target) == 2 and target[0] == "config":
-        return "config", target[1]
+    if isinstance(target, tuple) and len(target) == 2 and target[0] in AUDIT_TARGETS:
+        return target[0], None if target[1] is None else str(target[1])
+    if isinstance(target, str) and target in AUDIT_TARGETS:
+        return target, None
     raise TypeError(f"not an audit target: {target!r}")
 
 
-def record_audit(category, message, actor=None, target=None):
-    """Add an audit row to the session; the caller's commit writes it.
+def _email_spans(text):
+    """``(start, end)`` of every email address in ``text``, in one linear pass.
 
-    Never commits, so the row is written together with the change it records,
-    and a rollback drops both. ``actor`` is the Entity that made the change;
-    when omitted it is the logged-in user of the current request, or None (the
-    system) outside a request. Routes authenticated by an API key pass it
-    explicitly, because there ``g.entity`` can be a project. ``target`` is what
-    the change affected: an Entity (user or project), Group, APIKey or
-    ModelConfig, or a ``("config", path)`` tuple.
+    An address is a run of characters other than whitespace, ``@``, ``:`` and ``/``,
+    then ``@``, then a domain (letters, digits, ``.`` and ``-``) that has a dot with
+    a character on each side. Each scan stops at the neighbouring ``@``, so every
+    character is looked at a bounded number of times, however long the text.
     """
-    if actor is None and has_request_context():
-        actor = g.get("entity")
-    target_type, target_ref = _target(target)
-    db.session.add(AuditLog(
-        category=category,
-        message=message,
-        actor_entity_id=actor.id if actor is not None else None,
-        target_type=target_type,
-        target_ref=target_ref,
-    ))
+    spans = []
+    at = text.find("@")
+    while at != -1:
+        start, floor = at, spans[-1][1] if spans else 0
+        while start > floor and not text[start - 1].isspace() and text[start - 1] not in "@:/":
+            start -= 1
+        end = at + 1
+        while end < len(text) and (text[end].isalnum() or text[end] in ".-"):
+            end += 1
+        while end > at + 1 and text[end - 1] in ".-":  # a full stop ending a sentence
+            end -= 1
+        if start < at and "." in text[at + 2:end - 1]:
+            spans.append((start, end))
+        at = text.find("@", at + 1)
+    return spans
 
 
-def user_ref(entity):
-    """The token that names a user in an audit message: ``[user:<uuid>]``."""
-    return f"[user:{entity.uuid}]"
+def redact_emails(text):
+    """``text`` with every email address replaced by ``(email)``."""
+    spans = _email_spans(text)
+    if not spans:
+        return text
+    parts, last = [], 0
+    for start, end in spans:
+        parts += [text[last:start], EMAIL_PLACEHOLDER]
+        last = end
+    return "".join(parts) + text[last:]
 
 
-def project_ref(project):
-    """The token that names a project in an audit message: ``[project:<uuid>]``."""
-    return f"[project:{project.uuid}]"
+def _under(field, paths):
+    return any(field == p or field.startswith((p + ".", p + "[")) for p in paths)
 
 
-def group_ref(group):
-    """The token that names a group in an audit message: ``[group:<uuid>]``."""
-    return f"[group:{group.uuid}]"
+def _is_identity(field):
+    return _under(field, IDENTITY_PATHS)
 
 
 def _is_secret(field):
-    return field in SECRET_PATHS or field.rsplit(".", 1)[-1] in SECRET_NAMES
+    # A path under a secret one (a mapping where config.yaml expects the secret) is secret too.
+    return field.rsplit(".", 1)[-1] in SECRET_NAMES or _under(field, SECRET_PATHS)
 
 
 def _render(value):
+    """One value as short text, or None (blank).
+
+    Booleans render as on/off, datetimes in ISO UTC, lists comma-joined (— when
+    empty), users, projects and groups as their tokens. A mapping raises TypeError:
+    a secret nested in it could not be recognised by its key, so callers pass one
+    dotted key per value.
+    """
     if value is None:
-        return "—"
+        return None
     if isinstance(value, bool):
         return "on" if value else "off"
     if isinstance(value, datetime):
@@ -114,13 +197,11 @@ def _render(value):
     if isinstance(value, Group):
         return group_ref(value)
     if isinstance(value, Mapping):
-        # A mapping can hold a secret under any key (an endpoint's api_key); only a
-        # flat dotted field name can be checked, so callers pass one per value.
-        raise TypeError("format_changes takes flat values: pass one dotted field per value, not a mapping")
+        raise TypeError("audit values must be flat: pass one dotted key per value, not a mapping")
     if isinstance(value, (list, tuple, set, frozenset)):
         items = sorted(value, key=str) if isinstance(value, (set, frozenset)) else value
-        return ", ".join(_render(v) for v in items) if value else "—"
-    return str(value)
+        return ", ".join(_render(v) or "—" for v in items) if value else "—"
+    return str(value) or None
 
 
 def _bounded(text):
@@ -138,24 +219,273 @@ def _bounded(text):
     return cut + "…"
 
 
-def format_changes(changes):
-    """``field: old → new; …`` for the fields of ``{field: (old, new)}`` that changed.
+def _text(value):
+    """A key, value or note as stored: rendered, emails redacted, bounded; None when blank."""
+    text = _render(value)
+    return None if text is None else _bounded(redact_emails(text))
 
-    Returns "" when nothing changed, so a caller can skip a no-op save. Values
-    render as short text: None as —, booleans as on/off, datetimes in ISO UTC,
-    lists comma-joined, users, projects and groups as their tokens; each rendered
-    side is cut to 200 characters. A secret field (see SECRET_PATHS / SECRET_NAMES)
-    shows only "(changed)", never its values. Values must be flat: a mapping raises
-    TypeError, since a secret nested in it could not be recognised by its field name.
+
+def _blank(value):
+    return value is None or value == "" or value == _UNSET
+
+
+def _masked(old, new):
+    """``(None, "(set)" / "(cleared)" / "(changed)")`` for a value that is never shown."""
+    if _blank(old):
+        return None, "(set)"
+    return None, "(cleared)" if _blank(new) else "(changed)"
+
+
+def _values(key, old, new):
+    """The stored ``(old_value, new_value)`` of a change to ``key``: masked when secret."""
+    if (isinstance(key, str) and _is_secret(key)) or isinstance(old, _Hidden) or isinstance(new, _Hidden):
+        return _masked(old.value if isinstance(old, _Hidden) else old,
+                       new.value if isinstance(new, _Hidden) else new)
+    return _text(old), _text(new)
+
+
+def text_change(old, new):
+    """The ``(old, new)`` pair to record for free text: never the text itself.
+
+    Names and descriptions of groups, projects and keys are typed by people and can
+    hold a name, an email or a secret, which erasure could not scrub. The pair is
+    ``(None, "(set)")``, ``(None, "(cleared)")`` or ``(None, "(changed)")``, or
+    ``(None, None)`` when unchanged (empty and None count as the same), which
+    record_changes drops.
     """
-    parts = []
-    for field, (old, new) in changes.items():
-        if _is_secret(field):
-            if old != new:
-                parts.append(f"{field}: (changed)")
+    if (old or None) == (new or None):
+        return None, None
+    return _masked(old, new)
+
+
+def _actor_id(actor):
+    """The actor's entity id: ``actor``, else the logged-in user of the request, else None (the system)."""
+    if actor is None and has_request_context():
+        actor = g.get("entity")
+    return actor.id if actor is not None else None
+
+
+class AuditAction:
+    """The collector audit_action yields; pass it as ``parent`` / ``part_of``.
+
+    It keeps the action's rows (as column values) until the block ends, so nothing
+    about the action is in the session before.
+    """
+
+    def __init__(self, target, action, note, actor_id):
+        self.target, self.target_ref = _target(target)
+        self.key = _text(action)
+        self.note = _text(note)
+        self.actor_entity_id = actor_id
+        self.created_at = utcnow()
+        self.rows = []
+
+
+def _fields(target, key, old, new, note):
+    kind, ref = _target(target)
+    old_value, new_value = _values(key, old, new)
+    return {"target": kind, "target_ref": ref, "key": _text(key), "old_value": old_value,
+            "new_value": new_value, "note": _text(note)}
+
+
+def record_audit(target, key=None, old=None, new=None, note=None, actor=None, part_of=None, created_at=None):
+    """Add one audit row to the session and return it; the caller's commit writes it.
+
+    Never commits, so the row is written together with the change it records, and a
+    rollback drops both. ``target`` is what the change affected: an Entity (user or
+    project), Group, APIKey or ModelConfig, a ``(kind, id)`` tuple, or a bare kind.
+    ``key`` is the field that changed, or the action for a parent row. ``old`` and
+    ``new`` are rendered as in _render, masked when ``key`` is secret, and cut to 200
+    characters; email addresses become ``(email)`` in the key, both values and
+    ``note``. ``actor`` is the Entity that made the change; when omitted it is the
+    logged-in user of the current request, or None (the system) outside a request.
+
+    ``part_of`` makes the row a child: of an added parent row, whose actor and
+    ``created_at`` it takes, or of an audit_action collector, which keeps the row
+    until its block ends (the function then returns None).
+    """
+    fields = _fields(target, key, old, new, note)
+    if isinstance(part_of, AuditAction):
+        part_of.rows.append(fields)
+        return None
+    if part_of is not None:
+        if part_of.id is None:
+            db.session.flush()
+        fields.update(part_of=part_of.id, actor_entity_id=part_of.actor_entity_id, created_at=part_of.created_at)
+    else:
+        fields.update(actor_entity_id=_actor_id(actor), created_at=created_at or utcnow())
+    row = AuditLog(**fields)
+    db.session.add(row)
+    return row
+
+
+def record_changes(target, changes, action=None, note=None, actor=None, parent=None):
+    """Record the fields of ``changes`` that changed, as one plain row or as one action.
+
+    ``changes`` is ``{key: (old, new)}``, or a list of ``(key, (old, new))`` pairs when
+    a key repeats (one ``group`` per membership). Unchanged fields are dropped, then:
+
+    - nothing left: nothing is written;
+    - with ``parent`` (an added row or an audit_action collector): every change is
+      added as its child, each with ``note``;
+    - one left and no ``action``: one plain row with ``note``;
+    - otherwise: a parent row (``key=action``, ``updated`` when none is given, with
+      ``note``) and one child per change, all sharing one ``created_at`` and actor.
+
+    Never commits. Returns the rows added to the session (none for a collector).
+    """
+    pairs = changes.items() if isinstance(changes, Mapping) else changes
+    changed = [(key, pair) for key, pair in pairs if pair[0] != pair[1]]
+    if not changed:
+        return []
+    if parent is None and action is None and len(changed) == 1:
+        key, (old, new) = changed[0]
+        return [record_audit(target, key, old, new, note=note, actor=actor)]
+    rows = []
+    if parent is None:
+        parent = record_audit(target, action or "updated", note=note, actor=actor)
+        rows.append(parent)
+        note = None
+    for key, (old, new) in changed:
+        rows.append(record_audit(target, key, old, new, note=note, part_of=parent))
+    return [row for row in rows if row is not None]
+
+
+@contextmanager
+def audit_action(target, action, note=None, actor=None):
+    """Collect the rows of an action whose changes come from several places.
+
+    Yields a collector to pass as ``parent`` (record_changes, record_config_change) or
+    ``part_of`` (record_audit). Nothing about the action is in the session while the
+    block runs. When the block ends:
+
+    - no rows collected: nothing is added;
+    - one row: it is added as a plain row, with the action's note when it has none;
+    - two or more: the parent row (``key=action``) is added and flushed for its id,
+      then the children with ``part_of`` set.
+
+    When the block raises, nothing is added and the exception propagates. Never
+    commits, updates or deletes: committing is the caller's job, once, after the block.
+    """
+    collector = AuditAction(target, action, note, _actor_id(actor))
+    yield collector
+    shared = {"actor_entity_id": collector.actor_entity_id, "created_at": collector.created_at}
+    if len(collector.rows) == 1:
+        fields = collector.rows[0]
+        db.session.add(AuditLog(**{**fields, **shared, "note": fields["note"] or collector.note}))
+    elif collector.rows:
+        parent = AuditLog(target=collector.target, target_ref=collector.target_ref, key=collector.key,
+                          note=collector.note, **shared)
+        db.session.add(parent)
+        db.session.flush()
+        db.session.add_all([AuditLog(**fields, **shared, part_of=parent.id) for fields in collector.rows])
+
+
+def _names_someone(text):
+    return isinstance(text, str) and bool(_email_spans(text))
+
+
+def _list_key(items):
+    """How config_changes names the items of a list: by ``name``, by ``url``, or by position.
+
+    A list of mappings that all carry a unique ``name`` (models) is keyed by it, one
+    that all carry a unique ``url`` (endpoints) by that, so a reorder is no change and
+    a path names the model or endpoint. Anything else, or a key holding an email
+    address, is keyed by position.
+    """
+    for field in ("name", "url"):
+        keys = [item.get(field) if isinstance(item, Mapping) else None for item in items]
+        if (all(isinstance(k, str) and not _names_someone(k) for k in keys)
+                and len(set(keys)) == len(keys)):
+            return keys
+    return [str(i) for i in range(len(items))]
+
+
+def _flatten(value, path, out):
+    """``{dotted path: leaf}`` of a config.yaml value; see config_changes."""
+    if path and (_is_secret(path) or _is_identity(path)):
+        # Opaque: its keys and values are never looked at, however it is shaped.
+        out[path] = _Hidden(value)
+    elif isinstance(value, Mapping) and value:
+        if not path and any(_names_someone(key) for key in value):
+            # Top-level keys holding an address go into one opaque entry; the rest as usual.
+            named = {k: v for k, v in value.items() if _names_someone(k)}
+            out[EMAIL_KEYS_PATH] = _Hidden(named)
+            for key, item in value.items():
+                if key not in named:
+                    _flatten(item, str(key), out)
+        elif any(_names_someone(key) for key in value):
+            out[path] = _Hidden(value)  # keyed by email address, like app.email_themes
+        else:
+            for key, item in value.items():
+                _flatten(item, f"{path}.{key}" if path else str(key), out)
+    elif isinstance(value, list) and any(isinstance(item, (Mapping, list)) for item in value):
+        for key, item in zip(_list_key(value), value):
+            _flatten(item, f"{path}[{key}]", out)
+    elif value is None or value == {} or value == []:
+        out[path] = _Literal("null" if value is None else "{}" if value == {} else "[]")
+    elif _names_someone(value) or (isinstance(value, list) and any(_names_someone(v) for v in value)):
+        out[path] = _Hidden(value)
+    else:
+        out[path] = value
+    return out
+
+
+def config_changes(old, new):
+    """``{dotted path: (old, new)}`` for every leaf of a config.yaml mapping that differs.
+
+    Nested mappings become dotted paths (``rate_limiting.chat``), lists of mappings
+    are keyed as in ``_list_key`` (``models[m1].endpoints[http://a].api_key``), and
+    lists of plain values stay one value. A path only on one side is paired with an
+    unset value (blank), which differs from an explicit null (``null``), ``{}`` and
+    ``[]``. Secret paths, paths that name users (IDENTITY_PATHS) and any key or value
+    holding an email address are opaque: they show only as (set), (changed) or
+    (cleared). Paths follow the order of ``new``, then those only in ``old``.
+    """
+    before = _flatten(old, "", {}) if old else {}
+    after = _flatten(new, "", {}) if new else {}
+    paths = list(after) + [p for p in before if p not in after]
+    changes = {p: (before.get(p, _UNSET), after.get(p, _UNSET)) for p in paths}
+    return {p: pair for p, pair in changes.items() if pair[0] != pair[1]}
+
+
+def _model_names(config):
+    """The names config_changes gives the models of a config.yaml mapping (see _list_key)."""
+    models = config.get("models") if isinstance(config, Mapping) else None
+    if isinstance(models, list) and any(isinstance(m, (Mapping, list)) for m in models):
+        return set(_list_key(models))
+    return set()
+
+
+def record_config_change(old, new, parent, models=True):
+    """Add one child of ``parent`` per changed path between config ``old`` and ``new``.
+
+    - A path outside ``models`` is a ``config`` row: id = its top-level section,
+      key = the dotted path.
+    - ``models[m1].<field>`` is a ``model`` row: id = ``m1``, key = ``<field>``. A
+      model added or removed in the file is one ``created`` / ``deleted`` row.
+    - With ``models=False`` the ``models`` section is skipped altogether: the model
+      sync records those changes itself.
+
+    ``parent`` is an audit_action collector or an added parent row. Never commits.
+    Returns the number of rows recorded.
+    """
+    before, after = _model_names(old), _model_names(new)
+    count, seen = 0, set()
+    for path, (old_value, new_value) in config_changes(old, new).items():
+        section = path.split(".", 1)[0].split("[", 1)[0]
+        if section == "models" and not models:
             continue
-        # Rendered even when unchanged, so a mapping is refused whatever the data.
-        old_text, new_text = _bounded(_render(old)), _bounded(_render(new))
-        if old != new:
-            parts.append(f"{field}: {old_text} → {new_text}")
-    return "; ".join(parts)
+        if path.startswith("models["):
+            name, _, field = path[len("models["):].partition("]")
+            if (name in after) != (name in before):
+                if name in seen:
+                    continue
+                seen.add(name)
+                record_audit(("model", name), "created" if name in after else "deleted", part_of=parent)
+            else:
+                record_audit(("model", name), field.lstrip("."), old_value, new_value, part_of=parent)
+        else:
+            record_audit(("config", section), path, old_value, new_value, part_of=parent)
+        count += 1
+    return count
