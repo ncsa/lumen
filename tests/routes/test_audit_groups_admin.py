@@ -238,15 +238,16 @@ def test_delete_keeps_the_owner_and_a_repeat_writes_nothing(app, owner_client, t
     resp = owner_client.delete(f"/groups/{guuid}")
     assert resp.status_code == HTTPStatus.NO_CONTENT
     assert _tree(app) == [
-        _action(test_user["id"], "group", guuid, "deleted", ("owner", f"[user:{test_user['uuid']}]", None)),
+        _action(test_user["id"], "group", guuid, "deleted", ("active", "on", None),
+                ("owner", f"[user:{test_user['uuid']}]", None)),
     ]
 
 
-def test_delete_of_an_ownerless_group(app, admin_client, admin_user):
+def test_delete_of_an_ownerless_group_lists_only_active(app, admin_client, admin_user):
     _, guuid = _group(app, "staff")
     resp = admin_client.delete(f"/groups/{guuid}")
     assert resp.status_code == HTTPStatus.NO_CONTENT
-    assert _tree(app) == [_plain(admin_user["id"], "group", guuid, "deleted")]
+    assert _tree(app) == [_action(admin_user["id"], "group", guuid, "deleted", ("active", "on", None))]
 
 
 def test_delete_lists_the_last_rules_and_pool(app, admin_client, admin_user):
@@ -261,7 +262,7 @@ def test_delete_lists_the_last_rules_and_pool(app, admin_client, admin_user):
     assert resp.status_code == HTTPStatus.NO_CONTENT
     who = (admin_user["id"], "group", guuid)
     assert _tree(app)[1:] == [
-        _action(*who, "deleted", ("auto_join", "on", None), ("rules", "1", None),
+        _action(*who, "deleted", ("active", "on", None), ("auto_join", "on", None), ("rules", "1", None),
                 ("max_coins", "50", None), ("refresh_coins", "10", None), ("starting_coins", "50", None)),
     ]
 
@@ -475,7 +476,7 @@ def test_admin_toggle_of_an_unknown_user_writes_nothing(app, admin_client):
 
 
 def test_admin_edit_writes_one_row_per_kind_of_change(app, admin_client, admin_user, test_user):
-    g1, g1_uuid = _group(app, "g1", members=[test_user["id"]])
+    _group(app, "g1", members=[test_user["id"]])
     _, g2_uuid = _group(app, "g2")
     _, g3_uuid = _group(app, "g3", members=[test_user["id"]])
     resp = admin_client.patch(f"/admin/users/{test_user['uuid']}", json={

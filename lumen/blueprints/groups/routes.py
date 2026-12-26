@@ -533,10 +533,12 @@ def delete_group(gid):
     gid = group.id
     _require_group_admin(entity_id, gid)
     if group.active:
-        # A "deleted" row with one child per last value still set. The name and
-        # description are free text and never written; the target names the group.
+        # A "deleted" row with one child per last value still set (always active).
+        # The name and description are free text and never written; the target
+        # names the group.
         deleted = record_audit(group, "deleted")
         record_changes(group, {
+            "active": (group.active, None),
             "owner": (get_group_owner(gid), None),
             "auto_join": (group.auto_join or None, None),
             "rules": (len(group.rules) or None, None),
