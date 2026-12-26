@@ -246,37 +246,6 @@ def _is_identity(field):
     return _under(field, IDENTITY_PATHS)
 
 
-def text_change(field, old, new):
-    """``field: (set)`` / ``(cleared)`` / ``(changed)`` for free text, or "" when unchanged.
-
-    Names and descriptions of groups, projects and keys are typed by people and can
-    hold a name, an email or a secret. Erasure only scrubs ``[user:…]`` tokens, so the
-    text itself is never written; the viewer shows the current name through the target.
-    Empty and None count as the same (no text).
-    """
-    if (old or None) == (new or None):
-        return ""
-    if not old:
-        return f"{field}: (set)"
-    return f"{field}: (cleared)" if not new else f"{field}: (changed)"
-
-
-def join_changes(*parts):
-    """Audit message parts joined with "; ", leaving out the empty ones."""
-    return "; ".join(p for p in parts if p)
-
-
-def key_created_message(api_key, owner, via=""):
-    """``created <type> key for [user:U]|[project:P], expires <ISO>`` (or ``, never expires``).
-
-    The key's name is typed by people, so it is left out like other free text (see
-    text_change); the viewer shows the key's current name through the target. ``owner``
-    is the entity the key belongs to; ``via`` is appended as-is, for example " via OAuth".
-    """
-    expiry = f"expires {_render(api_key.expires_at)}" if api_key.expires_at else "never expires"
-    return f"created {api_key.key_type} key for {_render(owner)}{via}, {expiry}"
-
-
 def _is_secret(field):
     # A path under a secret one (a mapping where config.yaml expects the secret) is secret too.
     return field.rsplit(".", 1)[-1] in SECRET_NAMES or _under(field, SECRET_PATHS)
@@ -528,6 +497,35 @@ def record_changes(target, changes, action=None, note=None, actor=None, parent=N
     for key, (old, new) in changed:
         rows.append(record_audit(target, key, old, new, note=note, part_of=parent))
     return [row for row in rows if row is not None]
+
+
+def record_key_created(api_key, owner, note=None, actor=None):
+    """Record a new key: a ``created`` parent with ``owner``, ``key_type`` and ``expires_at`` children.
+
+    ``owner`` is the user or project the key belongs to. The key's name is typed by
+    people, so it is left out like other free text (see text_change); the viewer shows
+    the key's current name through the target. A key that never expires shows
+    ``never``. ``note`` is ``via OAuth`` for a key minted by an OAuth approval. Never
+    commits; the key must be flushed so it has its uuid.
+    """
+    return record_changes(api_key, {
+        "owner": (None, owner),
+        "key_type": (None, api_key.key_type),
+        "expires_at": (None, api_key.expires_at or "never"),
+    }, action="created", note=note, actor=actor)
+
+
+def record_consent(target, model_name, changes, via, actor=None):
+    """Record the consent timestamps one call set, for the user or project ``target``.
+
+    ``changes`` is ``{"consented_at" / "early_access_at": (None, time)}`` for the
+    timestamps this call set (see services.consent.fill_consent); nothing is written
+    when it is empty. One timestamp is one row, two are a ``consent`` parent with
+    both as children. The note names the model and the path: ``m1, web`` or ``m1, api``.
+    Never commits.
+    """
+    return record_changes(target, changes, action="consent" if len(changes) > 1 else None,
+                          note=f"{model_name}, {via}", actor=actor)
 
 
 @contextmanager

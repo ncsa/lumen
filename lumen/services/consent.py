@@ -18,7 +18,7 @@ def fill_consent(entity_id, config):
 
     Returns ``(row, changes)``: the consent row as stored now (None when the model
     requires nothing and the entity never consented), and ``{field: (None, set_at)}``
-    for each timestamp this call set, ready for format_changes. A timestamp a
+    for each timestamp this call set, ready for record_consent. A timestamp a
     concurrent request set first is left alone and not reported, so a repeat or a
     lost race reports nothing.
     """

@@ -1,8 +1,10 @@
 """Audit rows written for projects, API keys and model consent (#862).
 
-Each audited path writes exactly one row per kind of change, naming users only by
-token and recording free text (project and key names) only as a change marker; a
-no-op save and a rejected request write nothing.
+Each audited path writes exactly the rows of the plan's row shapes: one row for a
+single change, or a parent (``created``, ``deleted``, ``updated``, ``consent``,
+``rotated``) with one child per change. Users appear only as tokens and free text
+(project and key names) only as a change marker; a no-op save and a rejected
+request write nothing.
 """
 import secrets
 import sys
@@ -27,10 +29,9 @@ from lumen.models.entity_model_consent import EntityModelConsent
 from lumen.models.model_config import ModelConfig
 from lumen.services import consent as consent_service
 from lumen.services import model_cache
-from lumen.services.audit import format_changes, join_changes
 from lumen.services.crypto import hash_api_key
 from lumen.timeutils import utcnow
-from tests.conftest import assert_audit_free_of, audit_rows, make_project
+from tests.conftest import assert_audit_free_of, assert_no_childless_parents, audit_rows, audit_tree, make_project
 from tests.routes.oauth_project_helpers import consent_form
 
 DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
@@ -47,12 +48,40 @@ def _fresh_limits(app):
         limiter.reset()
 
 
-def _rows(app):
-    """Every audit row, after checking that none holds a user's name or email or the test secret."""
+def _check(app):
+    """Fail if a row holds a user's name or email or the test secret, or an action is malformed."""
     with app.app_context():
         users = db.session.execute(select(Entity).where(Entity.entity_type == "user")).scalars().all()
         assert_audit_free_of(*users, SECRET)
+        assert_no_childless_parents()
+
+
+def _actions(app):
+    """Every action as ``(row, [children])`` (see audit_tree), after the checks in _check."""
+    _check(app)
+    with app.app_context():
+        return audit_tree()
+
+
+def _rows(app):
+    """Every row, parents and children, as in audit_rows, after the checks in _check."""
+    _check(app)
+    with app.app_context():
         return audit_rows()
+
+
+def _ts(value):
+    """A time as audit values store it; None (no expiry) is blank."""
+    return None if value is None else f"{value:%Y-%m-%dT%H:%M:%SZ}"
+
+
+def _created_key(actor, kid, owner, expires="never", key_type="normal", note=None):
+    """The ``created`` action of a new key: owner, type and expiry as children."""
+    return ((actor, "key", kid, "created", None, None, note), [
+        (actor, "key", kid, "owner", None, owner, None),
+        (actor, "key", kid, "key_type", None, key_type, None),
+        (actor, "key", kid, "expires_at", None, expires, None),
+    ])
 
 
 def _login_as(client, entity_id):
@@ -95,22 +124,19 @@ def _key(app, public_id):
         return db.session.execute(select(APIKey).where(APIKey.uuid == uuid.UUID(public_id))).scalar_one()
 
 
-def _expiry(expires_at):
-    """How a key-created message states an expiry."""
-    return f"expires {expires_at:%Y-%m-%dT%H:%M:%SZ}" if expires_at else "never expires"
-
-
 # ---------------------------------------------------------------------------
 # Projects
 # ---------------------------------------------------------------------------
 
-def test_create_writes_one_row(app, admin_client, admin_user, test_user):
+def test_create_writes_a_created_action_with_the_initial_fields(app, admin_client, admin_user, test_user):
     resp = admin_client.post("/projects", json={"name": "Alpha", "owner_email": "testuser@example.com"})
     assert resp.status_code == HTTPStatus.CREATED
-    assert _rows(app) == [
-        ("project", admin_user["id"], "project", resp.get_json()["id"],
-         f"created: name: (set); active: — → on; owner: — → [user:{test_user['uuid']}]"),
-    ]
+    row = (admin_user["id"], "project", resp.get_json()["id"])
+    assert _actions(app) == [((*row, "created", None, None, None), [
+        (*row, "name", None, "(set)", None),
+        (*row, "active", None, "on", None),
+        (*row, "owner", None, f"[user:{test_user['uuid']}]", None),
+    ])]
 
 
 @pytest.mark.parametrize("payload, status", [
@@ -131,10 +157,20 @@ def test_non_admin_create_writes_nothing(app, auth_client):
     assert _rows(app) == []
 
 
-def test_update_writes_one_row(app, auth_client, test_user, project):
+def test_update_of_two_fields_writes_an_updated_action(app, auth_client, test_user, project):
     resp = auth_client.patch(f"/projects/{project['uuid']}", json={"name": "Alpha 2", "active": False})
     assert resp.status_code == HTTPStatus.OK
-    assert _rows(app) == [("project", test_user["id"], "project", project["uuid"], "name: (changed); active: on → off")]
+    row = (test_user["id"], "project", project["uuid"])
+    assert _actions(app) == [((*row, "updated", None, None, None), [
+        (*row, "name", None, "(changed)", None),
+        (*row, "active", "on", "off", None),
+    ])]
+
+
+def test_update_of_one_field_writes_one_row(app, auth_client, test_user, project):
+    resp = auth_client.patch(f"/projects/{project['uuid']}", json={"name": "Alpha 2", "active": True})
+    assert resp.status_code == HTTPStatus.OK
+    assert _actions(app) == [((test_user["id"], "project", project["uuid"], "name", None, "(changed)", None), [])]
 
 
 def test_noop_update_writes_nothing(app, auth_client, project):
@@ -143,10 +179,12 @@ def test_noop_update_writes_nothing(app, auth_client, project):
     assert _rows(app) == []
 
 
-def test_admin_pool_edit_with_the_update_writes_its_coins_row(app, admin_client, admin_user, project):
+def test_admin_pool_edit_with_the_update_records_the_pool_on_the_project(app, admin_client, admin_user, project):
     resp = admin_client.patch(f"/projects/{project['uuid']}", json={"max_coins": 100, "refresh_coins": 10})
     assert resp.status_code == HTTPStatus.OK
-    assert [r[:4] for r in _rows(app)] == [("coins", admin_user["id"], "project", project["uuid"])]
+    rows = _rows(app)
+    assert rows
+    assert {row[:3] for row in rows} == {(admin_user["id"], "project", project["uuid"])}
 
 
 @pytest.mark.parametrize("payload, status", [
@@ -175,18 +213,20 @@ def test_toggle_writes_one_row(app, auth_client, test_user, project):
     assert resp.status_code == HTTPStatus.OK
     resp = auth_client.post(f"/projects/{project['uuid']}/toggle")
     assert resp.status_code == HTTPStatus.OK
-    row = ("project", test_user["id"], "project", project["uuid"])
-    assert _rows(app) == [(*row, "active: on → off"), (*row, "active: off → on")]
+    row = (test_user["id"], "project", project["uuid"], "active")
+    assert _rows(app) == [(*row, "on", "off", None), (*row, "off", "on", None)]
 
 
-def test_delete_keeps_the_owner_and_a_repeat_writes_nothing(app, admin_client, admin_user, test_user, project):
+def test_delete_lists_the_last_values_and_a_repeat_writes_nothing(app, admin_client, admin_user, test_user, project):
     resp = admin_client.delete(f"/projects/{project['uuid']}")
     assert resp.status_code == HTTPStatus.NO_CONTENT
     resp = admin_client.delete(f"/projects/{project['uuid']}")
     assert resp.status_code == HTTPStatus.NO_CONTENT
-    assert _rows(app) == [
-        ("project", admin_user["id"], "project", project["uuid"], f"deleted (owner [user:{test_user['uuid']}])"),
-    ]
+    row = (admin_user["id"], "project", project["uuid"])
+    assert _actions(app) == [((*row, "deleted", None, None, None), [
+        (*row, "active", "on", None, None),
+        (*row, "owner", f"[user:{test_user['uuid']}]", None, None),
+    ])]
 
 
 def test_project_free_text_never_reaches_the_log(app, admin_client, test_user):
@@ -198,7 +238,7 @@ def test_project_free_text_never_reaches_the_log(app, admin_client, test_user):
     rows = _rows(app)
     with app.app_context():
         assert_audit_free_of("Contact", "Ask", "bertha.second@example.com")
-    assert [r[4].split(";")[0] for r in rows] == ["created: name: (set)", "name: (changed)"]
+    assert [(r[3], r[5]) for r in rows if r[3] == "name"] == [("name", "(set)"), ("name", "(changed)")]
 
 
 def test_member_add_role_change_and_remove_target_the_member(app, auth_client, test_user, project, second_user):
@@ -212,12 +252,12 @@ def test_member_add_role_change_and_remove_target_the_member(app, auth_client, t
     assert resp.status_code == HTTPStatus.OK
     resp = auth_client.delete(f"{base}/{second_user['uuid']}")
     assert resp.status_code == HTTPStatus.NO_CONTENT
-    row = ("project", test_user["id"], "user", second_user["uuid"])
+    row = (test_user["id"], "user", second_user["uuid"], "role")
     p = f"[project:{project['uuid']}]"
-    assert _rows(app) == [
-        (*row, f"{p} role: — → user"),
-        (*row, f"{p} role: user → manager"),
-        (*row, f"{p} role: manager → —"),
+    assert _actions(app) == [
+        ((*row, None, "user", p), []),
+        ((*row, "user", "manager", p), []),
+        ((*row, "manager", None, p), []),
     ]
 
 
@@ -225,7 +265,9 @@ def test_adding_a_manager_records_the_role(app, auth_client, test_user, project,
     resp = auth_client.post(f"/projects/{project['uuid']}/users",
                             json={"email": "bertha.second@example.com", "role": "manager"})
     assert resp.status_code == HTTPStatus.CREATED
-    assert [r[4] for r in _rows(app)] == [f"[project:{project['uuid']}] role: — → manager"]
+    assert _rows(app) == [
+        (test_user["id"], "user", second_user["uuid"], "role", None, "manager", f"[project:{project['uuid']}]"),
+    ]
 
 
 def test_rejected_member_changes_write_nothing(app, client, auth_client, test_user, project, second_user):
@@ -269,8 +311,8 @@ def test_owner_transfer_writes_both_tokens(app, auth_client, test_user, project,
     resp = auth_client.post(f"/projects/{project['uuid']}/owner", json={"user_id": second_user["uuid"]})
     assert resp.status_code == HTTPStatus.OK
     assert _rows(app) == [
-        ("project", test_user["id"], "project", project["uuid"],
-         f"owner: [user:{test_user['uuid']}] → [user:{second_user['uuid']}]"),
+        (test_user["id"], "project", project["uuid"], "owner",
+         f"[user:{test_user['uuid']}]", f"[user:{second_user['uuid']}]", None),
     ]
 
 
@@ -309,32 +351,28 @@ def test_profile_key_create_revoke_rotate_and_ttl(app, auth_client, test_user):
     resp = auth_client.post(f"/profile/keys/{kid}/revoke")
     assert resp.status_code == HTTPStatus.NO_CONTENT
     revoked = _key(app, kid).revoked_at
-    row = ("key", test_user["id"], "key", kid)
-    assert _rows(app) == [
-        (*row, f"created normal key for [user:{test_user['uuid']}], expires {created:%Y-%m-%dT%H:%M:%SZ}"),
-        (*row, "rotated"),
-        (*row, f"expires_at: {created:%Y-%m-%dT%H:%M:%SZ} → —"),
-        (*row, f"revoked_at: — → {revoked:%Y-%m-%dT%H:%M:%SZ}"),
+    me = test_user["id"]
+    assert _actions(app) == [
+        _created_key(me, kid, f"[user:{test_user['uuid']}]", _ts(created)),
+        ((me, "key", kid, "rotated", None, None, None), []),
+        ((me, "key", kid, "expires_at", _ts(created), None, None), []),
+        ((me, "key", kid, "revoked_at", None, _ts(revoked), None), []),
     ]
 
 
-def test_key_with_an_expiry_and_one_that_never_expires(app, auth_client, test_user):
-    resp = auth_client.post("/profile/keys", json={"name": "a", "key": _raw_key(), "ttl": 86400})
-    assert resp.status_code == HTTPStatus.CREATED
-    expires = _key(app, resp.get_json()["id"]).expires_at
+def test_a_key_that_never_expires_says_never(app, auth_client, test_user):
     resp = auth_client.post("/profile/keys", json={"name": "b", "key": _raw_key(), "ttl": 0})
     assert resp.status_code == HTTPStatus.CREATED
-    assert [r[4] for r in _rows(app)] == [
-        f"created normal key for [user:{test_user['uuid']}], expires {expires:%Y-%m-%dT%H:%M:%SZ}",
-        f"created normal key for [user:{test_user['uuid']}], never expires",
-    ]
+    assert _actions(app) == [_created_key(test_user["id"], resp.get_json()["id"], f"[user:{test_user['uuid']}]")]
 
 
 def test_admin_key_records_its_type(app, admin_client, admin_user):
     key = KEY_PREFIXES["admin"] + secrets.token_urlsafe(32)
-    resp = admin_client.post("/profile/keys", json={"name": "ops", "key": key, "type": "admin"})
+    resp = admin_client.post("/profile/keys", json={"name": "ops", "key": key, "type": "admin", "ttl": 3600})
     assert resp.status_code == HTTPStatus.CREATED
-    assert _rows(app)[0][4].startswith(f"created admin key for [user:{admin_user['uuid']}]")
+    kid = resp.get_json()["id"]
+    assert _actions(app) == [_created_key(admin_user["id"], kid, f"[user:{admin_user['uuid']}]",
+                                          _ts(_key(app, kid).expires_at), key_type="admin")]
 
 
 def test_rejected_key_changes_write_nothing(app, client, auth_client, test_user, second_user):
@@ -362,7 +400,7 @@ def test_rejected_key_changes_write_nothing(app, client, auth_client, test_user,
     assert resp.status_code == HTTPStatus.CONFLICT
     resp = client.post(f"/profile/keys/{kid}/ttl", json={"ttl": 0})
     assert resp.status_code == HTTPStatus.CONFLICT
-    assert [r[4].split(" ")[0] for r in _rows(app)] == ["created", "revoked_at:"]
+    assert [row[3] for row, _ in _actions(app)] == ["created", "revoked_at"]
 
 
 def test_a_rotation_that_loses_to_a_concurrent_revoke_writes_nothing(app, auth_client, test_user, monkeypatch):
@@ -370,7 +408,7 @@ def test_a_rotation_that_loses_to_a_concurrent_revoke_writes_nothing(app, auth_c
     monkeypatch.setattr(profile_routes, "set_key_secret", lambda *a, **kw: False)
     resp = auth_client.post(f"/profile/keys/{kid}/rotate", json={"key": _raw_key()})
     assert resp.status_code == HTTPStatus.CONFLICT
-    assert [r[4].split(" ")[0] for r in _rows(app)] == ["created"]
+    assert [row[3] for row, _ in _actions(app)] == ["created"]
 
 
 def test_an_automatic_expiry_on_rotate_writes_nothing(app, auth_client, test_user):
@@ -381,7 +419,7 @@ def test_an_automatic_expiry_on_rotate_writes_nothing(app, auth_client, test_use
         db.session.commit()
     resp = auth_client.post(f"/profile/keys/{kid}/rotate", json={"key": _raw_key()})
     assert resp.status_code == HTTPStatus.CONFLICT
-    assert [r[4].split(" ")[0] for r in _rows(app)] == ["created"]
+    assert [row[3] for row, _ in _actions(app)] == ["created"]
 
 
 def test_project_key_create_revoke_rotate_and_ttl(app, auth_client, test_user, project):
@@ -399,12 +437,12 @@ def test_project_key_create_revoke_rotate_and_ttl(app, auth_client, test_user, p
     resp = auth_client.post(f"{base}/{kid}/revoke")
     assert resp.status_code == HTTPStatus.NO_CONTENT
     revoked = _key(app, kid).revoked_at
-    row = ("key", test_user["id"], "key", kid)
-    assert _rows(app) == [
-        (*row, f"created normal key for [project:{project['uuid']}], never expires"),
-        (*row, "rotated"),
-        (*row, f"expires_at: — → {expires:%Y-%m-%dT%H:%M:%SZ}"),
-        (*row, f"revoked_at: — → {revoked:%Y-%m-%dT%H:%M:%SZ}"),
+    me = test_user["id"]
+    assert _actions(app) == [
+        _created_key(me, kid, f"[project:{project['uuid']}]"),
+        ((me, "key", kid, "rotated", None, None, None), []),
+        ((me, "key", kid, "expires_at", None, _ts(expires), None), []),
+        ((me, "key", kid, "revoked_at", None, _ts(revoked), None), []),
     ]
 
 
@@ -428,18 +466,20 @@ def test_rejected_project_key_changes_write_nothing(app, client, auth_client, te
         other_uuid = str(other.uuid)
     resp = client.post(f"/projects/{other_uuid}/keys", json={"name": "x", "key": _raw_key()})
     assert resp.status_code == HTTPStatus.FORBIDDEN
-    assert [r[4].split(" ")[0] for r in _rows(app)] == ["created"]
+    assert [row[3] for row, _ in _actions(app)] == ["created"]
 
 
 # ---------------------------------------------------------------------------
 # Keys: OAuth
 # ---------------------------------------------------------------------------
 
-def _device_key(app, client, name="opencode", project=None):
+def _device_key(app, client, name="opencode", project=None, ttl=None):
     """Run the device flow as test_user (already logged in on ``client``); returns the token response."""
     data = {"client_id": "lumen-cli", "name": name, "author": "alice"}
     if project:
         data["project"] = project
+    if ttl is not None:
+        data["ttl"] = str(ttl)
     body = client.post("/oauth/device_authorization", data=data).get_json()
     page = client.get(f"/device?code={body['user_code']}")
     with app.app_context():
@@ -458,7 +498,7 @@ def _device_key(app, client, name="opencode", project=None):
 
 
 def test_oauth_mint_overwrite_and_duplicate_revoke(app, auth_client, test_user):
-    _device_key(app, auth_client, name=f"Test-User-{SECRET}")
+    _device_key(app, auth_client, name=f"Test-User-{SECRET}", ttl=3600)
     with app.app_context():
         first = db.session.execute(select(APIKey)).scalar_one()
         kid, first_expiry = str(first.uuid), first.expires_at
@@ -468,17 +508,29 @@ def test_oauth_mint_overwrite_and_duplicate_revoke(app, auth_client, test_user):
         db.session.add(older)
         db.session.commit()
         older_id = str(older.uuid)
-    _device_key(app, auth_client, name=f"Test-User-{SECRET}")
-    with app.app_context():
-        new_expiry = _key(app, kid).expires_at
-        revoked = _key(app, older_id).revoked_at
-    assert _rows(app) == [
-        ("key", test_user["id"], "key", kid,
-         f"created normal key for [user:{test_user['uuid']}] via OAuth, {_expiry(first_expiry)}"),
-        ("key", test_user["id"], "key", kid,
-         join_changes("rotated via OAuth", format_changes({"expires_at": (first_expiry, new_expiry)}))),
-        ("key", test_user["id"], "key", older_id, f"revoked_at: — → {revoked:%Y-%m-%dT%H:%M:%SZ}"),
+    _device_key(app, auth_client, name=f"Test-User-{SECRET}", ttl=86400)
+    new_expiry = _key(app, kid).expires_at
+    revoked = _key(app, older_id).revoked_at
+    me = test_user["id"]
+    assert _actions(app) == [
+        _created_key(me, kid, f"[user:{test_user['uuid']}]", _ts(first_expiry), note="via OAuth"),
+        ((me, "key", kid, "rotated", None, None, "via OAuth"), [
+            (me, "key", kid, "expires_at", _ts(first_expiry), _ts(new_expiry), None),
+        ]),
+        ((me, "key", older_id, "revoked_at", None, _ts(revoked), "via OAuth"), []),
     ]
+
+
+def test_oauth_overwrite_that_keeps_the_expiry_is_one_rotated_row(app, auth_client, test_user, monkeypatch):
+    _device_key(app, auth_client)
+    with app.app_context():
+        first = db.session.execute(select(APIKey)).scalar_one()
+        kid, expiry = str(first.uuid), first.expires_at
+    # The approval resolves to the expiry the key already has.
+    monkeypatch.setattr(oauth_routes, "key_expires_at", lambda ttl: expiry)
+    _device_key(app, auth_client)
+    me = test_user["id"]
+    assert _actions(app)[1:] == [((me, "key", kid, "rotated", None, None, "via OAuth"), [])]
 
 
 def test_oauth_project_key_names_the_project(app, auth_client, test_user, project):
@@ -486,9 +538,8 @@ def test_oauth_project_key_names_the_project(app, auth_client, test_user, projec
     with app.app_context():
         key = db.session.execute(select(APIKey)).scalar_one()
         kid, expires = str(key.uuid), key.expires_at
-    assert _rows(app) == [
-        ("key", test_user["id"], "key", kid,
-         f"created normal key for [project:{project['uuid']}] via OAuth, {_expiry(expires)}"),
+    assert _actions(app) == [
+        _created_key(test_user["id"], kid, f"[project:{project['uuid']}]", _ts(expires) or "never", note="via OAuth"),
     ]
 
 
@@ -525,18 +576,19 @@ def _consent(app, entity_id, model_id):
         return row.consented_at, row.early_access_at
 
 
-def test_user_consent_writes_one_row_and_a_repeat_writes_nothing(app, auth_client, test_user, test_model):
+def test_user_consent_to_both_writes_a_consent_action_and_a_repeat_writes_nothing(app, auth_client, test_user,
+                                                                                  test_model):
     _needs_ack(app, test_model["id"], early_access=True)
     resp = auth_client.post(f"/profile/consent/{test_model['model_name']}")
     assert resp.status_code == HTTPStatus.OK
     resp = auth_client.post(f"/profile/consent/{test_model['model_name']}")
     assert resp.status_code == HTTPStatus.OK
     consented, early = _consent(app, test_user["id"], test_model["id"])
-    assert _rows(app) == [
-        ("user", test_user["id"], "user", test_user["uuid"],
-         f"model test-model consented_at: — → {consented:%Y-%m-%dT%H:%M:%SZ}; "
-         f"early_access_at: — → {early:%Y-%m-%dT%H:%M:%SZ} (web)"),
-    ]
+    row = (test_user["id"], "user", test_user["uuid"])
+    assert _actions(app) == [((*row, "consent", None, None, "test-model, web"), [
+        (*row, "consented_at", None, _ts(consented), None),
+        (*row, "early_access_at", None, _ts(early), None),
+    ])]
 
 
 def test_user_consent_to_a_model_without_requirements_writes_nothing(app, auth_client, test_model):
@@ -557,9 +609,8 @@ def test_project_consent_names_the_manager_and_targets_the_project(app, client, 
     resp = client.post(url)
     assert resp.status_code == HTTPStatus.OK
     consented, _ = _consent(app, project["id"], test_model["id"])
-    assert _rows(app) == [
-        ("project", second_user["id"], "project", project["uuid"],
-         f"model test-model consented_at: — → {consented:%Y-%m-%dT%H:%M:%SZ} (web)"),
+    assert _actions(app) == [
+        ((second_user["id"], "project", project["uuid"], "consented_at", None, _ts(consented), "test-model, web"), []),
     ]
 
 
@@ -579,7 +630,9 @@ def test_a_new_requirement_on_an_old_consent_records_only_the_new_timestamp(app,
     resp = auth_client.post(f"/profile/consent/{test_model['model_name']}")
     assert resp.status_code == HTTPStatus.OK
     _, early = _consent(app, test_user["id"], test_model["id"])
-    assert [r[4] for r in _rows(app)][1] == f"model test-model early_access_at: — → {early:%Y-%m-%dT%H:%M:%SZ} (web)"
+    assert _actions(app)[1] == (
+        (test_user["id"], "user", test_user["uuid"], "early_access_at", None, _ts(early), "test-model, web"), [],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -603,25 +656,40 @@ def _ack(client, token, model_name="test-model"):
 def test_api_user_key_names_the_user_and_a_repeat_writes_nothing(app, client, test_user, test_model):
     token = _api_key(app, test_user["id"], test_user["id"])
     _needs_ack(app, test_model["id"])
-    assert _ack(client, token).status_code == HTTPStatus.OK
-    assert _ack(client, token).status_code == HTTPStatus.OK
+    resp = _ack(client, token)
+    assert resp.status_code == HTTPStatus.OK
+    resp = _ack(client, token)
+    assert resp.status_code == HTTPStatus.OK
     consented, _ = _consent(app, test_user["id"], test_model["id"])
-    assert _rows(app) == [
-        ("user", test_user["id"], "user", test_user["uuid"],
-         f"model test-model consented_at: — → {consented:%Y-%m-%dT%H:%M:%SZ} (api)"),
+    assert _actions(app) == [
+        ((test_user["id"], "user", test_user["uuid"], "consented_at", None, _ts(consented), "test-model, api"), []),
     ]
+
+
+def test_api_user_key_consent_to_both_writes_a_consent_action(app, client, test_user, test_model):
+    token = _api_key(app, test_user["id"], test_user["id"])
+    _needs_ack(app, test_model["id"], early_access=True)
+    resp = _ack(client, token)
+    assert resp.status_code == HTTPStatus.OK
+    consented, early = _consent(app, test_user["id"], test_model["id"])
+    row = (test_user["id"], "user", test_user["uuid"])
+    assert _actions(app) == [((*row, "consent", None, None, "test-model, api"), [
+        (*row, "consented_at", None, _ts(consented), None),
+        (*row, "early_access_at", None, _ts(early), None),
+    ])]
 
 
 def test_api_project_key_names_the_creator_and_targets_the_project(app, client, project, second_user, test_model):
     _member(app, project["id"], second_user["id"], role="manager")
     token = _api_key(app, project["id"], second_user["id"])
     _needs_ack(app, test_model["id"])
-    assert _ack(client, token).status_code == HTTPStatus.OK
-    assert _ack(client, token).status_code == HTTPStatus.OK
+    resp = _ack(client, token)
+    assert resp.status_code == HTTPStatus.OK
+    resp = _ack(client, token)
+    assert resp.status_code == HTTPStatus.OK
     consented, _ = _consent(app, project["id"], test_model["id"])
-    assert _rows(app) == [
-        ("project", second_user["id"], "project", project["uuid"],
-         f"model test-model consented_at: — → {consented:%Y-%m-%dT%H:%M:%SZ} (api)"),
+    assert _actions(app) == [
+        ((second_user["id"], "project", project["uuid"], "consented_at", None, _ts(consented), "test-model, api"), []),
     ]
 
 
@@ -629,14 +697,17 @@ def test_api_refusals_write_nothing(app, client, project, second_user, test_mode
     _member(app, project["id"], second_user["id"])
     token = _api_key(app, project["id"], second_user["id"])
     _needs_ack(app, test_model["id"])
-    assert _ack(client, token).status_code == HTTPStatus.FORBIDDEN
-    assert _ack(client, token, "no-such-model").status_code == HTTPStatus.NOT_FOUND
+    resp = _ack(client, token)
+    assert resp.status_code == HTTPStatus.FORBIDDEN
+    resp = _ack(client, token, "no-such-model")
+    assert resp.status_code == HTTPStatus.NOT_FOUND
     assert _rows(app) == []
 
 
 def test_api_ack_of_a_model_without_requirements_writes_nothing(app, client, test_user, test_model):
     token = _api_key(app, test_user["id"], test_user["id"])
-    assert _ack(client, token).status_code == HTTPStatus.OK
+    resp = _ack(client, token)
+    assert resp.status_code == HTTPStatus.OK
     assert _rows(app) == []
 
 
@@ -655,7 +726,8 @@ def test_api_race_loser_whose_winner_set_everything_writes_nothing(app, client, 
     token = _api_key(app, test_user["id"], test_user["id"])
     _needs_ack(app, test_model["id"])
     _race(monkeypatch, {"consented_at": utcnow() - timedelta(hours=1)})
-    assert _ack(client, token).status_code == HTTPStatus.OK
+    resp = _ack(client, token)
+    assert resp.status_code == HTTPStatus.OK
     # The winner's own request wrote its row; the loser adds none.
     assert _rows(app) == []
 
@@ -664,11 +736,11 @@ def test_api_race_loser_records_what_it_filled_in(app, client, test_user, test_m
     token = _api_key(app, test_user["id"], test_user["id"])
     _needs_ack(app, test_model["id"], early_access=True)
     _race(monkeypatch, {"consented_at": utcnow() - timedelta(hours=1)})
-    assert _ack(client, token).status_code == HTTPStatus.OK
+    resp = _ack(client, token)
+    assert resp.status_code == HTTPStatus.OK
     _, early = _consent(app, test_user["id"], test_model["id"])
-    assert _rows(app) == [
-        ("user", test_user["id"], "user", test_user["uuid"],
-         f"model test-model early_access_at: — → {early:%Y-%m-%dT%H:%M:%SZ} (api)"),
+    assert _actions(app) == [
+        ((test_user["id"], "user", test_user["uuid"], "early_access_at", None, _ts(early), "test-model, api"), []),
     ]
 
 
@@ -694,7 +766,8 @@ def test_api_race_whose_winner_vanished_writes_nothing(app, client, test_user, t
 
     monkeypatch.setattr(EntityModelConsent, "__init__", racing_init)
     monkeypatch.setattr(db.session, "execute", vanishing_execute)
-    assert _ack(client, token).status_code == HTTPStatus.OK
+    resp = _ack(client, token)
+    assert resp.status_code == HTTPStatus.OK
     monkeypatch.undo()
     assert _rows(app) == []
 
@@ -736,7 +809,9 @@ def test_erasing_a_user_removes_their_key_and_consent_rows_and_ghosts_their_proj
     assert resp.status_code == HTTPStatus.OK
     resp = client.post(f"/projects/{puuid}/owner", json={"user_id": admin_user["uuid"]})
     assert resp.status_code == HTTPStatus.OK
-    assert len(_rows(app)) == 8
+    # role, own key created (parent + 3) and revoked, user consent, project key created (parent + 3),
+    # project consent, two owner transfers.
+    assert len(_rows(app)) == 14
     with app.app_context():
         erased = db.session.get(Entity, second_user["id"])
         traces = (erased.name, erased.email, second_user["uuid"], own)
@@ -746,17 +821,19 @@ def test_erasing_a_user_removes_their_key_and_consent_rows_and_ghosts_their_proj
     assert result.exit_code == 0, result.output
     with app.app_context():
         ghost_id = db.session.execute(select(Entity.id).where(Entity.entity_type == "ghost")).scalar_one()
-        rows = audit_rows()
+        actions = audit_tree()
         assert_audit_free_of(*traces)
-    consent_msg = rows[1][4]
-    assert consent_msg.startswith("model test-model consented_at: — → ") and consent_msg.endswith(" (web)")
-    assert rows == [
-        ("key", ghost_id, "key", pkey, f"created normal key for [project:{puuid}], never expires"),
-        ("project", ghost_id, "project", puuid, consent_msg),
-        ("project", admin_user["id"], "project", puuid, f"owner: [user:{admin_user['uuid']}] → [user:erased]"),
-        ("project", admin_user["id"], "project", puuid, f"owner: [user:erased] → [user:{admin_user['uuid']}]"),
-        ("user", None, "user", None, "a user was erased"),
+        assert_no_childless_parents()
+    consent_row = actions[1][0]
+    assert consent_row[:5] == (ghost_id, "project", puuid, "consented_at", None)
+    assert actions == [
+        _created_key(ghost_id, pkey, f"[project:{puuid}]"),
+        (consent_row, []),
+        ((admin_user["id"], "project", puuid, "owner", f"[user:{admin_user['uuid']}]", "[user:erased]", None), []),
+        ((admin_user["id"], "project", puuid, "owner", "[user:erased]", f"[user:{admin_user['uuid']}]", None), []),
+        ((None, "user", None, "erased", None, None, None), []),
     ]
+    assert consent_row[6] == "test-model, web"
 
 
 # ---------------------------------------------------------------------------
@@ -791,18 +868,20 @@ def test_concurrent_api_acks_record_a_new_requirement_once(app, client, test_use
     """Two acknowledgements of a newly added early access both succeed; one row, no overwrite."""
     token = _api_key(app, test_user["id"], test_user["id"])
     _needs_ack(app, test_model["id"])
-    assert _ack(client, token).status_code == HTTPStatus.OK
+    resp = _ack(client, token)
+    assert resp.status_code == HTTPStatus.OK
     _needs_ack(app, test_model["id"], early_access=True)
     other = app.test_client()
     responses = []
     _after_first_call(monkeypatch, consent_service, "utcnow", lambda: responses.append(_ack(other, token)))
 
-    assert _ack(client, token).status_code == HTTPStatus.OK
+    resp = _ack(client, token)
+    assert resp.status_code == HTTPStatus.OK
 
     assert [r.status_code for r in responses] == [HTTPStatus.OK]
     _, early = _consent(app, test_user["id"], test_model["id"])
-    assert [r[4] for r in _rows(app)][1:] == [
-        f"model test-model early_access_at: — → {early:%Y-%m-%dT%H:%M:%SZ} (api)",
+    assert _actions(app)[1:] == [
+        ((test_user["id"], "user", test_user["uuid"], "early_access_at", None, _ts(early), "test-model, api"), []),
     ]
 
 
@@ -819,8 +898,8 @@ def test_concurrent_web_user_consents_record_once(app, auth_client, test_user, t
     assert resp.status_code == HTTPStatus.OK
 
     _, early = _consent(app, test_user["id"], test_model["id"])
-    assert [r[4] for r in _rows(app)][1:] == [
-        f"model test-model early_access_at: — → {early:%Y-%m-%dT%H:%M:%SZ} (web)",
+    assert _actions(app)[1:] == [
+        ((test_user["id"], "user", test_user["uuid"], "early_access_at", None, _ts(early), "test-model, web"), []),
     ]
 
 
@@ -836,11 +915,11 @@ def test_concurrent_project_consents_keep_the_first_manager(app, auth_client, te
     assert resp.status_code == HTTPStatus.OK
 
     consented, early = _consent(app, project["id"], test_model["id"])
-    assert _rows(app) == [
-        ("project", second_user["id"], "project", project["uuid"],
-         f"model test-model consented_at: — → {consented:%Y-%m-%dT%H:%M:%SZ}; "
-         f"early_access_at: — → {early:%Y-%m-%dT%H:%M:%SZ} (web)"),
-    ]
+    row = (second_user["id"], "project", project["uuid"])
+    assert _actions(app) == [((*row, "consent", None, None, "test-model, web"), [
+        (*row, "consented_at", None, _ts(consented), None),
+        (*row, "early_access_at", None, _ts(early), None),
+    ])]
 
 
 def test_overlapping_profile_revokes_record_once_and_keep_the_first(app, auth_client, test_user, monkeypatch):
@@ -855,7 +934,7 @@ def test_overlapping_profile_revokes_record_once_and_keep_the_first(app, auth_cl
 
     assert [r.status_code for r in responses] == [HTTPStatus.NO_CONTENT]
     key = _key(app, kid)
-    assert [r[4] for r in _rows(app)][1:] == [f"revoked_at: — → {key.revoked_at:%Y-%m-%dT%H:%M:%SZ}"]
+    assert _actions(app)[1:] == [((test_user["id"], "key", kid, "revoked_at", None, _ts(key.revoked_at), None), [])]
 
 
 def test_overlapping_project_revokes_record_once_and_keep_the_first_revoker(app, client, auth_client, test_user,
@@ -868,13 +947,12 @@ def test_overlapping_project_revokes_record_once_and_keep_the_first_revoker(app,
     owner = _client_as(app, test_user["id"])
     _after_first_call(monkeypatch, profile_routes, "utcnow", lambda: owner.post(f"{base}/{kid}/revoke"))
 
-    assert member.post(f"{base}/{kid}/revoke").status_code == HTTPStatus.NO_CONTENT
+    resp = member.post(f"{base}/{kid}/revoke")
+    assert resp.status_code == HTTPStatus.NO_CONTENT
 
     key = _key(app, kid)
     assert key.revoked_by_entity_id == test_user["id"]
-    assert _rows(app)[1:] == [
-        ("key", test_user["id"], "key", kid, f"revoked_at: — → {key.revoked_at:%Y-%m-%dT%H:%M:%SZ}"),
-    ]
+    assert _actions(app)[1:] == [((test_user["id"], "key", kid, "revoked_at", None, _ts(key.revoked_at), None), [])]
 
 
 def test_an_oauth_duplicate_revoked_concurrently_keeps_its_revoker(app, auth_client, test_user, second_user,
@@ -907,7 +985,7 @@ def test_an_oauth_duplicate_revoked_concurrently_keeps_its_revoker(app, auth_cli
 
     key = _key(app, older_id)
     assert (key.revoked_at, key.revoked_by_entity_id) == (revoked_at, second_user["id"])
-    assert [r[3] for r in _rows(app)].count(older_id) == 0
+    assert [r[2] for r in _rows(app)].count(older_id) == 0
 
 
 def test_concurrent_ttl_resets_record_one_expiry_removal(app, auth_client, test_user, monkeypatch):
@@ -923,7 +1001,7 @@ def test_concurrent_ttl_resets_record_one_expiry_removal(app, auth_client, test_
 
     assert [r.status_code for r in responses] == [HTTPStatus.OK]
     assert _key(app, kid).expires_at is None
-    assert [r[4] for r in _rows(app)][1:] == [f"expires_at: {created:%Y-%m-%dT%H:%M:%SZ} → —"]
+    assert _actions(app)[1:] == [((test_user["id"], "key", kid, "expires_at", _ts(created), None, None), [])]
 
 
 def test_a_ttl_change_that_lands_first_is_the_old_value_of_the_next(app, auth_client, test_user, monkeypatch):
@@ -935,11 +1013,11 @@ def test_a_ttl_change_that_lands_first_is_the_old_value_of_the_next(app, auth_cl
     resp = auth_client.post(f"/profile/keys/{kid}/ttl", json={"ttl": 3600})
     assert resp.status_code == HTTPStatus.OK
 
-    rows = [r[4] for r in _rows(app)][1:]
-    assert len(rows) == 2
-    middle = rows[0].split(" → ")[1]
-    assert rows[0].startswith("expires_at: — → ")
-    assert rows[1] == f"expires_at: {middle} → {_key(app, kid).expires_at:%Y-%m-%dT%H:%M:%SZ}"
+    changes = [(row[3], row[4], row[5]) for row, _ in _actions(app)[1:]]
+    assert len(changes) == 2
+    middle = changes[0][2]
+    assert middle is not None
+    assert changes == [("expires_at", None, middle), ("expires_at", middle, _ts(_key(app, kid).expires_at))]
 
 
 def test_a_ttl_change_that_loses_to_a_concurrent_revoke_writes_nothing(app, auth_client, test_user, monkeypatch):
@@ -951,5 +1029,5 @@ def test_a_ttl_change_that_loses_to_a_concurrent_revoke_writes_nothing(app, auth
     resp = auth_client.post(f"/profile/keys/{kid}/ttl", json={"ttl": 3600})
     assert resp.status_code == HTTPStatus.CONFLICT
 
-    assert [r[4].split(":")[0] for r in _rows(app)] == ["created normal key for [user", "revoked_at"]
+    assert [row[3] for row, _ in _actions(app)] == ["created", "revoked_at"]
     assert _key(app, kid).expires_at is None

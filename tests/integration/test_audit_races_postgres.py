@@ -23,7 +23,7 @@ from lumen.models.entity import Entity
 from lumen.models.entity_manager import EntityManager
 from lumen.services.crypto import hash_api_key
 from lumen.timeutils import utcnow
-from tests.conftest import entity_uuid
+from tests.conftest import assert_no_childless_parents, entity_uuid
 
 from .conftest import pg_app as make_pg_app
 
@@ -76,12 +76,18 @@ def _admin(app):
         return admin.id
 
 
-def _project_messages(app, project_uuid):
+def _changes(app, target, ref):
+    """``(key, old_value, new_value)`` of every row about one object, oldest first."""
     with app.app_context():
-        return db.session.execute(
-            select(AuditLog.message).where(AuditLog.target_type == "project", AuditLog.target_ref == project_uuid)
-            .order_by(AuditLog.id)
-        ).scalars().all()
+        assert_no_childless_parents()
+        return [tuple(row) for row in db.session.execute(
+            select(AuditLog.key, AuditLog.old_value, AuditLog.new_value)
+            .where(AuditLog.target == target, AuditLog.target_ref == ref).order_by(AuditLog.id)
+        )]
+
+
+def _project_changes(app, project_uuid):
+    return _changes(app, "project", project_uuid)
 
 
 def _run_together(requests):
@@ -145,12 +151,8 @@ def test_two_concurrent_toggles_record_opposite_transitions(pg_app, monkeypatch)
 
     assert sorted(r.status_code for r in responses) == [HTTPStatus.OK, HTTPStatus.OK]
     assert sorted(r.get_json()["active"] for r in responses) == [False, True]
+    assert _project_changes(pg_app, project_uuid) == [("active", "on", "off"), ("active", "off", "on")]
     with pg_app.app_context():
-        messages = db.session.execute(
-            select(AuditLog.message).where(AuditLog.target_type == "project", AuditLog.target_ref == project_uuid)
-            .order_by(AuditLog.id)
-        ).scalars().all()
-        assert messages == ["active: on → off", "active: off → on"]
         assert db.session.get(Entity, project_id).active is True
 
 
@@ -166,7 +168,7 @@ def test_two_concurrent_deactivations_record_one_transition(pg_app, monkeypatch)
 
     assert [r.status_code for r in responses] == [HTTPStatus.OK, HTTPStatus.OK]
     assert [r.get_json()["active"] for r in responses] == [False, False]
-    assert _project_messages(pg_app, project_uuid) == ["active: on → off"]
+    assert _project_changes(pg_app, project_uuid) == [("active", "on", "off")]
     with pg_app.app_context():
         assert db.session.get(Entity, project_id).active is False
 
@@ -182,7 +184,7 @@ def test_two_concurrent_renames_to_the_same_name_record_one_change(pg_app, monke
     ])
 
     assert [r.status_code for r in responses] == [HTTPStatus.OK, HTTPStatus.OK]
-    assert _project_messages(pg_app, project_uuid) == ["name: (changed)"]
+    assert _project_changes(pg_app, project_uuid) == [("name", None, "(changed)")]
     with pg_app.app_context():
         assert db.session.get(Entity, project_id).name == new_name
 
@@ -196,8 +198,10 @@ def test_two_concurrent_deletes_record_one_deletion(pg_app, monkeypatch):
     responses = _run_together([lambda c=c: c.delete(f"/projects/{project_uuid}") for c in clients])
 
     assert [r.status_code for r in responses] == [HTTPStatus.NO_CONTENT, HTTPStatus.NO_CONTENT]
-    assert _project_messages(pg_app, project_uuid) == [
-        f"deleted (owner [user:{entity_uuid(pg_app, owner_id)}])"
+    assert _project_changes(pg_app, project_uuid) == [
+        ("deleted", None, None),
+        ("active", "on", None),
+        ("owner", f"[user:{entity_uuid(pg_app, owner_id)}]", None),
     ]
     with pg_app.app_context():
         assert db.session.get(Entity, project_id).active is False
@@ -241,14 +245,16 @@ def test_oauth_overwrite_records_an_expiry_set_while_it_was_minting(pg_app, monk
     assert [r.status_code for r in edit] == [HTTPStatus.OK]
     with pg_app.app_context():
         assert db.session.get(APIKey, key_id).expires_at is None
-        messages = db.session.execute(
-            select(AuditLog.message).where(AuditLog.target_type == "key", AuditLog.target_ref == key_uuid)
-            .order_by(AuditLog.id)
+        notes = db.session.execute(
+            select(AuditLog.note).where(AuditLog.target == "key", AuditLog.target_ref == key_uuid).order_by(AuditLog.id)
         ).scalars().all()
-    assert len(messages) == 2
-    edited = messages[0].removeprefix("expires_at: — → ")
-    assert edited != messages[0], messages
-    assert messages[1] == f"rotated via OAuth; expires_at: {edited} → —"
+    changes = _changes(pg_app, "key", key_uuid)
+    assert len(changes) == 3, changes
+    edited = changes[0][2]
+    assert edited is not None
+    # The edit, then the mint: a "rotated" parent whose child removes the expiry the edit set.
+    assert changes == [("expires_at", None, edited), ("rotated", None, None), ("expires_at", edited, None)]
+    assert notes == [None, "via OAuth", None]
 
 
 def test_delete_names_the_owner_a_concurrent_transfer_installed(pg_app, monkeypatch):
@@ -290,9 +296,11 @@ def test_delete_names_the_owner_a_concurrent_transfer_installed(pg_app, monkeypa
 
     assert [r.status_code for r in deletion] == [HTTPStatus.NO_CONTENT]
     owner_ref, manager_ref = entity_uuid(pg_app, owner_id), manager_uuid
-    assert _project_messages(pg_app, project_uuid) == [
-        f"owner: [user:{owner_ref}] → [user:{manager_ref}]",
-        f"deleted (owner [user:{manager_ref}])",
+    assert _project_changes(pg_app, project_uuid) == [
+        ("owner", f"[user:{owner_ref}]", f"[user:{manager_ref}]"),
+        ("deleted", None, None),
+        ("active", "on", None),
+        ("owner", f"[user:{manager_ref}]", None),
     ]
     with pg_app.app_context():
         project = db.session.get(Entity, project_id)

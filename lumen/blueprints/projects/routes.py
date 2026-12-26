@@ -33,13 +33,12 @@ from lumen.models.entity_stat import EntityStat
 from lumen.models.lookups import entity_by_uuid_or_404, key_by_uuid_or_404
 from lumen.models.model_config import ModelConfig
 from lumen.services.audit import (
-    format_changes,
-    join_changes,
-    key_created_message,
     project_ref,
     record_audit,
+    record_changes,
+    record_consent,
+    record_key_created,
     text_change,
-    user_ref,
 )
 from lumen.services.consent import fill_consent
 from lumen.services.key_expiry import key_ttl_choices
@@ -121,9 +120,9 @@ def _project_or_404(sid: UUID) -> Entity:
     return entity_by_uuid_or_404(sid, "project")
 
 
-def _role_change(project: Entity, old: str | None, new: str | None) -> str:
-    """``[project:P] role: old → new`` for a member's audit row; None is no membership."""
-    return f"{project_ref(project)} {format_changes({'role': (old, new)})}"
+def _record_role_change(member: Entity, project: Entity, old: str | None, new: str | None) -> None:
+    """Record ``user / U / role / old / new / [project:P]``; None is no membership."""
+    record_audit(member, "role", old, new, note=project_ref(project))
 
 
 def _member_user_id(uid: UUID) -> int | None:
@@ -415,22 +414,22 @@ def update_project(sid):
     # Each field is written only where the row does not hold the new value yet,
     # and recorded only when that write happened: of two concurrent identical
     # edits, the one that finds the row already changed records nothing.
-    changes = []
+    changes = {}
     if name is not None and db.session.execute(
         update(Entity).where(Entity.id == sid, Entity.name != name)
         .values(name=name, initials=name[:2].upper())
     ).rowcount:
         # The name is free text, recorded only as a change marker (see text_change);
         # a project always has one, so a rename is always "(changed)".
-        changes.append("name: (changed)")
+        changes["name"] = (None, "(changed)")
     if "active" in data:
         active = bool(data["active"])
         if db.session.execute(
             update(Entity).where(Entity.id == sid, Entity.active != active).values(active=active)
         ).rowcount:
-            changes.append(format_changes({"active": (not active, active)}))
-    if changes:
-        record_audit("project", join_changes(*changes), target=project)
+            changes["active"] = (not active, active)
+    # One changed field is one row, both are an "updated" parent with two children.
+    record_changes(project, changes)
     db.session.commit()
     return jsonify({"ok": True, "name": project.name, "active": project.active})
 
@@ -447,7 +446,7 @@ def toggle_project(sid):
     active = db.session.execute(
         update(Entity).where(Entity.id == sid).values(active=~Entity.active).returning(Entity.active)
     ).scalar_one()
-    record_audit("project", format_changes({"active": (not active, active)}), target=project)
+    record_audit(project, "active", not active, active)
     db.session.commit()
     return jsonify({"active": active})
 
@@ -493,10 +492,11 @@ def create_project():
         user_entity_id=owner_user.id,
         project_entity_id=project.id,
     ))
-    record_audit("project", "created: " + join_changes(
-        text_change("name", None, project.name),
-        format_changes({"active": (None, project.active), "owner": (None, owner_user)}),
-    ), target=project)
+    record_changes(project, {
+        "name": text_change(None, project.name),
+        "active": (None, project.active),
+        "owner": (None, owner_user),
+    }, action="created")
 
     db.session.commit()
 
@@ -516,8 +516,11 @@ def delete_project(sid):
         .returning(Entity.owner_entity_id)
     ).scalar_one_or_none()
     if owner_id is not None:
-        owner = db.session.get(Entity, owner_id)
-        record_audit("project", f"deleted (owner {user_ref(owner)})", target=project)
+        # A "deleted" parent with the last values as children.
+        record_changes(project, {
+            "active": (True, None),
+            "owner": (db.session.get(Entity, owner_id), None),
+        }, action="deleted")
     db.session.commit()
     return "", HTTPStatus.NO_CONTENT
 
@@ -586,7 +589,7 @@ def add_project_member(sid):
 
     new_assoc = EntityManager(user_entity_id=user.id, project_entity_id=sid, role=role)
     db.session.add(new_assoc)
-    record_audit("project", _role_change(project, None, role), target=user)
+    _record_role_change(user, project, None, role)
     db.session.commit()
 
     return jsonify(
@@ -626,7 +629,7 @@ def remove_project_member(sid, uid):
         db.session.rollback()
         return jsonify({"error": "Only the owner can remove managers"}), HTTPStatus.FORBIDDEN
 
-    record_audit("project", _role_change(project, target_assoc.role, None), target=db.session.get(Entity, uid))
+    _record_role_change(db.session.get(Entity, uid), project, target_assoc.role, None)
     db.session.delete(target_assoc)
     try:
         db.session.commit()
@@ -689,7 +692,7 @@ def update_project_member(sid, uid):
             }), HTTPStatus.CONFLICT
 
     if target_assoc.role != role:
-        record_audit("project", _role_change(project, target_assoc.role, role), target=db.session.get(Entity, uid))
+        _record_role_change(db.session.get(Entity, uid), project, target_assoc.role, role)
     target_assoc.role = role
     db.session.commit()
     return jsonify({"user_id": str(member_uuid), "role": role}), HTTPStatus.OK
@@ -747,8 +750,7 @@ def transfer_ownership(sid):
     if moved != 1:
         db.session.rollback()
         return jsonify({"error": "Ownership changed concurrently; reload and try again"}), HTTPStatus.CONFLICT
-    record_audit("project", format_changes({"owner": (db.session.get(Entity, old_owner_id), new_owner)}),
-                 target=project)
+    record_audit(project, "owner", db.session.get(Entity, old_owner_id), new_owner)
     try:
         db.session.commit()
     except IntegrityError:
@@ -815,7 +817,7 @@ def create_project_key(sid):
     )
     db.session.add(api_key)
     db.session.flush()
-    record_audit("key", key_created_message(api_key, project), target=api_key)
+    record_key_created(api_key, project)
     db.session.commit()
 
     return _created_key_response(api_key, key)
@@ -900,8 +902,7 @@ def project_consent(sid, model_name):
 
     # Each missing timestamp is set by one transaction only, so a concurrent repeat records nothing.
     _, changes = fill_consent(sid, config)
-    if changes:
-        record_audit("project", f"model {config.model_name} {format_changes(changes)} (web)", target=project)
+    record_consent(project, config.model_name, changes, "web")
     db.session.commit()
 
     return jsonify({"ok": True}), HTTPStatus.OK

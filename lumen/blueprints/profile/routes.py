@@ -28,7 +28,7 @@ from lumen.models.model_config import ModelConfig
 from lumen.models.model_endpoint import ModelEndpoint
 from lumen.models.model_stat import ModelStat
 from lumen.models.request_log import RequestLog
-from lumen.services.audit import format_changes, key_created_message, record_audit
+from lumen.services.audit import record_audit, record_consent, record_key_created
 from lumen.services.consent import fill_consent
 from lumen.services.crypto import hash_api_key
 from lumen.services.key_expiry import key_expires_at, key_ttl_choices, resolve_key_ttl, revoke_if_expired
@@ -557,7 +557,7 @@ def rotate_key_secret(api_key: APIKey):
     try:
         updated = set_key_secret(api_key.id, key, api_key.key_type)
         if updated:
-            record_audit("key", "rotated", target=api_key)
+            record_audit(api_key, "rotated")
         db.session.commit()
     except IntegrityError:
         # A concurrent create/rotate committed the same secret after the duplicate check.
@@ -612,7 +612,7 @@ def set_key_ttl(api_key: APIKey):
             .where(APIKey.id == api_key.id, APIKey.revoked_at.is_(None), same_expiry)
             .values(expires_at=expires_at)
         ).rowcount:
-            record_audit("key", format_changes({"expires_at": (current.expires_at, expires_at)}), target=api_key)
+            record_audit(api_key, "expires_at", current.expires_at, expires_at)
             break
     db.session.commit()
     if current.revoked_at is not None:
@@ -649,7 +649,7 @@ def create_key():
     )
     db.session.add(api_key)
     db.session.flush()
-    record_audit("key", key_created_message(api_key, g.entity), target=api_key)
+    record_key_created(api_key, g.entity)
     db.session.commit()
 
     return _created_key_response(api_key, key)
@@ -714,7 +714,7 @@ def revoke_key_once(api_key: APIKey, revoked_by_id: int) -> bool:
         .values(revoked_at=now, revoked_by_entity_id=revoked_by_id)
     ).rowcount
     if revoked:
-        record_audit("key", format_changes({"revoked_at": (None, now)}), target=api_key)
+        record_audit(api_key, "revoked_at", None, now)
     return bool(revoked)
 
 
@@ -782,8 +782,7 @@ def user_consent(model_name):
 
     # Each missing timestamp is set by one transaction only, so a concurrent repeat records nothing.
     _, changes = fill_consent(entity_id, config)
-    if changes:
-        record_audit("user", f"model {config.model_name} {format_changes(changes)} (web)", target=g.entity)
+    record_consent(g.entity, config.model_name, changes, "web")
     db.session.commit()
 
     return jsonify({"ok": True}), HTTPStatus.OK

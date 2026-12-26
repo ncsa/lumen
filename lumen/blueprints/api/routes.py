@@ -31,7 +31,7 @@ from lumen.models.entity_model_consent import EntityModelConsent
 from lumen.models.model_config import accepts_audio_input, is_embedding_model
 from lumen.services import model_cache, request_rates
 from lumen.services.api_auth import KeyRejected, resolve_api_key
-from lumen.services.audit import format_changes, record_audit
+from lumen.services.audit import record_consent
 from lumen.services.consent import fill_consent
 from lumen.services.cost import calculate_audio_cost, calculate_cost, usage_tokens
 from lumen.services.crypto import cache_salt_for_entity
@@ -642,7 +642,7 @@ def acknowledge_model(model_id):
     # repeat or a concurrent call that loses the race reports, and records, nothing.
     row, changes = fill_consent(entity_id, config)
     if changes:
-        _audit_consent(config, format_changes(changes))
+        _audit_consent(config, changes)
     db.session.commit()
 
     tags, acknowledged_at, notice = _ack_fields(config, row)
@@ -666,8 +666,7 @@ def _audit_consent(config, changes):
     """
     entity = g.entity
     actor = entity if entity.entity_type != "project" else db.session.get(Entity, g.api_key.created_by_entity_id)
-    record_audit("project" if entity.entity_type == "project" else "user",
-                 f"model {config.model_name} {changes} (api)", actor=actor, target=entity)
+    record_consent(entity, config.model_name, changes, "api", actor=actor)
 
 
 def _snapshot_unavailable():

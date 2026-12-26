@@ -1142,8 +1142,10 @@ def _delete_entity_enforcing_fks(app, entity_id):
             conn.exec_driver_sql("PRAGMA foreign_keys=ON")
             assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
             # The audit actor FK is ON DELETE RESTRICT (only erase-entity may remove a user
-            # who acted), so drop the rows the setup wrote before the raw delete.
-            conn.execute(delete(AuditLog).where(AuditLog.actor_entity_id == entity_id))
+            # who acted), so drop the rows the setup wrote before the raw delete: children
+            # first, because part_of is RESTRICT too.
+            for rows in (AuditLog.part_of.is_not(None), AuditLog.part_of.is_(None)):
+                conn.execute(delete(AuditLog).where(AuditLog.actor_entity_id == entity_id, rows))
             conn.execute(delete(Entity).where(Entity.id == entity_id))
             conn.commit()
         finally:

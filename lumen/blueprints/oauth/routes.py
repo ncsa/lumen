@@ -35,7 +35,7 @@ from lumen.models.entity import Entity
 from lumen.models.entity_manager import EntityManager, get_project_role
 from lumen.models.entity_model_consent import EntityModelConsent
 from lumen.models.model_config import ModelConfig
-from lumen.services.audit import format_changes, join_changes, key_created_message, record_audit
+from lumen.services.audit import record_audit, record_changes, record_key_created
 from lumen.services.key_expiry import key_expires_at, key_ttl_choices, resolve_key_ttl
 from lumen.services.llm import _consent_satisfied, bulk_model_access_statuses, model_notices
 from lumen.timeutils import utcnow
@@ -731,9 +731,10 @@ def _mint(req: AuthRequest, polled_at=None):
     ) if target is not None else None
     if target is not None and set_key_secret(target.id, key, expires_at=expires_at, **provenance):
         req.api_key_id = target.id
-        record_audit("key", join_changes("rotated via OAuth", format_changes({
-            "expires_at": (old_expires_at, expires_at),
-        })), actor=approver, target=target)
+        # A "rotated" parent with the expiry change as its child, or one "rotated" row.
+        if not record_changes(target, {"expires_at": (old_expires_at, expires_at)}, action="rotated",
+                              note="via OAuth", actor=approver):
+            record_audit(target, "rotated", note="via OAuth", actor=approver)
     else:
         api_key = APIKey(
             entity_id=key_entity_id,
@@ -747,8 +748,7 @@ def _mint(req: AuthRequest, polled_at=None):
         db.session.add(api_key)
         db.session.flush()
         req.api_key_id = api_key.id
-        record_audit("key", key_created_message(api_key, project or approver, " via OAuth"),
-                     actor=approver, target=api_key)
+        record_key_created(api_key, project or approver, note="via OAuth", actor=approver)
     # Manual duplicates with the same name are revoked, leaving one active key.
     for stale in duplicates:
         # Guarded on revoked_at: a key revoked concurrently keeps its revoker, time and audit row.
@@ -757,7 +757,7 @@ def _mint(req: AuthRequest, polled_at=None):
             update(APIKey).where(APIKey.id == stale.id, APIKey.revoked_at.is_(None))
             .values(revoked_at=now, revoked_by_entity_id=req.entity_id)
         ).rowcount:
-            record_audit("key", format_changes({"revoked_at": (None, now)}), actor=approver, target=stale)
+            record_audit(stale, "revoked_at", None, now, note="via OAuth", actor=approver)
     approver_email = approver.email if approver is not None else None
     db.session.commit()
     # approved_by tells the CLI whose account approved, closing the "someone
