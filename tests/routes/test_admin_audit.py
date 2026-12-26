@@ -8,24 +8,25 @@ import pytest
 from lumen.commands import erase_entity_cmd
 from lumen.extensions import db
 from lumen.models.api_key import APIKey
-from lumen.models.audit_log import AuditLog
 from lumen.models.entity import Entity
 from lumen.models.group import Group
-from lumen.services.audit import ERASED_USER_TOKEN, group_ref, project_ref, user_ref
+from lumen.services.audit import ERASED_USER_TOKEN, group_ref, project_ref, record_audit, user_ref
 from lumen.services.erasure import get_or_create_ghost
 from tests.conftest import make_project
 
 T0 = datetime(2026, 12, 1, 12, 0, 0)
 
 
-def _row(n, category, message, actor=None, target_type=None, target_ref=None):
-    db.session.add(AuditLog(created_at=T0 + timedelta(days=n), category=category, message=message,
-                            actor_entity_id=actor, target_type=target_type, target_ref=target_ref))
+def _action(n, target, key=None, old=None, new=None, note=None, actor=None, children=()):
+    """One action at T0 + n days: a single row, or a parent with ``children`` as (target, key, old, new, note)."""
+    parent = record_audit(target, key, old, new, note=note, actor=actor, created_at=T0 + timedelta(days=n))
+    for child in children:
+        record_audit(*child[:4], note=child[4] if len(child) > 4 else None, part_of=parent)
 
 
 @pytest.fixture
 def log(app, admin_user, test_user, test_model):
-    """One row per kind of actor and target, a day apart (row n at T0 + n days)."""
+    """One action per kind of actor and target, a day apart (action n at T0 + n days)."""
     with app.app_context():
         admin = db.session.get(Entity, admin_user["id"])
         user = db.session.get(Entity, test_user["id"])
@@ -35,25 +36,35 @@ def log(app, admin_user, test_user, test_model):
         db.session.add_all([group, key])
         db.session.flush()
         ghost = get_or_create_ghost()
-        model = test_model["model_name"]
+        model = ("model", test_model["model_name"])
         unknown_user = str(uuid.uuid4())
-        _row(0, "model", "access: public → restricted", admin.id, "model", model)
-        _row(1, "model", "input_cost: 1 → 2", user.id, "model", model)
-        _row(2, "user", "active: on → off", admin.id, "user", str(user.uuid))
-        _row(3, "user", "model test-model consented_at: — → 2026-12-04 (web)", user.id, "user", str(user.uuid))
-        _row(4, "config", "rate_limiting.chat: 60/minute → 120/minute", None, "config", "rate_limiting")
-        _row(5, "group", f"owner: {user_ref(admin)} → {user_ref(user)}", admin.id, "group", str(group.uuid))
-        _row(6, "project", f"{project_ref(project)} name: a → Audit Project", admin.id, "project", str(project.uuid))
-        _row(7, "key", "created normal key", user.id, "key", str(key.uuid))
-        _row(8, "group", f"owner: {ERASED_USER_TOKEN} → {user_ref(admin)}", ghost.id, "group", str(group.uuid))
-        _row(9, "user", "a user was erased", None, "user", None)
-        _row(10, "group", f"added to {group_ref(group)}", admin.id, "user", unknown_user)
-        _row(11, "project", "deleted (name gone)", admin.id, "project", str(uuid.uuid4()))
-        _row(12, "group", f"owner: [user:{unknown_user}] → —", admin.id, "group", str(group.uuid))
+        _action(0, model, "access", "public", "restricted", actor=admin)
+        _action(1, model, "input_cost_per_million", "1", "2", actor=user)
+        _action(2, user, "active", True, False, actor=admin)
+        _action(3, user, "consent", actor=user, children=[
+            (user, "consented_at", None, "2026-12-04", "test-model, web"),
+            (user, "early_access_at", None, "2026-12-04", "test-model, web"),
+        ])
+        _action(4, "config", "config.yaml reload", note="reload", children=[
+            (("config", "rate_limiting"), "rate_limiting.chat", "60/minute", "120/minute"),
+            (model, "input_cost_per_million", "2", "3"),
+        ])
+        _action(5, group, "owner", user_ref(admin), user_ref(user), actor=admin)
+        _action(6, project, "name", "a", "Audit Project", actor=admin)
+        _action(7, key, "created", note="via OAuth", actor=user, children=[
+            (key, "owner", None, user_ref(user)),
+            (key, "key_type", None, "normal"),
+        ])
+        _action(8, group, "owner", ERASED_USER_TOKEN, user_ref(admin), actor=ghost)
+        _action(9, "user", "erased")
+        _action(10, ("user", unknown_user), "group", None, group_ref(group), actor=admin)
+        _action(11, ("project", str(uuid.uuid4())), "deleted", actor=admin)
+        _action(12, group, "owner", f"[user:{unknown_user}]", None, actor=admin)
         db.session.commit()
         return {
             "admin": str(admin.uuid), "user": str(user.uuid), "project": str(project.uuid),
-            "group": str(group.uuid), "key": str(key.uuid), "model": model, "unknown_user": unknown_user,
+            "group": str(group.uuid), "key": str(key.uuid), "model": test_model["model_name"],
+            "unknown_user": unknown_user,
         }
 
 
@@ -64,8 +75,12 @@ def _get(client, **params):
 
 
 def _days(data):
-    """The row numbers of the entries, in the order returned."""
-    return [(datetime.fromisoformat(e["time"].rstrip("Z")) - T0).days for e in data["entries"]]
+    """The action numbers of the actions, in the order returned."""
+    return [(datetime.fromisoformat(a["time"].rstrip("Z")) - T0).days for a in data["actions"]]
+
+
+def _by_day(data):
+    return dict(zip(_days(data), data["actions"]))
 
 
 # --------------------------------------------------------------------------- #
@@ -77,34 +92,60 @@ def test_non_admins_are_refused(auth_client, url):
     assert auth_client.get(url).status_code == HTTPStatus.FORBIDDEN
 
 
-def test_page_renders_filters_and_model_names(admin_client, test_model):
+def test_page_renders_targets_model_names_and_keys(admin_client, log):
     resp = admin_client.get("/admin/audit")
     assert resp.status_code == HTTPStatus.OK
     html = resp.data.decode()
     assert '<option value="test-model">test-model</option>' in html
-    assert '<option value="chat">chat</option>' in html
-    assert '<option value="config">config</option>' in html
+    for target in ("user", "project", "group", "key", "model", "config"):
+        assert f'<option value="{target}">{target}</option>' in html
+    # The keys present in the log are offered for the key filter.
+    for key in ("access", "consented_at", "rate_limiting.chat", "config.yaml reload"):
+        assert f'<option value="{key}"></option>' in html
 
 
 def test_nav_links_to_the_audit_log(admin_client):
     assert 'href="/admin/audit">Audit log</a>' in admin_client.get("/admin/users").data.decode()
 
 
-def test_user_profile_links_to_the_log_as_actor_and_as_target(admin_client, test_user):
+def test_user_profile_links_to_the_log_as_actor_and_as_id(admin_client, test_user):
     html = admin_client.get(f"/admin/users/{test_user['uuid']}/profile").data.decode()
     assert f'href="/admin/audit?actor={test_user["uuid"]}"' in html
-    assert f'href="/admin/audit?target_type=user&amp;target={test_user["uuid"]}"' in html
+    assert f'href="/admin/audit?target=user&amp;id={test_user["uuid"]}"' in html
 
 
 # --------------------------------------------------------------------------- #
-# Order and paging                                                             #
+# Actions, order and paging                                                    #
 # --------------------------------------------------------------------------- #
 
-def test_newest_first_by_default_and_order_flips(admin_client, log):
+def test_newest_action_first_by_default_and_order_flips(admin_client, log):
     data = _get(admin_client)
-    assert data["order"] == "desc"
+    assert data["order"] == "desc" and data["total"] == 13 and data["filtered"] is False
     assert _days(data) == list(range(12, -1, -1))
     assert _days(_get(admin_client, order="asc")) == list(range(13))
+
+
+def test_an_action_carries_its_children_oldest_first(admin_client, log):
+    reload = _by_day(_get(admin_client))[4]
+    assert (reload["target"], reload["id"], reload["key"], reload["note"]) == (
+        "config", None, "config.yaml reload", "reload")
+    assert [(c["target"], c["id"], c["key"], c["old_value"], c["new_value"]) for c in reload["children"]] == [
+        ("config", "rate_limiting", "rate_limiting.chat", "60/minute", "120/minute"),
+        ("model", log["model"], "input_cost_per_million", "2", "3"),
+    ]
+    # Children share the action's time and actor; unfiltered nothing is marked.
+    assert {c["time"] for c in reload["children"]} == {reload["time"]}
+    assert all(c["actor"] is None and c["match"] is False for c in reload["children"])
+    single = _by_day(_get(admin_client))[2]
+    assert single["children"] == [] and (single["key"], single["old_value"], single["new_value"]) == (
+        "active", "on", "off")
+
+
+def test_no_integer_ids_are_sent(admin_client, log):
+    action = _by_day(_get(admin_client))[7]
+    assert set(action) == {"time", "actor", "target", "id", "ref", "key", "old_value", "new_value", "note",
+                           "match", "children"}
+    assert action["id"] == log["key"]
 
 
 @pytest.mark.parametrize("per_page", ["7", "abc", "0"])
@@ -112,25 +153,29 @@ def test_invalid_per_page_falls_back_to_25(admin_client, per_page):
     assert _get(admin_client, per_page=per_page)["per_page"] == 25
 
 
-def test_paging(app, admin_client):
+def test_pages_count_actions_not_rows(app, admin_client):
     with app.app_context():
         for n in range(30):
-            _row(n, "config", f"change {n}", None, "config", "app")
+            _action(n, "config", "config save", children=[
+                (("config", "app"), "app.name", str(n), str(n + 1)),
+                (("config", "app"), "app.title", str(n), str(n + 1)),
+            ])
         db.session.commit()
     data = _get(admin_client, page=2, per_page=25)
     assert data["total"] == 30 and data["page"] == 2
     assert _days(data) == [4, 3, 2, 1, 0]
-    assert len(_get(admin_client, per_page=50)["entries"]) == 30
+    assert all(len(a["children"]) == 2 for a in data["actions"])
+    assert len(_get(admin_client, per_page=50)["actions"]) == 30
 
 
 @pytest.mark.parametrize("page", ["3", "9999999999999999999", str(2 ** 200)])
 def test_a_page_past_the_last_is_empty_without_an_overflow(app, admin_client, page):
     with app.app_context():
         for n in range(30):
-            _row(n, "config", f"change {n}", None, "config", "app")
+            _action(n, ("config", "app"), "app.name", str(n), str(n + 1))
         db.session.commit()
     data = _get(admin_client, page=page, per_page=25)
-    assert data["entries"] == [] and data["refs"] == {}
+    assert data["actions"] == [] and data["refs"] == {}
     assert data["total"] == 30 and data["page"] == int(page)
 
 
@@ -138,51 +183,75 @@ def test_a_page_past_the_last_is_empty_without_an_overflow(app, admin_client, pa
 # Filters                                                                      #
 # --------------------------------------------------------------------------- #
 
-def test_category_and_actor_give_that_users_model_changes(admin_client, log):
-    assert _days(_get(admin_client, category="model", actor=log["user"])) == [1]
-    assert _days(_get(admin_client, category="model")) == [1, 0]
+def test_a_filter_matching_only_a_child_returns_the_whole_action_with_that_child_marked(admin_client, log):
+    data = _get(admin_client, key="rate_limiting.chat")
+    assert data["filtered"] is True and data["total"] == 1
+    action = data["actions"][0]
+    assert action["key"] == "config.yaml reload" and action["match"] is False
+    assert [(c["key"], c["match"]) for c in action["children"]] == [
+        ("rate_limiting.chat", True), ("input_cost_per_million", False)]
+
+
+def test_key_is_an_exact_match(admin_client, log):
+    assert _days(_get(admin_client, key="input_cost_per_million")) == [4, 1]
+    assert _days(_get(admin_client, key="input_cost")) == []
+    assert _days(_get(admin_client, key="created")) == [7]
+
+
+def test_target_alone(admin_client, log):
+    # Action 4 counts as a model action through its model child.
+    assert _days(_get(admin_client, target="model")) == [4, 1, 0]
+    assert _days(_get(admin_client, target="config")) == [4]
+    assert _days(_get(admin_client, target="nonsense")) == []
+
+
+def test_actor_and_target_give_that_users_model_changes(admin_client, log):
+    assert _days(_get(admin_client, target="model", actor=log["user"])) == [1]
     assert _days(_get(admin_client, actor=log["user"])) == [7, 3, 1]
 
 
-def test_target_user_gives_the_rows_done_to_that_user(admin_client, log):
-    data = _get(admin_client, target_type="user", target=log["user"])
+def test_id_user_gives_the_actions_done_to_that_user(admin_client, log):
+    data = _get(admin_client, target="user", id=log["user"])
     assert _days(data) == [3, 2]
-    # Done by the admin, and by the user themselves; not the user's change to a model.
-    assert [e["actor"] for e in data["entries"]] == [f"user:{log['user']}", f"user:{log['admin']}"]
+    # Done by the user themselves, and by the admin.
+    assert [a["actor"] for a in data["actions"]] == [f"user:{log['user']}", f"user:{log['admin']}"]
 
 
-def test_target_model_combined_with_category(admin_client, log):
-    assert _days(_get(admin_client, target_type="model", target=log["model"], category="model")) == [1, 0]
-    assert _days(_get(admin_client, target_type="model", target=log["model"], category="user")) == []
-    assert _days(_get(admin_client, target_type="model")) == [1, 0]
+def test_id_model_project_group_and_key(admin_client, log):
+    assert _days(_get(admin_client, target="model", id=log["model"])) == [4, 1, 0]
+    assert _days(_get(admin_client, target="model", id=log["model"], actor="system")) == [4]
+    assert _days(_get(admin_client, target="project", id=log["project"])) == [6]
+    assert _days(_get(admin_client, target="group", id=log["group"])) == [12, 8, 5]
+    assert _days(_get(admin_client, target="key", id=log["key"].upper())) == [7]
 
 
-def test_target_project_group_and_key(admin_client, log):
-    assert _days(_get(admin_client, target_type="project", target=log["project"])) == [6]
-    assert _days(_get(admin_client, target_type="group", target=log["group"])) == [12, 8, 5]
-    assert _days(_get(admin_client, target_type="key", target=log["key"].upper())) == [7]
-
-
-def test_target_config_is_a_path_prefix(admin_client, log):
-    assert _days(_get(admin_client, target_type="config", target="rate")) == [4]
-    assert _days(_get(admin_client, target_type="config", target="chat")) == []
+def test_id_config_is_a_section_prefix(admin_client, log):
+    assert _days(_get(admin_client, target="config", id="rate")) == [4]
+    assert _days(_get(admin_client, target="config", id="chat")) == []
     # LIKE wildcards are matched literally.
-    assert _days(_get(admin_client, target_type="config", target="%")) == []
+    assert _days(_get(admin_client, target="config", id="%")) == []
 
 
-def test_involves_matches_the_users_token_in_the_message(admin_client, log):
-    assert _days(_get(admin_client, involves=log["user"])) == [5]
+def test_involves_matches_the_users_token_in_old_new_or_note(app, admin_client, log):
+    assert _days(_get(admin_client, involves=log["user"])) == [7, 5]
     assert _days(_get(admin_client, involves=log["admin"])) == [8, 5]
+    with app.app_context():
+        _action(20, ("config", "app"), "app.name", note=f"asked by {log['admin']} [user:{log['admin']}]")
+        db.session.commit()
+    assert _days(_get(admin_client, involves=log["admin"])) == [20, 8, 5]
 
 
 def test_system_actor(admin_client, log):
     data = _get(admin_client, actor="system")
     assert _days(data) == [9, 4]
-    assert all(e["actor"] is None for e in data["entries"])
+    assert all(a["actor"] is None for a in data["actions"])
 
 
-def test_q_is_a_case_insensitive_message_substring(admin_client, log):
-    assert _days(_get(admin_client, q="RATE_limiting.chat")) == [4]
+def test_q_is_a_case_insensitive_substring_of_key_values_and_note(admin_client, log):
+    assert _days(_get(admin_client, q="RATE_limiting.chat")) == [4]  # a child's key
+    assert _days(_get(admin_client, q="120/MINUTE")) == [4]  # a child's new value
+    assert _days(_get(admin_client, q="restricted")) == [0]
+    assert _days(_get(admin_client, q="via oauth")) == [7]  # a note
     assert _days(_get(admin_client, q="100%")) == []
 
 
@@ -190,8 +259,14 @@ def test_dates(admin_client, log):
     assert _days(_get(admin_client, **{"from": "2026-12-03", "to": "2026-12-05"})) == [4, 3, 2]
     # A datetime bound (what the page sends for a local day) is exact; aware times are converted to UTC.
     assert _days(_get(admin_client, **{"from": "2026-12-03T13:00:00Z", "to": "2026-12-05T07:00:00-06:00"})) == [4, 3]
-    combined = _get(admin_client, **{"from": "2026-12-01", "to": "2026-12-08", "actor": log["user"], "q": "key"})
+    combined = _get(admin_client, **{"from": "2026-12-01", "to": "2026-12-09", "actor": log["user"], "q": "normal"})
     assert _days(combined) == [7]
+
+
+def test_filters_combine_with_and(admin_client, log):
+    assert _days(_get(admin_client, target="group", id=log["group"], key="owner", actor=log["admin"],
+                      involves=log["user"])) == [5]
+    assert _days(_get(admin_client, target="group", id=log["group"], key="name")) == []
 
 
 @pytest.mark.parametrize("query", [
@@ -204,7 +279,7 @@ def test_malformed_or_unrepresentable_date_is_a_bad_request(admin_client, query)
 
 
 def test_a_timestamp_bound_is_exact_and_only_a_bare_date_is_a_whole_day(admin_client, log):
-    # Row 2 is at 2026-12-03 12:00; a space-separated timestamp before it excludes it.
+    # Action 2 is at 2026-12-03 12:00; a space-separated timestamp before it excludes it.
     assert _days(_get(admin_client, **{"from": "2026-12-03", "to": "2026-12-03 11:00:00"})) == []
     assert _days(_get(admin_client, **{"from": "2026-12-03", "to": "2026-12-03 12:00:01"})) == [2]
     assert _days(_get(admin_client, **{"from": "2026-12-03", "to": "2026-12-03"})) == [2]
@@ -216,41 +291,41 @@ def test_the_last_representable_day_as_to_means_no_upper_bound(admin_client, log
     assert _get(admin_client, **{"from": "9999-12-31", "to": "9999-12-31"})["total"] == 0
 
 
-@pytest.mark.parametrize("field", ["actor", "target", "involves"])
+@pytest.mark.parametrize("field", ["actor", "id", "involves"])
 @pytest.mark.parametrize("value", ["unknown", "not-a-uuid"])
 def test_unknown_or_malformed_uuid_gives_an_empty_result(admin_client, log, field, value):
     value = str(uuid.uuid4()) if value == "unknown" else value
-    params = {field: value, "target_type": "user"} if field == "target" else {field: value}
+    params = {field: value, "target": "user"} if field == "id" else {field: value}
     data = _get(admin_client, **params)
-    assert data["entries"] == [] and data["total"] == 0
+    assert data["actions"] == [] and data["total"] == 0
 
 
 @pytest.mark.parametrize("params", [
-    {"target_type": "user", "target": "unknown_user"},
-    {"target": "unknown_user"},
-    {"target_type": "nonsense", "target": "unknown_user"},
+    {"target": "user", "id": "unknown_user"},
+    {"id": "unknown_user"},
+    {"target": "nonsense", "id": "unknown_user"},
     {"involves": "unknown_user"},
     {"actor": "unknown_user"},
 ])
 def test_a_stored_uuid_of_no_user_matches_nothing(admin_client, log, params):
-    """Row 10 targets, and row 12 names, a user uuid that resolves to no user (an erased one, say)."""
+    """Action 10 is about, and action 12 names, a user uuid that resolves to no user (an erased one, say)."""
     params = {k: log[v] if v == "unknown_user" else v for k, v in params.items()}
     data = _get(admin_client, **params)
-    assert data["entries"] == [] and data["total"] == 0
-    # Unfiltered, both rows are still listed, showing "Erased user".
-    by_day = dict(zip(_days(_get(admin_client)), _get(admin_client)["entries"]))
-    assert by_day[10]["target"] == f"user:{log['unknown_user']}"
-    assert f"[user:{log['unknown_user']}]" in by_day[12]["message"]
+    assert data["actions"] == [] and data["total"] == 0
+    # Unfiltered, both actions are still listed, showing "Erased user".
+    by_day = _by_day(_get(admin_client))
+    assert by_day[10]["ref"] == f"user:{log['unknown_user']}"
+    assert by_day[12]["old_value"] == f"[user:{log['unknown_user']}]"
 
 
 @pytest.mark.parametrize("target", ["project", "group", "key", "model"])
-def test_a_target_without_its_type_matches_nothing(admin_client, log, target):
-    assert _get(admin_client, target=log[target])["total"] == 0
-    assert _get(admin_client, target_type=target, target=log[target])["total"] > 0
+def test_an_id_without_its_target_matches_nothing(admin_client, log, target):
+    assert _get(admin_client, id=log[target])["total"] == 0
+    assert _get(admin_client, target=target, id=log[target])["total"] > 0
 
 
 def test_a_project_uuid_is_not_a_user(admin_client, log):
-    assert _get(admin_client, target_type="user", target=log["project"])["total"] == 0
+    assert _get(admin_client, target="user", id=log["project"])["total"] == 0
     assert _get(admin_client, involves=log["project"])["total"] == 0
 
 
@@ -258,14 +333,14 @@ def test_ghost_uuid_as_actor_names_nobody(app, admin_client, log):
     """Erased users are never told apart, not even as one shared ghost."""
     with app.app_context():
         ghost_uuid = str(get_or_create_ghost().uuid)
-    assert _get(admin_client, actor=ghost_uuid)["entries"] == []
+    assert _get(admin_client, actor=ghost_uuid)["actions"] == []
 
 
 # --------------------------------------------------------------------------- #
 # refs                                                                         #
 # --------------------------------------------------------------------------- #
 
-def test_refs_resolve_every_kind(admin_client, log, admin_user, test_user):
+def test_refs_resolve_every_kind(admin_client, log):
     data = _get(admin_client)
     refs = data["refs"]
     assert refs[f"user:{log['admin']}"] == {
@@ -280,31 +355,33 @@ def test_refs_resolve_every_kind(admin_client, log, admin_user, test_user):
     assert refs[f"key:{log['key']}"] == {
         "type": "key", "name": "laptop key", "url": f"/admin/users/{log['user']}/profile"}
     assert refs[f"model:{log['model']}"] == {"type": "model", "name": "test-model", "url": "/models/test-model"}
+    # A child's object is resolved too.
     assert refs["config:rate_limiting"] == {"type": "config", "name": "rate_limiting", "url": None}
-    by_day = dict(zip(_days(data), data["entries"]))
-    assert by_day[6]["target"] == f"project:{log['project']}" and by_day[6]["target_ref"] == log["project"]
-    assert by_day[6]["message"] == f"[project:{log['project']}] name: a → Audit Project"
+    by_day = _by_day(data)
+    assert by_day[6]["ref"] == f"project:{log['project']}" and by_day[6]["id"] == log["project"]
+    # Tokens in a child's value are resolved.
+    assert by_day[7]["children"][0]["new_value"] == f"[user:{log['user']}]"
 
 
 def test_erased_users_all_show_as_erased_user_without_a_link(admin_client, log):
     data = _get(admin_client)
     refs = data["refs"]
     erased = {"type": "user", "name": "Erased user", "email": None, "url": None}
-    by_day = dict(zip(_days(data), data["entries"]))
+    by_day = _by_day(data)
     # The ghost actor and the [user:erased] token.
     assert by_day[8]["actor"] == "user:erased"
+    assert by_day[8]["old_value"] == ERASED_USER_TOKEN
     assert refs["user:erased"] == erased
-    # The NULL target of "a user was erased".
-    assert by_day[9]["target"] == "user:erased" and by_day[9]["target_ref"] is None
+    # The erased row names nobody.
+    assert by_day[9]["ref"] == "user:erased" and by_day[9]["id"] is None and by_day[9]["key"] == "erased"
     # A user uuid that does not resolve.
     assert refs[f"user:{log['unknown_user']}"] == erased
     # A project that does not resolve.
-    assert refs[by_day[11]["target"]] == {"type": "project", "name": "deleted project", "url": None}
+    assert refs[by_day[11]["ref"]] == {"type": "project", "name": "deleted project", "url": None}
 
 
 def test_refs_name_the_filtered_users_and_targets(admin_client, log):
-    refs = _get(admin_client, actor=log["admin"], involves=log["user"],
-                target_type="group", target=log["group"])["refs"]
+    refs = _get(admin_client, actor=log["admin"], involves=log["user"], target="group", id=log["group"])["refs"]
     assert refs[f"user:{log['admin']}"]["name"] == "Admin User"
     assert refs[f"user:{log['user']}"]["name"] == "Test User"
     assert refs[f"group:{log['group']}"]["name"] == "audit-group"
@@ -313,10 +390,10 @@ def test_refs_name_the_filtered_users_and_targets(admin_client, log):
 def test_deleted_group_key_and_model(app, admin_client, log):
     with app.app_context():
         for n, kind in enumerate(("group", "key", "model")):
-            _row(20 + n, kind, "gone", None, kind, str(uuid.uuid4()) if kind != "model" else "no-such-model")
+            _action(20 + n, (kind, str(uuid.uuid4()) if kind != "model" else "no-such-model"), "deleted")
         db.session.commit()
     data = _get(admin_client, actor="system")
-    names = {data["refs"][e["target"]]["name"] for e in data["entries"] if e["target"]}
+    names = {data["refs"][a["ref"]]["name"] for a in data["actions"] if a["ref"]}
     assert {"deleted group", "deleted key", "deleted model"} <= names
 
 
@@ -326,7 +403,7 @@ def test_a_ghost_owned_key_has_no_link(app, admin_client):
         key = APIKey(entity_id=ghost.id, name="ghost key", key_hash="g" * 64)
         db.session.add(key)
         db.session.flush()
-        _row(0, "key", "rotated", None, "key", str(key.uuid))
+        _action(0, key, "rotated")
         db.session.commit()
         ref = f"key:{key.uuid}"
     assert _get(admin_client)["refs"][ref] == {"type": "key", "name": "ghost key", "url": None}
@@ -338,14 +415,16 @@ def test_a_project_key_links_to_its_project(app, admin_client, admin_user):
         key = APIKey(entity_id=project.id, name="ci key", key_hash="p" * 64)
         db.session.add(key)
         db.session.flush()
-        _row(0, "key", "created", None, "key", str(key.uuid))
+        _action(0, key, "created", note=project_ref(project))
         db.session.commit()
         ref, url = f"key:{key.uuid}", f"/projects/{project.uuid}"
-    assert _get(admin_client)["refs"][ref]["url"] == url
+    data = _get(admin_client)
+    assert data["refs"][ref]["url"] == url
+    assert data["refs"][f"project:{project.uuid}"]["name"] == "Keyed Project"
 
 
-def test_one_query_per_reference_type(app, admin_client, log):
-    """refs are looked up in batches: a page of 12 rows costs a fixed number of queries."""
+def test_a_fixed_number_of_queries_per_page(app, admin_client, log):
+    """refs are looked up in batches and an action's rows in one query: the cost of a page is fixed."""
     from sqlalchemy import event
     statements = []
     with app.app_context():
@@ -357,11 +436,17 @@ def test_one_query_per_reference_type(app, admin_client, log):
     event.listen(engine, "before_cursor_execute", count)
     try:
         _get(admin_client, per_page=200)
+        unfiltered = list(statements)
+        statements.clear()
+        _get(admin_client, per_page=200, q="e")
     finally:
         event.remove(engine, "before_cursor_execute", count)
-    selects = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
-    # Session user, admin check, count, page, and users / projects / groups / keys / models.
-    assert len([s for s in selects if "audit_logs" not in s]) <= 9, selects
+    for run in (unfiltered, statements):
+        selects = [s for s in run if s.lstrip().upper().startswith("SELECT")]
+        # Count, page of action ids, (matched rows), the actions' rows.
+        assert len([s for s in selects if "audit_logs" in s]) <= 4, selects
+        # Session user, admin check, and users / projects / groups / keys / models.
+        assert len([s for s in selects if "audit_logs" not in s]) <= 9, selects
 
 
 # --------------------------------------------------------------------------- #
@@ -372,30 +457,30 @@ def test_after_erasure_the_user_is_gone_from_the_page(app, admin_client, admin_u
     with app.app_context():
         erin = Entity(entity_type="user", email="erin.erasable@example.com", name="Erin Erasable",
                       initials="EE", active=True)
-        db.session.add(erin)
         group = Group(name="ops-group")
-        db.session.add(group)
+        db.session.add_all([erin, group])
         db.session.flush()
+        admin = db.session.get(Entity, admin_user["id"])
         erin_uuid = str(erin.uuid)
-        _row(0, "user", "joined", erin.id, "user", erin_uuid)
-        _row(1, "group", "active: on → off", erin.id, "group", str(group.uuid))
-        _row(2, "group", f"owner: {user_ref(erin)} → —", admin_user["id"], "group", str(group.uuid))
+        _action(0, erin, "signup", actor=erin, children=[(erin, "group", None, group_ref(group), "auto-join")])
+        _action(1, group, "active", True, False, actor=erin)
+        _action(2, group, "owner", user_ref(erin), None, actor=admin)
         db.session.commit()
     assert _get(admin_client, actor=erin_uuid)["total"] == 2
 
     result = app.test_cli_runner().invoke(erase_entity_cmd, [erin_uuid, "--yes"])
     assert result.exit_code == 0, result.output
 
-    for params in ({"actor": erin_uuid}, {"target_type": "user", "target": erin_uuid}, {"involves": erin_uuid}):
+    for params in ({"actor": erin_uuid}, {"target": "user", "id": erin_uuid}, {"involves": erin_uuid}):
         data = _get(admin_client, **params)
-        assert data["entries"] == [] and data["total"] == 0
+        assert data["actions"] == [] and data["total"] == 0
     data = _get(admin_client)
     text = str(data).lower()
     assert erin_uuid not in text and "erin" not in text
-    assert [(e["message"], e["actor"], e["target"]) for e in data["entries"]] == [
-        ("a user was erased", None, "user:erased"),
-        (f"owner: {ERASED_USER_TOKEN} → —", f"user:{admin_user['uuid']}", data["entries"][1]["target"]),
-        ("active: on → off", "user:erased", data["entries"][2]["target"]),
+    assert [(a["key"], a["old_value"], a["actor"], a["ref"]) for a in data["actions"]] == [
+        ("erased", None, None, "user:erased"),
+        ("owner", ERASED_USER_TOKEN, f"user:{admin_user['uuid']}", data["actions"][1]["ref"]),
+        ("active", "on", "user:erased", data["actions"][2]["ref"]),
     ]
     assert data["refs"]["user:erased"]["name"] == "Erased user"
 

@@ -275,6 +275,11 @@ def test_admin_audit_page_accessibility(admin_client):
     table = soup.find("table", id="auditTable")
     assert table.caption and table.caption.get_text(strip=True)
     assert soup.find(id="timeHeader").get("aria-sort") == "descending"
+    assert [th.get_text(strip=True).rstrip("▲▼") for th in table.thead.find_all("th")] == [
+        "Time", "Who", "Target", "ID", "Key", "Old value", "New value", "Note"]
+    # Opening and closing every action are native buttons with visible text.
+    assert soup.find("button", id="expandAll").get_text(strip=True) == "Expand all"
+    assert soup.find("button", id="collapseAll").get_text(strip=True) == "Collapse all"
     # The result count is announced when filters change it.
     assert soup.find(id="rangeLabel").get("aria-live") == "polite"
     assert soup.find(id="f-error").get("role") == "alert"

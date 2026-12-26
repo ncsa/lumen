@@ -19,7 +19,7 @@ from lumen.commands import write_config_yaml
 from lumen.decorators import admin_required
 from lumen.extensions import db
 from lumen.models.api_key import KEY_TYPE_ADMIN, KEY_TYPE_MONITORING, KEY_TYPE_NORMAL
-from lumen.models.audit_log import AUDIT_CATEGORIES, AUDIT_TARGET_TYPES
+from lumen.models.audit_log import AUDIT_TARGETS
 from lumen.models.entity import Entity
 from lumen.models.entity_balance import EntityBalance
 from lumen.models.entity_limit import EntityLimit
@@ -30,7 +30,7 @@ from lumen.models.group_member import GroupMember
 from lumen.models.lookups import entity_by_uuid_or_404
 from lumen.models.model_config import ModelConfig
 from lumen.services import model_cache
-from lumen.services.audit_view import audit_page
+from lumen.services.audit_view import audit_keys, audit_page
 from lumen.services.config_watcher import (
     RESTART_REQUIRED,
     _find_unrestorable_masks,
@@ -781,8 +781,8 @@ def audit():
     model_names = db.session.execute(select(ModelConfig.model_name).order_by(ModelConfig.model_name)).scalars().all()
     return render_template(
         "admin/audit.html",
-        categories=AUDIT_CATEGORIES,
-        target_types=AUDIT_TARGET_TYPES,
+        targets=AUDIT_TARGETS,
+        keys=audit_keys(),
         model_names=model_names,
     )
 
@@ -790,7 +790,7 @@ def audit():
 @admin_bp.route("/api/audit")
 @admin_required
 def api_audit():
-    """One page of audit_logs, newest first by default, with every reference on the page resolved."""
+    """One page of audit log actions, newest first by default, with every reference on the page resolved."""
     page = max(1, request.args.get("page", 1, type=int))
     per_page = request.args.get("per_page", 25, type=int)
     if per_page not in _VALID_PER_PAGE:

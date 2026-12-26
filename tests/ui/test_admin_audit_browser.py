@@ -10,9 +10,9 @@ import pytest
 
 from lumen.extensions import db
 from lumen.models.api_key import APIKey
-from lumen.models.audit_log import AuditLog
 from lumen.models.entity import Entity
-from lumen.services.audit import ERASED_USER_TOKEN, user_ref
+from lumen.models.group import Group
+from lumen.services.audit import ERASED_USER_TOKEN, record_audit, user_ref
 from lumen.services.erasure import get_or_create_ghost
 from tests.ui.test_key_tables import BOOTSTRAP_JS, BOOTSTRAP_JS_URL, ORIGIN
 
@@ -22,24 +22,23 @@ EVIL = '<script>window.pwned = 1</script><img src=x onerror="window.pwned = 2">'
 @pytest.fixture
 def audit_page(app, admin_client, browser, admin_user, test_user):
     with app.app_context():
+        admin = db.session.get(Entity, admin_user["id"])
         user = db.session.get(Entity, test_user["id"])
         key = APIKey(entity_id=user.id, name=EVIL, key_hash="k" * 64)
-        db.session.add(key)
+        group = Group(name="audit-group")
+        db.session.add_all([key, group])
         db.session.flush()
         ghost = get_or_create_ghost()
-        rows = [
-            (datetime(2026, 12, 1, 12), "user", "active: on → off", admin_user["id"], "user", str(user.uuid)),
-            (datetime(2026, 12, 2, 12), "key", f'created normal key "{EVIL}" for {user_ref(user)}',
-             user.id, "key", str(key.uuid)),
-            (datetime(2026, 12, 3, 12), "group", f"owner: {ERASED_USER_TOKEN} → {user_ref(user)}",
-             ghost.id, None, None),
-            (datetime(2026, 12, 4, 12), "user", "a user was erased", None, "user", None),
-        ]
-        for created_at, category, message, actor, target_type, target_ref in rows:
-            db.session.add(AuditLog(created_at=created_at, category=category, message=message,
-                                    actor_entity_id=actor, target_type=target_type, target_ref=target_ref))
+        record_audit(user, "active", True, False, actor=admin, created_at=datetime(2026, 12, 1, 12))
+        created = record_audit(key, "created", actor=user, created_at=datetime(2026, 12, 2, 12))
+        record_audit(key, "owner", None, user_ref(user), part_of=created)
+        record_audit(key, "key_type", None, "normal", part_of=created)
+        record_audit(key, "label", None, EVIL, note="initial", part_of=created)
+        record_audit(group, "owner", ERASED_USER_TOKEN, user_ref(user), actor=ghost,
+                     created_at=datetime(2026, 12, 3, 12))
+        record_audit("user", "erased", created_at=datetime(2026, 12, 4, 12))
         db.session.commit()
-        ids = {"user": str(user.uuid), "key": str(key.uuid)}
+        ids = {"user": str(user.uuid), "key": str(key.uuid), "group": str(group.uuid)}
 
     requests = []
     # While hold["on"] is set, requests to hold["path"] wait in hold["routes"] until a test releases them.
@@ -73,7 +72,7 @@ def audit_page(app, admin_client, browser, admin_user, test_user):
     page.on("pageerror", lambda error: errors.append(error))
     page.route("**/*", handle)
     page.goto(f"{ORIGIN}/admin/audit")
-    page.wait_for_selector("#auditBody tr .badge")
+    page.wait_for_selector("#auditBody tr.audit-action")
     yield page, errors, requests, ids, hold
     context.close()
 
@@ -85,15 +84,28 @@ def _submit(page, selector="#auditFilters button[type=submit]"):
     page.wait_for_load_state("networkidle")
 
 
-def _rows(page):
-    return page.locator("#auditBody tr")
 
 
-def test_names_render_as_text_never_html(audit_page):
+def _actions(page):
+    return page.locator("#auditBody tr.audit-action")
+
+
+def _cells(row):
+    """Time, Who, Target, ID, Key, Old value, New value, Note."""
+    return row.locator("td")
+
+
+def _toggle(page, n=0):
+    return page.locator("#auditBody .audit-toggle").nth(n)
+
+
+def test_names_and_values_render_as_text_never_html(audit_page):
     page, errors, _, _, _ = audit_page
-    row = _rows(page).nth(2)  # the key row, newest first
-    assert EVIL in row.locator("td").nth(2).inner_text()
-    assert EVIL in row.locator("td").nth(4).inner_text()
+    _toggle(page).click()
+    key_action = _actions(page).nth(2)  # newest first
+    assert EVIL in _cells(key_action).nth(3).inner_text()
+    label = page.locator("#auditBody tr.audit-child").nth(2)
+    assert _cells(label).nth(6).inner_text() == EVIL
     assert page.locator("#auditBody script, #auditBody img").count() == 0
     assert page.evaluate("window.pwned") is None
     assert not errors
@@ -101,23 +113,56 @@ def test_names_render_as_text_never_html(audit_page):
 
 def test_tokens_and_actors_resolve(audit_page):
     page, errors, _, ids, _ = audit_page
-    rows = _rows(page)
-    assert rows.count() == 4
-    # "a user was erased": System, and an erased user as target with no link.
-    erased = rows.nth(0).locator("td")
+    actions = _actions(page)
+    assert actions.count() == 4
+    # "erased": System, and an erased user as its ID with no link.
+    erased = _cells(actions.nth(0))
     assert erased.nth(1).inner_text() == "System"
-    assert erased.nth(2).inner_text() == "user Erased user"
-    assert erased.nth(2).locator("a, button").count() == 0
+    assert (erased.nth(2).inner_text(), erased.nth(3).inner_text(), erased.nth(4).inner_text()) == (
+        "user", "Erased user", "erased")
+    assert erased.nth(3).locator("a, button").count() == 0
     # The ghost actor and the [user:erased] token: "Erased user", no link; a live user links to the profile.
-    ghost = rows.nth(1).locator("td")
+    ghost = _cells(actions.nth(1))
     assert ghost.nth(1).inner_text() == "Erased user"
     assert ghost.nth(1).locator("a").count() == 0
-    assert ghost.nth(4).inner_text() == "owner: Erased user → Test User"
-    assert ghost.nth(4).locator("a").get_attribute("href") == f"/admin/users/{ids['user']}/profile"
-    # The actor shows name and email.
-    assert rows.nth(3).locator("td").nth(1).inner_text() == "Admin User\nadmin@example.com"
+    assert ghost.nth(5).inner_text() == "Erased user"
+    assert ghost.nth(5).locator("a").count() == 0
+    assert ghost.nth(6).inner_text() == "Test User"
+    assert ghost.nth(6).locator("a").get_attribute("href") == f"/admin/users/{ids['user']}/profile"
+    # The ID links to the object, and the actor shows name and email.
+    assert ghost.nth(3).locator("a").get_attribute("href") == f"/groups/{ids['group']}"
+    assert _cells(actions.nth(3)).nth(1).inner_text() == "Admin User\nadmin@example.com"
+    assert (_cells(actions.nth(3)).nth(5).inner_text(), _cells(actions.nth(3)).nth(6).inner_text()) == ("on", "off")
     # Times are shown in the browser's timezone.
-    assert rows.nth(3).locator(".local-datetime").inner_text() == "12/01/2026, 06:00 AM"
+    assert actions.nth(3).locator(".local-datetime").inner_text() == "12/01/2026, 06:00 AM"
+    assert not errors
+
+
+def test_the_tree_opens_and_closes_by_mouse_and_keyboard(audit_page):
+    page, errors, *_ = audit_page
+    toggle = _toggle(page)
+    children = page.locator("#auditBody tr.audit-child")
+    assert toggle.inner_text().strip().endswith("3 changes")
+    assert toggle.get_attribute("aria-expanded") == "false"
+    controlled = toggle.get_attribute("aria-controls").split()
+    assert controlled == [children.nth(i).get_attribute("id") for i in range(3)]
+    assert all(children.nth(i).is_hidden() for i in range(3))
+    toggle.click()
+    assert toggle.get_attribute("aria-expanded") == "true"
+    assert [_cells(children.nth(i)).nth(4).inner_text() for i in range(3)] == ["owner", "key_type", "label"]
+    assert _cells(children.nth(0)).nth(6).inner_text() == "Test User"
+    assert _cells(children.nth(2)).nth(7).inner_text() == "initial"
+    toggle.press("Enter")
+    assert toggle.get_attribute("aria-expanded") == "false" and children.nth(0).is_hidden()
+    toggle.focus()
+    page.keyboard.press("Space")
+    assert toggle.get_attribute("aria-expanded") == "true" and children.nth(0).is_visible()
+    page.click("#collapseAll")
+    assert toggle.get_attribute("aria-expanded") == "false" and children.nth(0).is_hidden()
+    page.click("#expandAll")
+    assert toggle.get_attribute("aria-expanded") == "true" and children.nth(2).is_visible()
+    # Unfiltered, nothing is marked.
+    assert page.locator("#auditBody .audit-match, #auditBody .audit-dim").count() == 0
     assert not errors
 
 
@@ -126,9 +171,9 @@ def test_time_header_flips_the_order(audit_page):
     header = page.locator("#timeHeader")
     assert header.get_attribute("aria-sort") == "descending"
     header.click()
-    page.wait_for_function("document.querySelector('#auditBody tr .badge').textContent === 'user'"
-                           " && document.querySelector('#timeHeader').getAttribute('aria-sort') === 'ascending'")
-    assert _rows(page).nth(0).locator("td").nth(4).inner_text() == "active: on → off"
+    page.wait_for_function("document.querySelector('#timeHeader').getAttribute('aria-sort') === 'ascending'"
+                           " && document.querySelector('#auditBody tr.audit-action td:nth-child(5)')"
+                           ".textContent === 'active'")
     assert requests[-1]["order"] == ["asc"]
     assert "order=asc" in page.url
     header.press("Enter")
@@ -136,18 +181,38 @@ def test_time_header_flips_the_order(audit_page):
     assert not errors
 
 
-def test_clicking_a_target_filters_by_it(audit_page):
+def test_clicking_an_id_filters_by_it(audit_page):
     page, errors, requests, ids, _ = audit_page
     page.get_by_role("button", name="Show changes to user Test User").click()
-    page.wait_for_function("document.querySelectorAll('#auditBody tr').length === 1")
-    assert requests[-1]["target_type"] == ["user"] and requests[-1]["target"] == [ids["user"]]
-    assert page.locator("#f-target-type").input_value() == "user"
-    assert page.locator("#f-target").input_value() == "testuser@example.com"
-    assert f"target={ids['user']}" in page.url
-    assert page.locator("#rangeLabel").inner_text() == "Showing 1 to 1 of 1 entries"
-    # Clear brings every row back.
+    page.wait_for_function("document.querySelectorAll('#auditBody tr.audit-action').length === 1")
+    assert requests[-1]["target"] == ["user"] and requests[-1]["id"] == [ids["user"]]
+    assert page.locator("#f-target").input_value() == "user"
+    assert page.locator("#f-id").input_value() == "testuser@example.com"
+    assert f"id={ids['user']}" in page.url
+    assert page.locator("#rangeLabel").inner_text() == "Showing 1 to 1 of 1 actions"
+    assert page.evaluate("document.activeElement.id") == "f-target"
+    # Clear brings every action back.
     page.click("#f-clear")
-    page.wait_for_function("document.querySelectorAll('#auditBody tr').length === 4")
+    page.wait_for_function("document.querySelectorAll('#auditBody tr.audit-action').length === 4")
+    assert not errors
+
+
+def test_clicking_a_key_filters_by_it_and_marks_the_matching_change(audit_page):
+    page, errors, requests, _, _ = audit_page
+    _toggle(page).click()
+    with page.expect_response(lambda r: "key=key_type" in r.url):
+        page.get_by_role("button", name="Show changes with key key_type").click()
+    page.wait_for_function("document.querySelectorAll('#auditBody tr.audit-action').length === 1")
+    assert requests[-1]["key"] == ["key_type"]
+    assert page.locator("#f-key").input_value() == "key_type"
+    # The whole action is listed, open, with the matching change marked and the others receding.
+    toggle = _toggle(page)
+    assert toggle.get_attribute("aria-expanded") == "true"
+    children = page.locator("#auditBody tr.audit-child")
+    assert children.count() == 3 and children.nth(0).is_visible()
+    assert [children.nth(i).get_attribute("class") for i in range(3)] == [
+        "audit-child audit-dim", "audit-child audit-match", "audit-child audit-dim"]
+    assert children.nth(1).locator(".badge").inner_text() == "match"
     assert not errors
 
 
@@ -155,7 +220,7 @@ def test_filters_from_the_url_and_the_form(audit_page):
     page, errors, requests, ids, _ = audit_page
     page.goto(f"{ORIGIN}/admin/audit?actor={ids['user']}&from=2026-12-02&to=2026-12-02")
     page.wait_for_function("document.querySelector('#f-actor').value === 'testuser@example.com'")
-    assert _rows(page).count() == 1
+    assert _actions(page).count() == 1
     # The local day is sent as its UTC bounds (Chicago is UTC-6).
     assert requests[-1]["from"] == ["2026-12-02T06:00:00.000Z"]
     assert requests[-1]["to"] == ["2026-12-03T06:00:00.000Z"]
@@ -169,65 +234,71 @@ def test_filters_from_the_url_and_the_form(audit_page):
     assert len(requests) == sent
 
     # Picking a user from the suggestions sets the filter.
-    page.fill("#f-involves", "")
-    page.locator("#f-involves").press_sequentially("test")
-    page.locator("#f-involves-list li").first.click()
+    _pick(page, "involves", "test")
     page.select_option("#f-actor-mode", "system")
     page.fill("#f-from", "")
     page.fill("#f-to", "")
     _submit(page)
-    assert page.locator("#rangeLabel").inner_text() == "No entries found"
+    assert page.locator("#rangeLabel").inner_text() == "No actions found"
     assert requests[-1]["involves"] == [ids["user"]] and requests[-1]["actor"] == ["system"]
     assert not page.locator("#f-error").is_visible()
 
     page.select_option("#f-actor-mode", "")
     _submit(page)
-    assert _rows(page).count() == 2
+    # The ghost's owner change names Test User, and so does a change inside the key's creation.
+    assert _actions(page).count() == 2
+    # Filters hold for one row: no single change both names Test User and contains "normal".
+    page.fill("#f-q", "NORMAL")
+    _submit(page)
+    assert page.locator("#rangeLabel").inner_text() == "No actions found"
+    page.fill("#f-involves", "")
+    _submit(page)
+    assert _actions(page).count() == 1 and requests[-1]["q"] == ["NORMAL"] and "involves" not in requests[-1]
     assert not errors
 
 
-def test_model_and_config_targets(audit_page):
+def test_model_and_config_ids(audit_page):
     page, errors, requests, _, _ = audit_page
-    page.select_option("#f-target-type", "config")
-    assert page.locator("#f-target-label").inner_text() == "Config path prefix"
+    page.select_option("#f-target", "config")
+    assert page.locator("#f-id-label").inner_text() == "Config section"
     assert page.locator("#f-model-box").is_hidden()
-    page.fill("#f-target", "rate_limiting")
+    page.fill("#f-id", "rate_limiting")
     _submit(page)
-    assert page.locator("#rangeLabel").inner_text() == "No entries found"
-    assert requests[-1]["target"] == ["rate_limiting"]
-    page.select_option("#f-target-type", "model")
-    assert page.locator("#f-target-box").is_hidden()
-    page.select_option("#f-category", "model")
+    assert page.locator("#rangeLabel").inner_text() == "No actions found"
+    assert requests[-1]["target"] == ["config"] and requests[-1]["id"] == ["rate_limiting"]
+    page.select_option("#f-target", "model")
+    assert page.locator("#f-id-box").is_hidden()
+    page.fill("#f-key", "input_cost_per_million")
     _submit(page)
-    assert page.locator("#rangeLabel").inner_text() == "No entries found"
-    assert requests[-1]["target_type"] == ["model"] and requests[-1]["category"] == ["model"]
+    assert page.locator("#rangeLabel").inner_text() == "No actions found"
+    assert requests[-1]["target"] == ["model"] and "id" not in requests[-1]
+    assert requests[-1]["key"] == ["input_cost_per_million"]
     assert not errors
 
 
 def test_a_late_answer_never_replaces_newer_results(audit_page):
-    """Responses that come back in reverse order: the table keeps the newest filter's rows."""
+    """Responses that come back in reverse order: the table keeps the newest filter's actions."""
     page, errors, requests, _, hold = audit_page
     hold["on"] = True
-    page.select_option("#f-category", "group")
+    page.select_option("#f-target", "group")
     page.click("#auditFilters button[type=submit]")
-    page.wait_for_function("window.location.search.includes('category=group')")
+    page.wait_for_function("window.location.search.includes('target=group')")
     hold["on"] = False
-    page.select_option("#f-category", "key")
-    with page.expect_response(lambda r: "category=key" in r.url):
+    page.select_option("#f-target", "key")
+    with page.expect_response(lambda r: "target=key" in r.url):
         page.click("#auditFilters button[type=submit]")
-    page.wait_for_function("document.querySelector('#rangeLabel').textContent === 'Showing 1 to 1 of 1 entries'")
-    assert _rows(page).count() == 1
-    assert _rows(page).nth(0).locator(".badge").inner_text() == "key"
+    page.wait_for_function("document.querySelector('#rangeLabel').textContent === 'Showing 1 to 1 of 1 actions'")
+    assert _cells(_actions(page).nth(0)).nth(2).inner_text() == "key"
     # Now the older (group) request answers.
-    assert len(hold["routes"]) == 1 and requests[-2]["category"] == ["group"]
-    with page.expect_response(lambda r: "category=group" in r.url):
+    assert len(hold["routes"]) == 1 and requests[-2]["target"] == ["group"]
+    with page.expect_response(lambda r: "target=group" in r.url):
         hold["routes"].pop()()
-    # Give the late answer time to (wrongly) draw its group row.
+    # Give the late answer time to (wrongly) draw its group action.
     page.wait_for_timeout(500)
-    assert _rows(page).count() == 1
-    assert _rows(page).nth(0).locator(".badge").inner_text() == "key"
-    assert page.locator("#rangeLabel").inner_text() == "Showing 1 to 1 of 1 entries"
-    assert "category=key" in page.url and page.locator("#f-category").input_value() == "key"
+    assert _actions(page).count() == 1
+    assert _cells(_actions(page).nth(0)).nth(2).inner_text() == "key"
+    assert page.locator("#rangeLabel").inner_text() == "Showing 1 to 1 of 1 actions"
+    assert "target=key" in page.url and page.locator("#f-target").input_value() == "key"
     assert not errors
 
 
@@ -235,7 +306,17 @@ def test_a_page_past_the_last_says_so(audit_page):
     page, errors, *_ = audit_page
     page.goto(f"{ORIGIN}/admin/audit?page=9999999999999999999")
     page.wait_for_function("document.querySelector('#rangeLabel').textContent.startsWith('Page')")
-    assert page.locator("#rangeLabel").inner_text() == "Page 10,000,000,000,000,000,000 is past the last of 4 entries"
+    assert page.locator("#rangeLabel").inner_text() == "Page 10,000,000,000,000,000,000 is past the last of 4 actions"
+    assert not errors
+
+
+def test_the_id_can_be_copied(audit_page):
+    page, errors, _, ids, _ = audit_page
+    # The test origin is plain http, which has no Clipboard API: stand one in.
+    page.evaluate("Object.defineProperty(navigator, 'clipboard', {value: {writeText: async t => { window.copied = t; }}})")
+    page.get_by_role("button", name="Copy user ID of Test User").click()
+    page.wait_for_function("document.querySelector('#copyStatus').textContent === 'ID copied to clipboard'")
+    assert page.evaluate("window.copied") == ids["user"]
     assert not errors
 
 
@@ -247,7 +328,7 @@ def _pick(page, field, text):
 
 
 @pytest.mark.parametrize("edit", ["replace", "clear"])
-def test_clicking_a_target_keeps_each_picker_with_its_label(audit_page, edit):
+def test_clicking_an_id_keeps_each_picker_with_its_label(audit_page, edit):
     """A pick or a clear that was never applied is dropped, not sent under the old label."""
     page, errors, requests, ids, _ = audit_page
     page.goto(f"{ORIGIN}/admin/audit?involves={ids['user']}")
@@ -257,7 +338,7 @@ def test_clicking_a_target_keeps_each_picker_with_its_label(audit_page, edit):
         assert page.locator("#f-involves").input_value() == "admin@example.com"
     else:
         page.fill("#f-involves", "")
-    with page.expect_response(lambda r: "target_type=key" in r.url):
+    with page.expect_response(lambda r: "target=key" in r.url):
         page.get_by_role("button", name=f"Show changes to key {EVIL}").click()
     # The control shows the user the request still filters by.
     assert requests[-1]["involves"] == [ids["user"]]
@@ -265,17 +346,17 @@ def test_clicking_a_target_keeps_each_picker_with_its_label(audit_page, edit):
     # Apply sends exactly what the controls show.
     with page.expect_response(lambda r: "/admin/api/audit?" in r.url):
         page.click("#auditFilters button[type=submit]")
-    assert requests[-1]["involves"] == [ids["user"]] and requests[-1]["target"] == [ids["key"]]
+    assert requests[-1]["involves"] == [ids["user"]] and requests[-1]["id"] == [ids["key"]]
     assert not page.locator("#f-error").is_visible()
 
-    # A pick that is applied through the form keeps its label through a target click too.
+    # A pick that is applied through the form keeps its label through an ID click too.
     with page.expect_response(lambda r: "/admin/api/audit?" in r.url):
         page.click("#f-clear")
     _pick(page, "involves", "test")
     with page.expect_response(lambda r: "/admin/api/audit?" in r.url):
         page.click("#auditFilters button[type=submit]")
-    assert requests[-1]["involves"] == [ids["user"]] and "target" not in requests[-1]
-    with page.expect_response(lambda r: "target_type=key" in r.url):
+    assert requests[-1]["involves"] == [ids["user"]] and "id" not in requests[-1]
+    with page.expect_response(lambda r: "target=key" in r.url):
         page.get_by_role("button", name=f"Show changes to key {EVIL}").click()
     assert requests[-1]["involves"] == [ids["user"]]
     assert page.locator("#f-involves").input_value() == "testuser@example.com"
@@ -286,21 +367,20 @@ def test_a_late_user_suggestion_is_never_offered_for_a_project(audit_page):
     """Suggestions are shown only for the current query and the current search endpoint."""
     page, errors, requests, ids, hold = audit_page
     hold.update(on=True, path="/admin/api/users/search")
-    page.select_option("#f-target-type", "user")
-    page.locator("#f-target").press_sequentially("test")
-    page.wait_for_function("() => true")
+    page.select_option("#f-target", "user")
+    page.locator("#f-id").press_sequentially("test")
     page.wait_for_timeout(400)  # past the debounce: the user search is now held
     assert len(hold["routes"]) == 1
     hold["on"] = False
-    page.select_option("#f-target-type", "project")
+    page.select_option("#f-target", "project")
     with page.expect_response(lambda r: "/admin/api/audit/targets?type=project" in r.url):
-        page.locator("#f-target").press_sequentially("zz")
+        page.locator("#f-id").press_sequentially("zz")
     # The user search answers late, with Test User.
     with page.expect_response(lambda r: "/admin/api/users/search" in r.url):
         hold["routes"].pop()()
     page.wait_for_timeout(300)
-    assert page.locator("#f-target-list li").count() == 0
-    assert page.locator("#f-target").get_attribute("aria-expanded") == "false"
+    assert page.locator("#f-id-list li").count() == 0
+    assert page.locator("#f-id").get_attribute("aria-expanded") == "false"
     # Nothing was picked, so Apply refuses the text instead of sending the user as a project.
     sent = len(requests)
     page.click("#auditFilters button[type=submit]")
@@ -323,4 +403,20 @@ def test_a_late_answer_for_an_older_query_is_dropped(audit_page):
         hold["routes"].pop()()
     page.wait_for_timeout(300)
     assert page.locator("#f-involves-list li").all_inner_texts() == ["Admin User admin@example.com"]
+    assert not errors
+
+
+def test_rows_stack_on_a_phone_with_a_bordered_indent(audit_page):
+    page, errors, *_ = audit_page
+    page.set_viewport_size({"width": 375, "height": 800})
+    _toggle(page).click()
+    child = page.locator("#auditBody tr.audit-child").nth(0)
+    style = child.evaluate("e => { const s = getComputedStyle(e);"
+                           " return [s.display, s.borderLeftStyle, s.borderLeftWidth]; }")
+    assert style == ["block", "solid", "4px"]
+    # Each cell is labelled with its column; empty ones are left out.
+    assert _cells(child).nth(4).evaluate("e => getComputedStyle(e, '::before').content") == '"Key: "'
+    assert _cells(child).nth(7).is_hidden()
+    # The stacked table needs no sideways scrolling.
+    assert page.evaluate("(t => t.scrollWidth <= t.clientWidth)(document.querySelector('.table-responsive'))")
     assert not errors

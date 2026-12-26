@@ -1,4 +1,4 @@
-"""Read the audit log for the admin page: filters, one page of rows, and their references.
+"""Read the audit log for the admin page: filters, one page of actions, and their references.
 
 Kept apart from the admin routes so the append-only guard (tests/unit/test_audit_append_only.py),
 which follows every name bound from AuditLog through a module, has only read paths to follow here.
@@ -8,16 +8,16 @@ from datetime import date, datetime, time, timedelta, timezone
 from uuid import UUID
 
 from flask import url_for
-from sqlalchemy import false, func, select
+from sqlalchemy import false, func, or_, select
 
 from lumen.extensions import db
 from lumen.models.api_key import APIKey
-from lumen.models.audit_log import AUDIT_TARGET_TYPES, AuditLog
+from lumen.models.audit_log import AUDIT_TARGETS, AuditLog
 from lumen.models.entity import Entity
 from lumen.models.group import Group
 from lumen.models.model_config import ModelConfig
 
-# A user, project or group named in an audit message: [user:<uuid>], [project:<uuid>], [group:<uuid>].
+# A user, project or group named in an audit value: [user:<uuid>], [project:<uuid>], [group:<uuid>].
 _AUDIT_TOKEN = re.compile(r"\[(user|project|group):([^\]\s]+)\]")
 _AUDIT_UUID_TYPES = ("user", "project", "group", "key")
 # The display label of a reference that no longer resolves. Every erased user looks the same.
@@ -29,6 +29,8 @@ _AUDIT_MISSING = {
     "model": "deleted model",
 }
 _ERASED_REF = "user:erased"
+# The columns that hold values, where users appear as tokens.
+_VALUE_COLUMNS = (AuditLog.old_value, AuditLog.new_value, AuditLog.note)
 
 
 def _uuid_or_none(value):
@@ -78,14 +80,34 @@ def _user_uuid(value):
     return str(existing) if existing else None
 
 
+def _id_clause(target, ref):
+    """The WHERE clause for the ``id`` filter of a ``target`` kind; ``false()`` when it names nothing."""
+    if target not in AUDIT_TARGETS:
+        # An id is only meaningful with its kind: a bare one would match any kind of ref,
+        # including a stored uuid of a user who no longer exists.
+        return false()
+    if target == "config":
+        return AuditLog.target_ref.startswith(ref, autoescape=True)
+    if target == "user":
+        target_user = _user_uuid(ref)
+        return AuditLog.target_ref == target_user if target_user else false()
+    if target in _AUDIT_UUID_TYPES:
+        target_uuid = _uuid_or_none(ref)
+        return AuditLog.target_ref == str(target_uuid) if target_uuid else false()
+    return AuditLog.target_ref == ref
+
+
 def _filters(args):
-    """WHERE clauses for the audit log filters; a value that names nothing gives ``false()``.
+    """WHERE clauses on audit_logs rows for the filters in ``args``; a value that names nothing gives ``false()``.
 
     Raises ValueError for a malformed from/to date.
     """
     clauses = []
-    if category := args.get("category", "").strip():
-        clauses.append(AuditLog.category == category)
+    target = args.get("target", "").strip()
+    if target:
+        clauses.append(AuditLog.target == target if target in AUDIT_TARGETS else false())
+    if ref := args.get("id", "").strip():
+        clauses.append(_id_clause(target, ref))
     if actor := args.get("actor", "").strip():
         if actor == "system":
             clauses.append(AuditLog.actor_entity_id.is_(None))
@@ -95,31 +117,15 @@ def _filters(args):
                 select(Entity.id).where(Entity.uuid == actor_uuid, Entity.entity_type == "user")
             ) if actor_uuid else None
             clauses.append(AuditLog.actor_entity_id == actor_id if actor_id else false())
-    target_type = args.get("target_type", "").strip()
-    if target_type:
-        clauses.append(AuditLog.target_type == target_type)
-    if target := args.get("target", "").strip():
-        if target_type not in AUDIT_TARGET_TYPES:
-            # A target is only meaningful with its type: a bare one would match any kind of
-            # ref, including a stored uuid of a user who no longer exists.
-            clauses.append(false())
-        elif target_type == "config":
-            clauses.append(AuditLog.target_ref.startswith(target, autoescape=True))
-        elif target_type == "user":
-            target_user = _user_uuid(target)
-            clauses.append(AuditLog.target_ref == target_user if target_user else false())
-        elif target_type in _AUDIT_UUID_TYPES:
-            target_uuid = _uuid_or_none(target)
-            clauses.append(AuditLog.target_ref == str(target_uuid) if target_uuid else false())
-        else:
-            clauses.append(AuditLog.target_ref == target)
+    if key := args.get("key", "").strip():
+        clauses.append(AuditLog.key == key)
     if involves := args.get("involves", "").strip():
         involves_uuid = _user_uuid(involves)
-        clauses.append(
-            AuditLog.message.contains(f"[user:{involves_uuid}]", autoescape=True) if involves_uuid else false()
-        )
+        token = f"[user:{involves_uuid}]"
+        clauses.append(or_(*(column.contains(token, autoescape=True) for column in _VALUE_COLUMNS))
+                       if involves_uuid else false())
     if q := args.get("q", "").strip():
-        clauses.append(AuditLog.message.icontains(q, autoescape=True))
+        clauses.append(or_(*(column.icontains(q, autoescape=True) for column in (AuditLog.key, *_VALUE_COLUMNS))))
     if start := args.get("from", "").strip():
         clauses.append(AuditLog.created_at >= _audit_datetime(start, end=False))
     if (stop := args.get("to", "").strip()) and (stop_at := _audit_datetime(stop, end=True)) is not None:
@@ -189,62 +195,98 @@ def _resolve_refs(wanted):
     return refs
 
 
-def audit_page(args, page, per_page, order):
-    """One page of audit_logs matching the filters in ``args``, in ``order`` ("asc" or "desc") of time.
+def _entry(log, actor_uuid, actor_type, matched):
+    """One row as the page shows it, with ``actor`` / ``ref`` as keys into refs."""
+    if log.actor_entity_id is None:
+        actor = None
+    elif actor_type == "user":
+        actor = f"user:{actor_uuid}"
+    else:
+        actor = _ERASED_REF  # the ghost: every erased user is the same "Erased user"
+    if log.target_ref is not None:
+        ref = f"{log.target}:{log.target_ref}"
+    else:
+        ref = _ERASED_REF if log.target == "user" else None  # the "erased" row names nobody
+    return {
+        "time": log.created_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "actor": actor,
+        "target": log.target,
+        "id": log.target_ref,
+        "ref": ref,
+        "key": log.key,
+        "old_value": log.old_value,
+        "new_value": log.new_value,
+        "note": log.note,
+        "match": matched,
+    }
 
-    Returns ``{"entries", "refs", "total"}``: each entry's raw message and target, with
-    ``actor`` / ``target`` as keys into ``refs``, which names every user, project, group,
-    key, model and config path on the page and in the filters. Raises ValueError for a
-    malformed from/to date.
+
+def _wanted_refs(entry):
+    """Every ``(type, ref)`` an entry names: its actor, its object and the tokens in its text."""
+    wanted = {tuple(ref.split(":", 1)) for ref in (entry["actor"], entry["ref"]) if ref}
+    for text in (entry["key"], entry["old_value"], entry["new_value"], entry["note"]):
+        if text:
+            wanted |= set(_AUDIT_TOKEN.findall(text))
+    return wanted
+
+
+def audit_keys():
+    """Every key in the log, sorted, for the key filter's suggestions."""
+    return db.session.scalars(select(AuditLog.key).where(AuditLog.key.is_not(None)).distinct().order_by(AuditLog.key)).all()
+
+
+def audit_page(args, page, per_page, order):
+    """One page of actions matching the filters in ``args``, in ``order`` ("asc" or "desc") of time.
+
+    An action is a parent row with its children, or a single row. It matches when its
+    parent or any child matches every filter, and is then returned whole; with filters
+    set, each row's ``match`` says whether it matched itself. Returns ``{"actions",
+    "refs", "total", "filtered"}``: ``total`` counts actions, each action is its row with
+    ``children`` (oldest first), and ``actor`` / ``ref`` are keys into ``refs``, which
+    names every user, project, group, key, model and config section on the page and in
+    the filters. Raises ValueError for a malformed from/to date.
     """
     clauses = _filters(args)
-    stmt = (
-        select(AuditLog, Entity.uuid, Entity.entity_type)
-        .outerjoin(Entity, AuditLog.actor_entity_id == Entity.id)
-        .where(*clauses)
-    )
-    if order == "asc":
-        stmt = stmt.order_by(AuditLog.created_at.asc(), AuditLog.id.asc())
-    else:
-        stmt = stmt.order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
-    total = db.session.scalar(select(func.count()).select_from(AuditLog).where(*clauses))
+    # The action of a row is its parent, or the row itself.
+    action_of_match = select(func.coalesce(AuditLog.part_of, AuditLog.id)).where(*clauses)
+    actions = select(AuditLog.id).where(AuditLog.id.in_(action_of_match) if clauses else AuditLog.part_of.is_(None))
+    total = db.session.scalar(select(func.count()).select_from(actions.subquery()))
     # A page past the last one is empty; the offset never reaches SQL, where a huge one overflows.
     offset = (page - 1) * per_page
-    rows = db.session.execute(stmt.offset(offset).limit(per_page)).all() if offset < total else []
+    action_ids = []
+    if offset < total:
+        newest_first = order != "asc"
+        ordered = actions.order_by(
+            AuditLog.created_at.desc() if newest_first else AuditLog.created_at.asc(),
+            AuditLog.id.desc() if newest_first else AuditLog.id.asc(),
+        )
+        action_ids = db.session.scalars(ordered.offset(offset).limit(per_page)).all()
 
+    in_page = or_(AuditLog.id.in_(action_ids), AuditLog.part_of.in_(action_ids))
+    matched = set(db.session.scalars(select(AuditLog.id).where(in_page, *clauses))) if clauses and action_ids else set()
+    rows = db.session.execute(
+        select(AuditLog, Entity.uuid, Entity.entity_type)
+        .outerjoin(Entity, AuditLog.actor_entity_id == Entity.id)
+        .where(in_page)
+        .order_by(AuditLog.id)
+    ).all() if action_ids else []
+
+    # (action, is the action's own row, entry), in row order: a parent before its children.
+    entries = [(log.part_of or log.id, log.part_of is None, _entry(log, actor_uuid, actor_type, log.id in matched))
+               for log, actor_uuid, actor_type in rows]
+    heads = {action: entry for action, own, entry in entries if own}
+    children = {}
     wanted = set()
-    entries = []
-    for log, actor_uuid, actor_type in rows:
-        if log.actor_entity_id is None:
-            actor = None
-        elif actor_type == "user":
-            actor = f"user:{actor_uuid}"
-        else:
-            actor = _ERASED_REF  # the ghost: every erased user is the same "Erased user"
-        if log.target_type is None:
-            target = None
-        elif log.target_ref is None:
-            target = _ERASED_REF if log.target_type == "user" else None
-        else:
-            target = f"{log.target_type}:{log.target_ref}"
-        for ref in (actor, target):
-            if ref:
-                wanted.add(tuple(ref.split(":", 1)))
-        wanted |= set(_AUDIT_TOKEN.findall(log.message))
-        entries.append({
-            "time": log.created_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "category": log.category,
-            "actor": actor,
-            "target_type": log.target_type,
-            "target_ref": log.target_ref,
-            "target": target,
-            "message": log.message,
-        })
-    # The users and the target in the filters too, so the page can show who it is filtered by.
+    for action, own, entry in entries:
+        wanted |= _wanted_refs(entry)
+        if not own:
+            children.setdefault(action, []).append(entry)
+    result = [{**heads[action], "children": children.get(action, [])} for action in action_ids if action in heads]
+    # The users and the object in the filters too, so the page can show what it is filtered by.
     for name in ("actor", "involves"):
         if (value := args.get(name, "").strip()) and value != "system":
             wanted.add(("user", value))
-    target_type, target = args.get("target_type", ""), args.get("target", "").strip()
-    if target and target_type in _AUDIT_MISSING:
-        wanted.add((target_type, target))
-    return {"entries": entries, "refs": _resolve_refs(wanted), "total": total}
+    target, ref = args.get("target", ""), args.get("id", "").strip()
+    if ref and target in _AUDIT_MISSING:
+        wanted.add((target, ref))
+    return {"actions": result, "refs": _resolve_refs(wanted), "total": total, "filtered": bool(clauses)}

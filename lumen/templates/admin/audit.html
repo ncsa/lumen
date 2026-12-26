@@ -7,10 +7,25 @@
 <form id="auditFilters" class="card card-body mb-3" role="search" aria-label="Filter the audit log" novalidate>
   <div class="row g-2">
     <div class="col-sm-6 col-lg-3">
-      <label for="f-category" class="form-label small mb-1">Category</label>
-      <select id="f-category" class="form-select form-select-sm">
-        <option value="">Any category</option>
-        {% for c in categories %}<option value="{{ c }}">{{ c }}</option>{% endfor %}
+      <label for="f-target" class="form-label small mb-1">Target</label>
+      <select id="f-target" class="form-select form-select-sm">
+        <option value="">Any target</option>
+        {% for t in targets %}<option value="{{ t }}">{{ t }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="col-sm-6 col-lg-3" id="f-id-box" hidden>
+      <label for="f-id" class="form-label small mb-1" id="f-id-label">ID</label>
+      <div class="position-relative">
+        <input type="text" id="f-id" class="form-control form-control-sm"
+               role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="f-id-list" autocomplete="off">
+        <ul id="f-id-list" role="listbox" aria-label="Matching targets" class="dropdown-menu w-100 mb-0 p-0"></ul>
+      </div>
+    </div>
+    <div class="col-sm-6 col-lg-3" id="f-model-box" hidden>
+      <label for="f-model" class="form-label small mb-1">Model</label>
+      <select id="f-model" class="form-select form-select-sm">
+        <option value="">Any model</option>
+        {% for name in model_names %}<option value="{{ name }}">{{ name }}</option>{% endfor %}
       </select>
     </div>
     <div class="col-sm-6 col-lg-3">
@@ -30,7 +45,14 @@
       </div>
     </div>
     <div class="col-sm-6 col-lg-3">
-      <label for="f-involves" class="form-label small mb-1">Message names user</label>
+      <label for="f-key" class="form-label small mb-1">Key</label>
+      <input type="text" id="f-key" class="form-control form-control-sm" list="f-key-options" autocomplete="off">
+      <datalist id="f-key-options">
+        {% for k in keys %}<option value="{{ k }}"></option>{% endfor %}
+      </datalist>
+    </div>
+    <div class="col-sm-6 col-lg-3">
+      <label for="f-involves" class="form-label small mb-1">Value names user</label>
       <div class="position-relative">
         <input type="text" id="f-involves" class="form-control form-control-sm" placeholder="Type a name or email…"
                role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="f-involves-list" autocomplete="off">
@@ -38,29 +60,7 @@
       </div>
     </div>
     <div class="col-sm-6 col-lg-3">
-      <label for="f-target-type" class="form-label small mb-1">Target</label>
-      <select id="f-target-type" class="form-select form-select-sm">
-        <option value="">Any target</option>
-        {% for t in target_types %}<option value="{{ t }}">{{ t }}</option>{% endfor %}
-      </select>
-    </div>
-    <div class="col-sm-6 col-lg-3" id="f-target-box" hidden>
-      <label for="f-target" class="form-label small mb-1" id="f-target-label">Target</label>
-      <div class="position-relative">
-        <input type="text" id="f-target" class="form-control form-control-sm"
-               role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="f-target-list" autocomplete="off">
-        <ul id="f-target-list" role="listbox" aria-label="Matching targets" class="dropdown-menu w-100 mb-0 p-0"></ul>
-      </div>
-    </div>
-    <div class="col-sm-6 col-lg-3" id="f-model-box" hidden>
-      <label for="f-model" class="form-label small mb-1">Model</label>
-      <select id="f-model" class="form-select form-select-sm">
-        <option value="">Any model</option>
-        {% for name in model_names %}<option value="{{ name }}">{{ name }}</option>{% endfor %}
-      </select>
-    </div>
-    <div class="col-sm-6 col-lg-3">
-      <label for="f-q" class="form-label small mb-1">Message contains</label>
+      <label for="f-q" class="form-label small mb-1">Key or value contains</label>
       <input type="search" id="f-q" class="form-control form-control-sm">
     </div>
     <div class="col-6 col-lg-3">
@@ -88,25 +88,31 @@
       <option value="100">100</option>
       <option value="200">200</option>
     </select>
-    <span class="text-muted small mb-0">results</span>
+    <span class="text-muted small mb-0">actions</span>
+    <button type="button" id="expandAll" class="btn btn-sm btn-outline-secondary">Expand all</button>
+    <button type="button" id="collapseAll" class="btn btn-sm btn-outline-secondary">Collapse all</button>
   </div>
   <span id="rangeLabel" class="text-muted small" aria-live="polite"></span>
 </div>
+<span id="copyStatus" class="visually-hidden" role="status" aria-live="polite"></span>
 
 <div class="table-responsive">
-<table class="table table-bordered table-striped table-sm align-middle mb-0" id="auditTable">
-  <caption class="visually-hidden">Audit log of configuration changes: time, who made the change, its target, category and message</caption>
+<table class="table table-bordered table-sm align-middle mb-0" id="auditTable">
+  <caption class="visually-hidden">Audit log, newest action first: time, who made the change, its target and ID, the key, the old and new value and a note. An action with several changes lists them below it when expanded.</caption>
   <thead class="table-light">
     <tr>
       <th scope="col" class="sort-header text-nowrap" id="timeHeader" tabindex="0" aria-sort="descending">Time <span class="sort-arrows" aria-hidden="true"><span class="sa-up">▲</span><span class="sa-dn">▼</span></span></th>
       <th scope="col">Who</th>
       <th scope="col">Target</th>
-      <th scope="col">Category</th>
-      <th scope="col">Message</th>
+      <th scope="col">ID</th>
+      <th scope="col">Key</th>
+      <th scope="col">Old value</th>
+      <th scope="col">New value</th>
+      <th scope="col">Note</th>
     </tr>
   </thead>
   <tbody id="auditBody">
-    <tr><td colspan="5" class="text-center text-muted py-3">Loading…</td></tr>
+    <tr><td colspan="8" class="text-center text-muted py-3">Loading…</td></tr>
   </tbody>
 </table>
 </div>
@@ -122,8 +128,24 @@
 .sa-up, .sa-dn { color: #adb5bd; }
 .sort-asc .sa-up { color: #212529; font-weight: 700; }
 .sort-desc .sa-dn { color: #212529; font-weight: 700; }
-#auditBody .audit-message { min-width: 16rem; overflow-wrap: anywhere; }
+#auditBody .audit-value { min-width: 8rem; overflow-wrap: anywhere; }
 #auditBody .btn-link { padding: 0; vertical-align: baseline; text-align: start; }
+#auditBody .audit-child > td:first-child { padding-left: 1.5rem; }
+#auditBody .audit-child { background: #f8f9fa; }
+/* A child that matched the filters is marked by a badge and a bold key; the others recede. */
+#auditBody .audit-match .audit-key { font-weight: 700; }
+#auditBody .audit-dim td { color: #5c636a; font-size: 0.875em; }
+@media (max-width: 767.98px) {
+  #auditTable thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  #auditTable, #auditTable tbody, #auditTable tr, #auditTable td { display: block; }
+  #auditTable tr { border-bottom: 2px solid #dee2e6; padding: .25rem 0; }
+  #auditTable td { border: 0; }
+  #auditTable td.audit-empty { display: none; }
+  #auditTable td[data-label]::before { content: attr(data-label) ": "; font-weight: 600; }
+  /* The indent of a change within its action: a left border, not colour alone. */
+  #auditBody .audit-child { border-left: 4px solid var(--lumen-primary); margin-left: .75rem; }
+  #auditBody .audit-child > td:first-child { padding-left: .25rem; }
+}
 </style>
 {% endblock %}
 
@@ -132,8 +154,8 @@
 <script>
 (function () {
   // Filters, paging and order all live in the query string, which is also what the API takes.
-  const FILTERS = ['category', 'actor', 'target_type', 'target', 'involves', 'q', 'from', 'to'];
-  const PICKED = ['user', 'project', 'group'];  // target types chosen from a typeahead
+  const FILTERS = ['target', 'id', 'actor', 'key', 'involves', 'q', 'from', 'to'];
+  const PICKED = ['user', 'project', 'group'];  // targets whose id is chosen from a typeahead
   const params = new URLSearchParams(location.search);
   const state = {};
   FILTERS.forEach(k => { state[k] = params.get(k) || ''; });
@@ -152,11 +174,11 @@
   const errEl = $('f-error');
 
   // The picked uuid of each typeahead; typing again clears it.
-  const picked = { actor: '', involves: '', target: '' };
-  // The visible label of each applied uuid (state.actor, state.involves, state.target), so
-  // that redrawing the controls from the applied filters shows the user they really hold.
-  const applied = { actor: '', involves: '', target: '' };
-  const PICKERS = ['actor', 'involves', 'target'];
+  const picked = { actor: '', involves: '', id: '' };
+  // The visible label of each applied uuid (state.actor, state.involves, state.id), so
+  // that redrawing the controls from the applied filters shows what they really hold.
+  const applied = { actor: '', involves: '', id: '' };
+  const PICKERS = ['actor', 'involves', 'id'];
 
   function el(tag, cls, text) {
     const node = document.createElement(tag);
@@ -176,20 +198,19 @@
   }
   const pickers = {};
   PICKERS.forEach(name => { pickers[name] = pickerSetup(name, '/admin/api/users/search?q='); });
-  const targetSearch = pickers.target;
+  const idSearch = pickers.id;
 
-  function showTargetControls() {
-    const type = $('f-target-type').value;
-    $('f-model-box').hidden = type !== 'model';
-    $('f-target-box').hidden = !type || type === 'model';
-    const labels = { user: 'Target user', project: 'Target project', group: 'Target group',
-                     key: 'Key ID', config: 'Config path prefix' };
-    $('f-target-label').textContent = labels[type] || 'Target';
-    $('f-target').placeholder = PICKED.includes(type) ? 'Type a name…' : '';
-    // A search still pending for the previous type must not offer its results for this one.
-    targetSearch.search.reset();
-    targetSearch.searchUrl = type === 'user' ? '/admin/api/users/search?q='
-      : PICKED.includes(type) ? `/admin/api/audit/targets?type=${type}&q=`
+  function showIdControls() {
+    const target = $('f-target').value;
+    $('f-model-box').hidden = target !== 'model';
+    $('f-id-box').hidden = !target || target === 'model';
+    const labels = { user: 'User', project: 'Project', group: 'Group', key: 'Key ID', config: 'Config section' };
+    $('f-id-label').textContent = labels[target] || 'ID';
+    $('f-id').placeholder = PICKED.includes(target) ? 'Type a name…' : '';
+    // A search still pending for the previous target must not offer its results for this one.
+    idSearch.search.reset();
+    idSearch.searchUrl = target === 'user' ? '/admin/api/users/search?q='
+      : PICKED.includes(target) ? `/admin/api/audit/targets?type=${target}&q=`
       : '';
   }
   function showActorControls() { $('f-actor-box').hidden = $('f-actor-mode').value !== 'user'; }
@@ -197,21 +218,21 @@
   // Redraw every control from the applied filters: each picker's uuid with its label.
   function setControls() {
     PICKERS.forEach(name => pickers[name].search.reset());
-    $('f-category').value = state.category;
+    $('f-target').value = state.target;
     $('f-actor-mode').value = state.actor === 'system' ? 'system' : state.actor ? 'user' : '';
     picked.actor = state.actor === 'system' ? '' : state.actor;
     $('f-actor').value = picked.actor ? applied.actor : '';
     picked.involves = state.involves;
     $('f-involves').value = picked.involves ? applied.involves : '';
-    $('f-target-type').value = state.target_type;
-    picked.target = PICKED.includes(state.target_type) ? state.target : '';
-    $('f-target').value = PICKED.includes(state.target_type) ? (picked.target ? applied.target : '') : state.target;
-    $('f-model').value = state.target_type === 'model' ? state.target : '';
+    picked.id = PICKED.includes(state.target) ? state.id : '';
+    $('f-id').value = PICKED.includes(state.target) ? (picked.id ? applied.id : '') : state.id;
+    $('f-model').value = state.target === 'model' ? state.id : '';
+    $('f-key').value = state.key;
     $('f-q').value = state.q;
     $('f-from').value = state.from;
     $('f-to').value = state.to;
     showActorControls();
-    showTargetControls();
+    showIdControls();
   }
 
   // After a load, name the users, projects and groups the filters hold (they are uuids in the URL).
@@ -221,25 +242,22 @@
     const label = ref => ref ? (ref.email || ref.name) : '';
     applied.actor = state.actor && state.actor !== 'system' ? label(refs['user:' + state.actor]) : '';
     applied.involves = state.involves ? label(refs['user:' + state.involves]) : '';
-    applied.target = PICKED.includes(state.target_type) && state.target
-      ? label(refs[state.target_type + ':' + state.target]) : '';
+    applied.id = PICKED.includes(state.target) && state.id ? label(refs[state.target + ':' + state.id]) : '';
     // Only where the control still holds the applied uuid: never relabel a newer pick.
     PICKERS.forEach(name => {
-      if (picked[name] && picked[name] === (name === 'target' ? state.target : state[name])) {
-        $('f-' + name).value = applied[name];
-      }
+      if (picked[name] && picked[name] === state[name]) $('f-' + name).value = applied[name];
     });
   }
 
   function readControls() {
-    const type = $('f-target-type').value;
+    const target = $('f-target').value;
     const mode = $('f-actor-mode').value;
     const next = {
-      category: $('f-category').value,
+      target,
+      id: target === 'model' ? $('f-model').value
+        : PICKED.includes(target) ? picked.id : target ? $('f-id').value.trim() : '',
       actor: mode === 'system' ? 'system' : mode === 'user' ? picked.actor : '',
-      target_type: type,
-      target: type === 'model' ? $('f-model').value
-        : PICKED.includes(type) ? picked.target : $('f-target').value.trim(),
+      key: $('f-key').value.trim(),
       involves: picked.involves,
       q: $('f-q').value.trim(),
       from: $('f-from').value,
@@ -249,14 +267,14 @@
     const unpicked = [
       mode === 'user' && $('f-actor').value.trim() && !picked.actor,
       $('f-involves').value.trim() && !picked.involves,
-      PICKED.includes(type) && $('f-target').value.trim() && !picked.target,
+      PICKED.includes(target) && $('f-id').value.trim() && !picked.id,
     ].some(Boolean);
     return unpicked ? null : next;
   }
 
   $('f-actor-mode').addEventListener('change', showActorControls);
-  $('f-target-type').addEventListener('change', () => {
-    $('f-target').value = ''; picked.target = ''; showTargetControls();
+  $('f-target').addEventListener('change', () => {
+    $('f-id').value = ''; picked.id = ''; showIdControls();
   });
   $('auditFilters').addEventListener('submit', e => {
     e.preventDefault();
@@ -282,22 +300,24 @@
     load();
   });
 
-  // A target clicked in the table is added to the applied filters; anything edited in the
+  // A filter clicked in the table is added to the applied filters; anything edited in the
   // form but not applied is dropped, so every control again shows what the request sends.
-  function applyTarget(type, ref, ent) {
-    state.target_type = type;
-    state.target = ref;
-    applied.target = PICKED.includes(type) ? (ent.email || ent.name) : '';
+  function applyFilter(changes, focusId) {
+    Object.assign(state, changes);
     errEl.hidden = true;
     setControls();
     page = 1;
     load();
-    $('f-target-type').focus();
+    $(focusId).focus();
+  }
+  function applyId(target, id, ref) {
+    applied.id = PICKED.includes(target) ? (ref.email || ref.name) : '';
+    applyFilter({ target, id }, 'f-target');
   }
 
   // ── Rendering ──────────────────────────────────────────────────────────
   // A reference as text, or as a link when it still resolves. Never innerHTML:
-  // names and messages are user-supplied.
+  // names and values are user-supplied.
   function refNode(ref) {
     if (!ref.url) return el('span', '', ref.name);
     const a = el('a', '', ref.name);
@@ -306,21 +326,45 @@
   }
 
   const TOKEN = /\[(user|project|group):([^\]\s]+)\]/g;
-  function messageNodes(message, refs) {
+  function valueNodes(text, refs) {
     const nodes = [];
     let last = 0;
-    for (const m of message.matchAll(TOKEN)) {
-      if (m.index > last) nodes.push(document.createTextNode(message.slice(last, m.index)));
+    for (const m of text.matchAll(TOKEN)) {
+      if (m.index > last) nodes.push(document.createTextNode(text.slice(last, m.index)));
       const ref = refs[m[1] + ':' + m[2]];
       nodes.push(ref ? refNode(ref) : document.createTextNode(m[0]));
       last = m.index + m[0].length;
     }
-    if (last < message.length) nodes.push(document.createTextNode(message.slice(last)));
+    if (last < text.length) nodes.push(document.createTextNode(text.slice(last)));
     return nodes;
   }
 
+  function cell(label, cls) {
+    const td = el('td', cls);
+    td.dataset.label = label;
+    return td;
+  }
+  // Empty cells are left out of the stacked (phone) layout.
+  function finish(td) {
+    if (!td.childNodes.length) td.classList.add('audit-empty');
+    return td;
+  }
+
+  async function copyText(text) {
+    if (navigator.clipboard) return navigator.clipboard.writeText(text);
+    const ta = el('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    if (!ok) throw new Error('copy failed');
+  }
+
   function whoCell(entry, refs) {
-    const td = el('td');
+    const td = cell('Who');
     if (!entry.actor) { td.appendChild(el('span', 'text-muted', 'System')); return td; }
     const ref = refs[entry.actor];
     td.appendChild(refNode(ref));
@@ -328,47 +372,124 @@
     return td;
   }
 
-  function targetCell(entry, refs) {
-    const td = el('td');
-    if (!entry.target_type) { td.textContent = '—'; return td; }
-    td.append(el('span', 'text-muted small', entry.target_type), ' ');
-    if (!entry.target) return td;
-    const ref = refs[entry.target];
-    // Only what still exists can be filtered on: an erased user or a deleted thing shows as text.
-    if (!ref.url && ref.type !== 'config') { td.appendChild(el('span', '', ref.name)); return td; }
-    const btn = el('button', 'btn btn-link btn-sm', ref.name);
+  // ``parentRef``: the object of the action a change belongs to; a change to that same
+  // object names it again but leaves its controls to the action's row.
+  function idCell(entry, refs, parentRef) {
+    const td = cell('ID');
+    if (!entry.ref) return finish(td);
+    const ref = refs[entry.ref];
+    td.appendChild(refNode(ref));
+    // Only what still exists can be filtered on: an erased user or a deleted thing is plain text.
+    if (!entry.id || (!ref.url && ref.type !== 'config') || entry.ref === parentRef) return td;
+    const filter = el('button', 'btn btn-link btn-sm ms-1');
+    filter.type = 'button';
+    filter.setAttribute('aria-label', `Show changes to ${entry.target} ${ref.name}`);
+    filter.appendChild(el('i', 'bi bi-funnel')).setAttribute('aria-hidden', 'true');
+    filter.addEventListener('click', () => applyId(entry.target, entry.id, ref));
+    td.appendChild(filter);
+    if (entry.target === 'config' || entry.target === 'model') return td;  // the name is the id
+    const copy = el('button', 'btn btn-link btn-sm ms-1');
+    copy.type = 'button';
+    copy.setAttribute('aria-label', `Copy ${entry.target} ID of ${ref.name}`);
+    copy.appendChild(el('i', 'bi bi-clipboard')).setAttribute('aria-hidden', 'true');
+    copy.addEventListener('click', async () => {
+      let msg = 'ID copied to clipboard';
+      try { await copyText(entry.id); } catch (_) { msg = 'Copy failed'; }
+      const status = $('copyStatus');
+      status.textContent = '';
+      setTimeout(() => { status.textContent = msg; }, 50);
+    });
+    td.appendChild(copy);
+    return td;
+  }
+
+  function keyCell(entry) {
+    const td = cell('Key');
+    if (!entry.key) return finish(td);
+    const btn = el('button', 'btn btn-link btn-sm audit-key', entry.key);
     btn.type = 'button';
-    btn.setAttribute('aria-label', `Show changes to ${entry.target_type} ${ref.name}`);
-    btn.addEventListener('click', () => applyTarget(entry.target_type, entry.target_ref, ref));
+    btn.setAttribute('aria-label', `Show changes with key ${entry.key}`);
+    btn.addEventListener('click', () => applyFilter({ key: entry.key }, 'f-key'));
     td.appendChild(btn);
     return td;
   }
 
-  function renderRows(data) {
-    tbody.replaceChildren();
-    if (!data.entries.length) {
-      const td = el('td', 'text-center text-muted py-3', 'No audit log entries match.');
-      td.colSpan = 5;
-      tbody.appendChild(el('tr')).appendChild(td);
-      return;
-    }
-    for (const entry of data.entries) {
-      const tr = el('tr');
-      const time = el('td', 'text-nowrap');
+  function valueCell(label, text, refs) {
+    const td = cell(label, 'audit-value');
+    if (text) td.append(...valueNodes(text, refs));
+    return finish(td);
+  }
+
+  function rowFor(entry, refs, parent) {
+    const child = Boolean(parent);
+    const tr = el('tr', child ? 'audit-child' : 'audit-action');
+    const time = cell('Time', 'text-nowrap');
+    if (child) {
+      time.appendChild(el('span', 'text-muted', '└')).setAttribute('aria-hidden', 'true');
+      time.appendChild(el('span', 'visually-hidden', 'Change in the action above'));
+    } else {
       const span = el('span', 'local-datetime');
       span.dataset.utc = entry.time;
       time.appendChild(span);
-      tr.appendChild(time);
-      tr.appendChild(whoCell(entry, data.refs));
-      tr.appendChild(targetCell(entry, data.refs));
-      tr.appendChild(el('td')).appendChild(el('span', 'badge text-bg-secondary', entry.category));
-      const msg = el('td', 'audit-message');
-      msg.append(...messageNodes(entry.message, data.refs));
-      tr.appendChild(msg);
-      tbody.appendChild(tr);
     }
+    tr.appendChild(time);
+    tr.appendChild(child ? finish(cell('Who')) : whoCell(entry, refs));
+    tr.appendChild(cell('Target')).textContent = entry.target;
+    tr.appendChild(idCell(entry, refs, parent && parent.ref));
+    tr.appendChild(keyCell(entry));
+    tr.appendChild(valueCell('Old value', entry.old_value, refs));
+    tr.appendChild(valueCell('New value', entry.new_value, refs));
+    tr.appendChild(valueCell('Note', entry.note, refs));
+    return tr;
+  }
+
+  // Every disclosure button on the page, so Expand all / Collapse all can drive them.
+  let toggles = [];
+  function setExpanded(btn, open) {
+    btn.setAttribute('aria-expanded', String(open));
+    btn.querySelector('.audit-caret').textContent = open ? '▾' : '▸';
+    btn.getAttribute('aria-controls').split(' ').forEach(id => { $(id).hidden = !open; });
+  }
+
+  function renderRows(data) {
+    tbody.replaceChildren();
+    toggles = [];
+    if (!data.actions.length) {
+      const td = el('td', 'text-center text-muted py-3', 'No audit log entries match.');
+      td.colSpan = 8;
+      tbody.appendChild(el('tr')).appendChild(td);
+      return;
+    }
+    data.actions.forEach((action, i) => {
+      const tr = rowFor(action, data.refs, null);
+      tbody.appendChild(tr);
+      if (!action.children.length) return;
+      const ids = action.children.map((_, j) => `audit-${i}-${j}`);
+      const btn = el('button', 'btn btn-sm btn-outline-secondary audit-toggle d-block mt-1');
+      btn.type = 'button';
+      btn.setAttribute('aria-controls', ids.join(' '));
+      btn.appendChild(el('span', 'audit-caret', '▸')).setAttribute('aria-hidden', 'true');
+      const n = action.children.length;
+      btn.append(` ${n} change${n === 1 ? '' : 's'}`);
+      btn.addEventListener('click', () => setExpanded(btn, btn.getAttribute('aria-expanded') !== 'true'));
+      tr.firstChild.appendChild(btn);
+      action.children.forEach((child, j) => {
+        const row = rowFor(child, data.refs, action);
+        row.id = ids[j];
+        if (data.filtered) {
+          row.classList.add(child.match ? 'audit-match' : 'audit-dim');
+          if (child.match) row.firstChild.appendChild(el('span', 'badge text-bg-dark ms-1', 'match'));
+        }
+        tbody.appendChild(row);
+      });
+      toggles.push(btn);
+      // Filtered, an action opens on the changes that matched; otherwise it starts collapsed.
+      setExpanded(btn, data.filtered && action.children.some(c => c.match));
+    });
     window.renderLocalDatetimes(tbody);
   }
+  $('expandAll').addEventListener('click', () => toggles.forEach(b => setExpanded(b, true)));
+  $('collapseAll').addEventListener('click', () => toggles.forEach(b => setExpanded(b, false)));
 
   function renderPagination(total) {
     paginationEl.replaceChildren();
@@ -421,9 +542,9 @@
         $('perPage').value = String(perPage);
         const first = (data.page - 1) * data.per_page + 1;
         const last = Math.min(data.page * data.per_page, data.total);
-        rangeLabel.textContent = !data.total ? 'No entries found'
-          : !data.entries.length ? `Page ${data.page.toLocaleString()} is past the last of ${data.total.toLocaleString()} entries`
-          : `Showing ${first.toLocaleString()} to ${last.toLocaleString()} of ${data.total.toLocaleString()} entries`;
+        rangeLabel.textContent = !data.total ? 'No actions found'
+          : !data.actions.length ? `Page ${data.page.toLocaleString()} is past the last of ${data.total.toLocaleString()} actions`
+          : `Showing ${first.toLocaleString()} to ${last.toLocaleString()} of ${data.total.toLocaleString()} actions`;
         fillPickerLabels(data.refs);
         renderRows(data);
         renderPagination(data.total);
