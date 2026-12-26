@@ -29,11 +29,13 @@ from lumen.services.audit import (
     audit_action,
     config_changes,
     group_ref,
+    has_url_secret,
     project_ref,
     record_audit,
     record_changes,
     record_config_change,
     redact_emails,
+    strip_url_secrets,
     text_change,
     user_ref,
 )
@@ -188,6 +190,23 @@ def test_an_unknown_target_is_refused_by_the_database(app):
         with pytest.raises(IntegrityError):
             db.session.commit()
         db.session.rollback()
+
+
+def test_a_child_row_is_refused_as_a_parent(app):
+    """Actions nest one level only: erasure deletes children then parents, so a grandchild would be left behind."""
+    with app.app_context():
+        user = _user()
+        signup = record_audit(user, "signup", actor=user)
+        child = record_audit(("config", "app"), "app.name", "A", "B", part_of=signup)
+        with pytest.raises(ValueError, match="one level only"):
+            record_audit(("config", "app"), "app.x", 1, 2, part_of=child)
+        with pytest.raises(ValueError, match="one level only"):
+            record_changes(("config", "app"), {"app.x": (1, 2)}, parent=child)
+        with pytest.raises(ValueError, match="one level only"):
+            record_changes(("config", "app"), {}, parent=child)
+        db.session.commit()
+        assert [parent[3] for parent, _ in audit_tree()] == ["signup"]
+        assert_no_childless_parents()
 
 
 def test_a_child_takes_its_parents_actor_and_time(app):
@@ -353,6 +372,63 @@ def test_emails_are_redacted_in_every_column(app):
 ])
 def test_redact_emails(text, redacted):
     assert redact_emails(text) == redacted
+
+
+URL_SECRET = "demo-secret-Q4W7"
+
+
+@pytest.mark.parametrize("url", [
+    f"https://example.com/v1?api_key={URL_SECRET}",
+    f"https://example.com/v1#{URL_SECRET}",
+    f"https://user:{URL_SECRET}@example.com/v1",
+])
+def test_a_url_with_credentials_never_reaches_a_row(app, url):
+    """User info, a query or a fragment can carry a credential: kept out of keys, values, ids and notes."""
+    with app.app_context():
+        record_changes(("model", "m1"), {"endpoint": (None, url)})
+        record_changes(("model", "m1"), {"endpoint": (url, url + "x")})
+        record_audit(("model", url), f"endpoints[{url}].weight", 1, 2, note=f"via {url}")
+        db.session.commit()
+        rows = audit_rows()
+        assert [r[4:6] for r in rows[:2]] == [(None, "(set)"), (None, "(changed)")]
+        assert rows[2][2:] == (None, "endpoints[https://example.com/v1].weight", "1", "2",
+                               "via https://example.com/v1")
+        assert_audit_free_of(URL_SECRET)
+
+
+def test_a_plain_url_is_shown(app):
+    with app.app_context():
+        record_changes(("model", "m1"), {"endpoint": ("https://a.example/v1", "https://b.example/v1")})
+        db.session.commit()
+        assert audit_rows()[0][4:6] == ("https://a.example/v1", "https://b.example/v1")
+
+
+def test_config_endpoint_urls_with_credentials_are_keyed_without_them(app):
+    """Rotating the key of an endpoint whose URL carries one, and editing that URL, leaks neither."""
+    url = f"https://example.com/v1?api_key={URL_SECRET}"
+    old = {"models": [_model("m1", url=url, api_key=KEY_A)]}
+    rotated = {"models": [_model("m1", url=url, api_key=KEY_B)]}
+    edited = {"models": [{**_model("m1"), "endpoints": [{"url": url, "api_key": KEY_B, "weight": 1}]}]}
+    _config_rows(app, old, rotated)
+    _config_rows(app, rotated, edited)
+    plain = {"models": [{**_model("m1"), "url": "https://example.com/v1"}]}
+    _config_rows(app, plain, {"models": [{**_model("m1"), "url": url}]})
+    with app.app_context():
+        assert [r[3:6] for r in audit_rows()] == [
+            ("endpoints[https://example.com/v1].api_key", None, "(changed)"),
+            ("endpoints[https://example.com/v1].weight", None, "1"),
+            ("url", None, "(changed)"),
+        ]
+        assert_audit_free_of(URL_SECRET, KEY_A, KEY_B)
+
+
+def test_the_url_scan_is_linear():
+    texts = ["a" * (1 << 20), "a" * (1 << 20) + "://", ("a" * 50 + "://") * 20000, ":" * (1 << 20)]
+    start = time.perf_counter()
+    for text in texts:
+        assert not has_url_secret(text)
+        assert strip_url_secrets(text) == text
+    assert time.perf_counter() - start < 2
 
 
 def test_the_email_scan_is_linear():
@@ -621,6 +697,33 @@ def test_a_model_list_keyed_by_position_is_still_model_rows(app):
     new = {"models": [{"name": "same", "x": 1}, {"name": "same", "x": 3}]}
     count, tree = _config_rows(app, old, new)
     assert tree == [((None, "model", "1", "x", "2", "3", None), [])]
+
+
+@pytest.mark.parametrize("empty", [[], None])
+def test_a_first_or_last_model_is_one_plain_model_row(app, empty):
+    """``models: []`` (or null) gaining its first model, or losing its last, is only the model's row."""
+    one = {"rate_limiting": {"chat": "60/minute"}, "models": [_model("m1")]}
+    none = {"rate_limiting": {"chat": "60/minute"}, "models": empty}
+    assert _config_rows(app, none, one) == (1, [((None, "model", "m1", "created", None, None, None), [])])
+    with app.app_context():
+        db.session.execute(db.delete(AuditLog))
+        db.session.commit()
+    assert _config_rows(app, one, none) == (1, [((None, "model", "m1", "deleted", None, None, None), [])])
+
+
+def test_a_first_endpoint_is_only_its_own_rows(app):
+    old = {"models": [{**_model("m1"), "endpoints": []}]}
+    count, tree = _config_rows(app, old, {"models": [_model("m1", api_key=KEY_A)]})
+    with app.app_context():
+        assert sorted(r[3] for r in audit_rows()) == ["config save", "endpoints[http://a/v1].api_key",
+                                                      "endpoints[http://a/v1].url"]
+        assert_audit_free_of(KEY_A)
+
+
+def test_an_emptied_section_that_is_removed_is_still_a_change(app):
+    """Only an empty value that gains or loses items is folded away; ``[]`` → absent is a change of its own."""
+    count, tree = _config_rows(app, {"app": {"x": []}}, {"app": {}})
+    assert tree == [((None, "config", "app", "app.x", "[]", None, None), [])]
 
 
 def test_a_models_section_that_is_not_a_list_is_a_config_row(app):

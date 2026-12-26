@@ -1065,7 +1065,7 @@ def _erase_entity(entity_uuid, yes):
     for name in orphaned:
         click.echo(f"  group left without an owner: {name}")
 
-    # An audit row's target and message are not foreign keys, so they are checked on both dialects.
+    # An audit row's target_ref and value columns are not foreign keys, so they are checked on both dialects.
     left = {"audit_logs": audit_leftovers(entity_id, user.uuid, key_refs)}
     if not postgres:
         # SQLite enforces no foreign keys here: a leftover row would point at a deleted id.

@@ -102,10 +102,10 @@ def _target(target):
 
     An Entity (user or project), Group, APIKey or ModelConfig gives its kind and
     public id; a ``(kind, ref)`` tuple is taken as-is; a bare kind has no id. An id
-    holding an email address (a model named after someone) is dropped.
+    holding an email address (a model named after someone) or a URL with credentials is dropped.
     """
     kind, ref = _kind_and_ref(target)
-    return kind, None if ref is None or _email_spans(ref) else ref[:128]
+    return kind, None if ref is None or _email_spans(ref) or has_url_secret(ref) else ref[:128]
 
 
 def _kind_and_ref(target):
@@ -157,6 +157,53 @@ def redact_emails(text):
     parts, last = [], 0
     for start, end in spans:
         parts += [text[last:start], EMAIL_PLACEHOLDER]
+        last = end
+    return "".join(parts) + text[last:]
+
+
+_URL_CHARS_STOP = frozenset(" \t\r\n[](),;'\"<>")
+
+
+def _urls(text):
+    """``(start, end)`` of every ``scheme://…`` URL in ``text``, in one linear pass."""
+    spans = []
+    sep = text.find("://")
+    while sep != -1:
+        start, floor = sep, spans[-1][1] if spans else 0
+        while start > floor and (text[start - 1].isalnum() or text[start - 1] in "+.-"):
+            start -= 1
+        end = sep + 3
+        while end < len(text) and text[end] not in _URL_CHARS_STOP:
+            end += 1
+        if start < sep and text[start].isalpha():
+            spans.append((start, end))
+        sep = text.find("://", end)
+    return spans
+
+
+def _url_parts(url):
+    """``(url without credentials, whether it had any)``: user info, query and fragment are credentials."""
+    scheme, _, rest = url.partition("://")
+    cut = min((i for i in (rest.find("/"), rest.find("?"), rest.find("#")) if i != -1), default=len(rest))
+    authority, tail = rest[:cut], rest[cut:]
+    path = tail.split("?", 1)[0].split("#", 1)[0]
+    host = authority.rpartition("@")[2]
+    return f"{scheme}://{host}{path}", "@" in authority or len(path) != len(tail)
+
+
+def has_url_secret(text):
+    """Whether ``text`` holds a URL with user info, a query or a fragment (which can carry a credential)."""
+    return isinstance(text, str) and any(_url_parts(text[a:b])[1] for a, b in _urls(text))
+
+
+def strip_url_secrets(text):
+    """``text`` with the user info, query and fragment of every URL removed."""
+    spans = _urls(text)
+    if not spans:
+        return text
+    parts, last = [], 0
+    for start, end in spans:
+        parts += [text[last:start], _url_parts(text[start:end])[0]]
         last = end
     return "".join(parts) + text[last:]
 
@@ -222,7 +269,7 @@ def _bounded(text):
 def _text(value):
     """A key, value or note as stored: rendered, emails redacted, bounded; None when blank."""
     text = _render(value)
-    return None if text is None else _bounded(redact_emails(text))
+    return None if text is None else _bounded(redact_emails(strip_url_secrets(text)))
 
 
 def _blank(value):
@@ -237,10 +284,14 @@ def _masked(old, new):
 
 
 def _values(key, old, new):
-    """The stored ``(old_value, new_value)`` of a change to ``key``: masked when secret."""
+    """The stored ``(old_value, new_value)`` of a change to ``key``: masked when secret, or a URL with credentials."""
     if (isinstance(key, str) and _is_secret(key)) or isinstance(old, _Hidden) or isinstance(new, _Hidden):
         return _masked(old.value if isinstance(old, _Hidden) else old,
                        new.value if isinstance(new, _Hidden) else new)
+    old_text, new_text = _render(old), _render(new)
+    if has_url_secret(old_text) or has_url_secret(new_text):
+        # A URL carrying a credential in its user info or query is shown only as changed.
+        return _masked(old_text, new_text)
     return _text(old), _text(new)
 
 
@@ -288,6 +339,12 @@ def _fields(target, key, old, new, note):
             "new_value": new_value, "note": _text(note)}
 
 
+def _check_parent(parent):
+    """Refuse a child row as a parent: actions nest one level only, which erasure relies on."""
+    if isinstance(parent, AuditLog) and parent.part_of is not None:
+        raise ValueError("an audit child row cannot be a parent: actions nest one level only")
+
+
 def record_audit(target, key=None, old=None, new=None, note=None, actor=None, part_of=None, created_at=None):
     """Add one audit row to the session and return it; the caller's commit writes it.
 
@@ -302,8 +359,10 @@ def record_audit(target, key=None, old=None, new=None, note=None, actor=None, pa
 
     ``part_of`` makes the row a child: of an added parent row, whose actor and
     ``created_at`` it takes, or of an audit_action collector, which keeps the row
-    until its block ends (the function then returns None).
+    until its block ends (the function then returns None). A child row is refused
+    as ``part_of`` (ValueError): actions nest one level only.
     """
+    _check_parent(part_of)
     fields = _fields(target, key, old, new, note)
     if isinstance(part_of, AuditAction):
         part_of.rows.append(fields)
@@ -326,14 +385,16 @@ def record_changes(target, changes, action=None, note=None, actor=None, parent=N
     a key repeats (one ``group`` per membership). Unchanged fields are dropped, then:
 
     - nothing left: nothing is written;
-    - with ``parent`` (an added row or an audit_action collector): every change is
-      added as its child, each with ``note``;
+    - with ``parent`` (an added parent row or an audit_action collector): every
+      change is added as its child, each with ``note``; ``action`` is not used, and
+      a child row as ``parent`` raises ValueError;
     - one left and no ``action``: one plain row with ``note``;
     - otherwise: a parent row (``key=action``, ``updated`` when none is given, with
       ``note``) and one child per change, all sharing one ``created_at`` and actor.
 
     Never commits. Returns the rows added to the session (none for a collector).
     """
+    _check_parent(parent)
     pairs = changes.items() if isinstance(changes, Mapping) else changes
     changed = [(key, pair) for key, pair in pairs if pair[0] != pair[1]]
     if not changed:
@@ -390,13 +451,16 @@ def _list_key(items):
 
     A list of mappings that all carry a unique ``name`` (models) is keyed by it, one
     that all carry a unique ``url`` (endpoints) by that, so a reorder is no change and
-    a path names the model or endpoint. Anything else, or a key holding an email
-    address, is keyed by position.
+    a path names the model or endpoint. A URL is used without its user info, query
+    and fragment, which can carry a credential. Anything else, or a key holding an
+    email address, is keyed by position.
     """
     for field in ("name", "url"):
         keys = [item.get(field) if isinstance(item, Mapping) else None for item in items]
-        if (all(isinstance(k, str) and not _names_someone(k) for k in keys)
-                and len(set(keys)) == len(keys)):
+        if not all(isinstance(k, str) for k in keys):
+            continue
+        keys = [strip_url_secrets(k) for k in keys]
+        if not any(_names_someone(k) for k in keys) and len(set(keys)) == len(keys):
             return keys
     return [str(i) for i in range(len(items))]
 
@@ -424,7 +488,7 @@ def _flatten(value, path, out):
             _flatten(item, f"{path}[{key}]", out)
     elif value is None or value == {} or value == []:
         out[path] = _Literal("null" if value is None else "{}" if value == {} else "[]")
-    elif _names_someone(value) or (isinstance(value, list) and any(_names_someone(v) for v in value)):
+    elif any(_names_someone(v) or has_url_secret(v) for v in (value if isinstance(value, list) else [value])):
         out[path] = _Hidden(value)
     else:
         out[path] = value
@@ -438,7 +502,8 @@ def config_changes(old, new):
     are keyed as in ``_list_key`` (``models[m1].endpoints[http://a].api_key``), and
     lists of plain values stay one value. A path only on one side is paired with an
     unset value (blank), which differs from an explicit null (``null``), ``{}`` and
-    ``[]``. Secret paths, paths that name users (IDENTITY_PATHS) and any key or value
+    ``[]``; an empty value that gains items (``models: []`` → a model), or the
+    reverse, is reported only through the items' paths. Secret paths, paths that name users (IDENTITY_PATHS) and any key or value
     holding an email address are opaque: they show only as (set), (changed) or
     (cleared). Paths follow the order of ``new``, then those only in ``old``.
     """
@@ -446,7 +511,27 @@ def config_changes(old, new):
     after = _flatten(new, "", {}) if new else {}
     paths = list(after) + [p for p in before if p not in after]
     changes = {p: (before.get(p, _UNSET), after.get(p, _UNSET)) for p in paths}
-    return {p: pair for p, pair in changes.items() if pair[0] != pair[1]}
+    return {p: pair for p, pair in changes.items()
+            if pair[0] != pair[1] and not _placeholder_for(p, pair, before, after)}
+
+
+_PLACEHOLDERS = (_Literal("[]"), _Literal("{}"), _Literal("null"))
+
+
+def _expanded(flat, path):
+    return any(p.startswith((path + "[", path + ".")) for p in flat)
+
+
+def _placeholder_for(path, pair, before, after):
+    """Whether ``pair`` only says that an empty value (``[]``, ``{}``, null) became items, or the reverse.
+
+    ``models: []`` → one model flattens to ``models`` going from ``[]`` to unset plus
+    the model's own paths; those paths already record the change, so the placeholder
+    is not a change of its own.
+    """
+    old, new = pair
+    return ((old in _PLACEHOLDERS and new == _UNSET and _expanded(after, path))
+            or (new in _PLACEHOLDERS and old == _UNSET and _expanded(before, path)))
 
 
 def _model_names(config):
