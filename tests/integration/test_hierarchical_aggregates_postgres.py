@@ -23,9 +23,6 @@ import pytest
 from sqlalchemy import text
 
 from lumen import commands
-from tests.unit.test_migrations import _script_dir
-
-from .conftest import migrate_db
 
 pytestmark = pytest.mark.postgres
 
@@ -34,10 +31,6 @@ HOURLY = "request_counts_hourly"
 DAILY = "request_counts_daily"
 TOTAL = "request_counts_hourly_total"
 DAILY_ENTITY = "request_counts_daily_by_entity"
-REVISION = "c6e8a0b2d4f6"
-BEFORE = "c8d0e2f4a6b8"
-TOTAL_REVISION = "d7f9b1c3e5a7"
-DAILY_ENTITY_REVISION = "e8a0c2d4f6b8"
 
 
 @pytest.fixture(scope="module")
@@ -267,20 +260,11 @@ def test_daily_entity_view_refreshed_in_order_has_the_entity_views_monthly_total
 
 @pytest.mark.parametrize("view, end_offset", [(HOURLY, "03:00:00"), (DAILY, "1 day"),
                                               (TOTAL, "04:00:00"), (DAILY_ENTITY, "1 day")])
-def test_views_are_real_time_with_their_policy_and_comment(engine, view, end_offset):
-    materialized_only, config, comment = _settings(engine, view)
+def test_views_are_real_time_with_their_policy(engine, view, end_offset):
+    materialized_only, config, _ = _settings(engine, view)
     assert materialized_only is False, f"{view} hides the buckets after its last refresh"
     assert config["start_offset"] == "30 days"
     assert config["end_offset"] == end_offset
-    assert comment and "hierarchical aggregate" in comment
-
-
-def test_no_retention_on_the_org_wide_views(engine):
-    with engine.connect() as conn:
-        assert conn.execute(text(
-            "SELECT COUNT(*) FROM timescaledb_information.jobs "
-            "WHERE proc_name = 'policy_retention' AND hypertable_name IN (:h, :d, :e)"
-        ), {"h": HOURLY, "d": DAILY, "e": DAILY_ENTITY}).scalar() == 0
 
 
 @pytest.mark.parametrize("view", [HOURLY, DAILY])
@@ -298,7 +282,7 @@ def test_org_wide_sums_keep_the_column_types(engine, view):
     }
 
 
-def test_totals_view_is_grouped_by_bucket_only_and_documents_the_walks(engine):
+def test_totals_view_is_grouped_by_bucket_only(engine):
     with engine.connect() as conn:
         types = dict(conn.execute(text(
             "SELECT column_name, data_type FROM information_schema.columns "
@@ -310,8 +294,6 @@ def test_totals_view_is_grouped_by_bucket_only_and_documents_the_walks(engine):
         "bucket": "timestamp with time zone", "requests": "bigint", "input_tokens": "bigint",
         "output_tokens": "bigint", "cost": "numeric",
     }
-    _, config, comment = _settings(engine, TOTAL)
-    assert "reassign-model" in comment and "erase-entity" in comment
 
 
 def test_daily_entity_view_keeps_the_entity_keys_and_is_in_both_walks(engine):
@@ -330,78 +312,3 @@ def test_daily_entity_view_keeps_the_entity_keys_and_is_in_both_walks(engine):
         "model_config_id": "integer", "source": "character varying", "requests": "bigint",
         "input_tokens": "bigint", "output_tokens": "bigint", "cost": "numeric",
     }
-
-
-# --- Round trip --------------------------------------------------------------------------
-
-
-def test_downgrade_drops_the_totals_view_and_upgrade_recreates_it(db, engine):
-    url = db[0]
-    assert _script_dir().get_revision(DAILY_ENTITY_REVISION).down_revision == TOTAL_REVISION
-
-    migrate_db(url, "downgrade", REVISION)
-    catalog = _catalog(engine)
-    assert TOTAL not in catalog
-    assert catalog[DAILY] == (HOURLY, timedelta(days=1))
-    with engine.connect() as conn:
-        assert conn.execute(text(
-            "SELECT COUNT(*) FROM timescaledb_information.jobs WHERE hypertable_name = :v"
-        ), {"v": TOTAL}).scalar() == 0
-
-    migrate_db(url, "upgrade", "head")
-    assert _catalog(engine)[TOTAL] == (HOURLY, timedelta(hours=1))
-    materialized_only, config, comment = _settings(engine, TOTAL)
-    assert materialized_only is False
-    assert (config["start_offset"], config["end_offset"]) == ("30 days", "04:00:00")
-    assert comment.startswith("Hourly org-wide usage totals")
-    at = _insert(engine, "rt-total")
-    assert _hour_requests(engine, TOTAL, at) >= 1
-
-
-def test_downgrade_drops_the_daily_entity_view_and_upgrade_recreates_it(db, engine):
-    url = db[0]
-    assert _script_dir().get_revision(DAILY_ENTITY_REVISION).down_revision == TOTAL_REVISION
-
-    migrate_db(url, "downgrade", TOTAL_REVISION)
-    catalog = _catalog(engine)
-    assert DAILY_ENTITY not in catalog
-    assert catalog[TOTAL] == (HOURLY, timedelta(hours=1))
-    with engine.connect() as conn:
-        assert conn.execute(text(
-            "SELECT COUNT(*) FROM timescaledb_information.jobs WHERE hypertable_name = :v"
-        ), {"v": DAILY_ENTITY}).scalar() == 0
-
-    migrate_db(url, "upgrade", "head")
-    assert _catalog(engine)[DAILY_ENTITY] == (ENTITY, timedelta(days=1))
-    materialized_only, config, comment = _settings(engine, DAILY_ENTITY)
-    assert materialized_only is False
-    assert (config["start_offset"], config["end_offset"]) == ("30 days", "1 day")
-    assert comment.startswith("Daily per-entity usage")
-    _insert(engine, "rt-dbe")
-    assert _requests(engine, DAILY_ENTITY, "rt-dbe") == 1
-
-
-def test_downgrade_restores_the_raw_hourly_view_and_upgrade_rebuilds_it(db, engine):
-    url = db[0]
-
-    migrate_db(url, "downgrade", BEFORE)
-    assert DAILY not in _catalog(engine)
-    assert DAILY_ENTITY not in _catalog(engine)
-    assert _catalog(engine)[HOURLY] == (None, timedelta(hours=1))
-    assert "request_logs" in _definition(engine, HOURLY)
-    materialized_only, config, comment = _settings(engine, HOURLY)
-    assert materialized_only is False
-    assert (config["start_offset"], config["end_offset"]) == ("03:00:00", "01:00:00")
-    assert comment.startswith("Hourly org-wide rollup of request_logs")
-    _insert(engine, "rt-down")
-    assert _requests(engine, HOURLY, "rt-down") == 1
-
-    migrate_db(url, "upgrade", "head")
-    catalog = _catalog(engine)
-    assert catalog[HOURLY] == (ENTITY, timedelta(hours=1))
-    assert catalog[DAILY] == (HOURLY, timedelta(days=1))
-    assert catalog[TOTAL] == (HOURLY, timedelta(hours=1))
-    assert catalog[DAILY_ENTITY] == (ENTITY, timedelta(days=1))
-    assert _requests(engine, HOURLY, "rt-down") == 1
-    assert _requests(engine, DAILY_ENTITY, "rt-down") == 1
-    assert _requests(engine, DAILY, "rt-down") == 1

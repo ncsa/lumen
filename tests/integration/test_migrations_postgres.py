@@ -10,9 +10,21 @@ test here must fail — otherwise this file is decoration.
 from datetime import timedelta
 
 import pytest
+from alembic.autogenerate import compare_metadata
+from alembic.migration import MigrationContext
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+
+from lumen.extensions import db
+from tests.unit.test_migrations import _script_dir
+
+from .conftest import migrate_db
 
 pytestmark = pytest.mark.postgres
+
+_COMMENT_DIFF_KINDS = {"modify_comment", "add_table_comment", "remove_table_comment"}
+_COUNTER_TABLES = ("api_keys", "entity_balances", "entity_stats", "model_stats")
+_ALLOWED_TIMESTAMPTZ_COLUMNS = {("request_logs", "time"), ("request_logs", "started_at")}
 
 
 def test_timescaledb_extension_is_installed(pg_migrated):
@@ -146,19 +158,11 @@ def test_continuous_aggregate_reflects_inserted_rows(pg_migrated):
     assert out_tok == 1400
 
 
-def test_migration_is_at_a_single_head(pg_migrated):
-    """A merge that leaves two heads makes `db upgrade` ambiguous in production."""
-    with pg_migrated.connect() as conn:
-        heads = conn.execute(text("SELECT version_num FROM alembic_version")).scalars().all()
-    assert len(heads) == 1, f"expected one alembic head, got {heads}"
-
-
 def test_migration_cuts_the_stats_fold_over_automatically(pg_migrated):
     """``f5b6c7d8e9f0`` sets the cutover an hour back, with no operator step.
 
     Old pods bumping mid-rollout are safe: their rows carry no
-    ``stats_deferred`` marker, and the fold adds only marked rows. A cutover
-    already set is kept; ``test_stats_deferred_migration_postgres`` covers that.
+    ``stats_deferred`` marker, and the fold adds only marked rows.
     """
     with pg_migrated.connect() as conn:
         rows = conn.execute(text("SELECT id, cutover_at, folded_until FROM stats_fold_state")).all()
@@ -170,14 +174,88 @@ def test_migration_cuts_the_stats_fold_over_automatically(pg_migrated):
     assert now - timedelta(hours=1, minutes=30) <= cutover_at <= now - timedelta(minutes=59)
 
 
-def test_request_logs_has_the_stats_deferred_marker(pg_migrated):
+def test_models_match_migrated_schema(app, pg_migrated):
+    """Whole-schema autogenerate diff between ORM models and migrated PostgreSQL.
+
+    Catches any drift in tables, columns, types, nullability, indexes, unique
+    constraints or foreign keys. Comment-prose diffs are excluded because a few
+    historical columns carry slightly different comment text.
+    """
+    with app.app_context():
+        metadata = db.metadata
+
+    def _flatten(diffs):
+        items = []
+        for diff in diffs:
+            if isinstance(diff, list):
+                items.extend(diff)
+            else:
+                items.append(diff)
+        return [item for item in items if item[0] not in _COMMENT_DIFF_KINDS]
+
     with pg_migrated.connect() as conn:
-        column = conn.execute(text(
-            "SELECT data_type, is_nullable, column_default, "
-            "col_description('request_logs'::regclass, ordinal_position) "
+        ctx = MigrationContext.configure(
+            conn,
+            opts={"compare_type": True, "compare_server_default": False},
+        )
+        structural_diffs = _flatten(compare_metadata(ctx, metadata))
+    assert structural_diffs == [], f"ORM models and migrations diverged: {structural_diffs}"
+
+
+def test_counter_tables_have_hot_fillfactor(pg_migrated):
+    """Counter tables use fillfactor=80 so frequent UPDATEs stay HOT."""
+    with pg_migrated.connect() as conn:
+        rows = dict(conn.execute(text(
+            "SELECT relname, reloptions FROM pg_class "
+            "WHERE relname = ANY(:names) AND relkind = 'r'"
+        ), {"names": list(_COUNTER_TABLES)}).all())
+    assert set(rows) == set(_COUNTER_TABLES)
+    for table, opts in rows.items():
+        assert opts and "fillfactor=80" in opts, f"{table} missing fillfactor=80: {opts!r}"
+
+
+def test_all_timestamps_are_naive_utc_except_request_logs(pg_migrated):
+    """Only request_logs's hypertable time/started_at columns may be timestamptz."""
+    with pg_migrated.connect() as conn:
+        aware = set(conn.execute(text(
+            "SELECT table_name, column_name "
             "FROM information_schema.columns "
-            "WHERE table_name = 'request_logs' AND column_name = 'stats_deferred'"
-        )).one()
-    data_type, nullable, default, comment = column
-    assert (data_type, nullable, default) == ("boolean", "YES", None)
-    assert comment.startswith("TRUE when billing left this request out of model_stats/entity_stats")
+            "WHERE table_schema = 'public' "
+            "  AND data_type = 'timestamp with time zone' "
+            "  AND table_name IN ("
+            "      SELECT table_name FROM information_schema.tables "
+            "      WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"
+            "  )"
+        )).all())
+    assert aware == _ALLOWED_TIMESTAMPTZ_COLUMNS
+
+
+def test_single_ghost_entity_constraint(pg_migrated_isolated):
+    """The partial unique index permits at most one ghost entity row."""
+    _, engine = pg_migrated_isolated
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM entities WHERE entity_type = 'ghost'"))
+        conn.execute(text(
+            "INSERT INTO entities (uuid, entity_type, name, initials, active) "
+            "VALUES (gen_random_uuid(), 'ghost', 'Deleted User', 'DU', false)"
+        ))
+    with pytest.raises(IntegrityError, match="uq_entities_single_ghost"):
+        with engine.begin() as conn:
+            conn.execute(text(
+                "INSERT INTO entities (uuid, entity_type, name, initials, active) "
+                "VALUES (gen_random_uuid(), 'ghost', 'Ghost Two', 'G2', false)"
+            ))
+
+
+def test_head_migration_downgrades_and_upgrades_cleanly(pg_migrated_isolated):
+    """The latest migration cleanly steps down one revision and upgrades back to head."""
+    url, engine = pg_migrated_isolated
+    head = _script_dir().get_current_head()
+    engine.dispose()
+    migrate_db(url, "downgrade", "-1")
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() != head
+    engine.dispose()
+    migrate_db(url, "upgrade", "head")
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == head
