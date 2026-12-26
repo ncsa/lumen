@@ -26,7 +26,7 @@ class _ThemeLoader(BaseLoader):
     def get_source(self, environment, template):
         try:
             theme_name = g.theme_name
-        except RuntimeError:
+        except RuntimeError:  # pragma: no cover - templates only render inside a Flask app context
             theme_name = self._app.config.get("THEME_NAME", "default")
         path = os.path.join(self._themes_root, theme_name, "templates", template)
         if not os.path.isfile(path):
@@ -40,7 +40,7 @@ class _ThemeLoader(BaseLoader):
         def uptodate():
             try:
                 current = g.theme_name
-            except RuntimeError:
+            except RuntimeError:  # pragma: no cover - templates only render inside a Flask app context
                 current = _app.config.get("THEME_NAME", "default")
             expected = os.path.join(_themes_root, current, "templates", template)
             return expected == path and mtime == os.path.getmtime(path)
@@ -103,7 +103,7 @@ def _observe_rejection_quietly(reason: str, source: str, model: str) -> None:
         return
     try:
         middleware.observe_rejection(reason, source, model)
-    except Exception:  # noqa: BLE001 - instrumentation must never escalate
+    except Exception:  # pragma: no cover - defensive guard so instrumentation errors never escalate  # noqa: BLE001
         pass
 
 

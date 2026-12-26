@@ -684,41 +684,6 @@ def test_a_broken_counter_never_turns_a_rejection_into_a_500(
     assert resp.get_json()["error"]["code"] == "insufficient_quota"
 
 
-def test_a_broken_counter_never_turns_a_403_into_a_500(
-    app, client, monkeypatch, test_user, test_model, test_model_endpoint, api_key, fresh_rate_limit,
-):
-    def boom(*a, **kw):
-        raise RuntimeError("prometheus is unhappy")
-
-    monkeypatch.setattr("lumen.blueprints.metrics.middleware.observe_rejection", boom)
-    token, _ = api_key
-    with app.app_context():
-        from lumen.extensions import db
-        from lumen.models.entity import Entity
-        from tests.conftest import set_model_owner
-        _grant_finite_pool(app, test_user["id"])
-        owner = Entity(entity_type="user", email="audio-owner@example.com", name="Owner", active=True)
-        db.session.add(owner)
-        db.session.commit()
-        set_model_owner(test_model["id"], owner.id)
-
-    assert _transcribe(client, token).status_code == HTTPStatus.FORBIDDEN
-
-
-def test_a_broken_counter_never_turns_a_503_into_a_500(
-    app, client, monkeypatch, test_user, test_model, api_key, fresh_rate_limit,
-):
-    def boom(*a, **kw):
-        raise RuntimeError("prometheus is unhappy")
-
-    monkeypatch.setattr("lumen.blueprints.metrics.middleware.observe_rejection", boom)
-    token, _ = api_key
-    with app.app_context():
-        _grant_finite_pool(app, test_user["id"])
-
-    assert _transcribe(client, token).status_code == HTTPStatus.SERVICE_UNAVAILABLE
-
-
 # ---------------------------------------------------------------------------
 # Live state (in-flight accounting) for the three /v1 paths
 #

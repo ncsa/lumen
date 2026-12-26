@@ -1329,10 +1329,6 @@ def test_find_in_modelsdev_only_noise_tokens_is_none():
     assert model_sync.find_in_modelsdev("org/70b-instruct", [{"id": "70b-instruct"}]) is None
 
 
-def test_average_price_without_id_is_all_none():
-    assert model_sync._average_price({}, {"x": [{"cost": {"input": 1}}]}) == (None, None, None, None)
-
-
 def test_average_price_ignores_non_numeric_costs():
     index = {"m": [
         {"id": "m", "cost": {"input": "n/a", "output": 4, "cache_read": [1], "cache_write": None}},

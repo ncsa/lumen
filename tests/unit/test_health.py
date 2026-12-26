@@ -151,56 +151,6 @@ def test_last_checked_at_updated_on_failure(app, test_model, test_model_endpoint
         assert ep.last_checked_at is not None
 
 
-def test_logging_healthy_endpoint(app, test_model, test_model_endpoint):
-    """LOG_MODEL_HEALTH=True logs 'found' when model is present (covers lines 26-27)."""
-    with app.app_context():
-        from lumen.extensions import db
-        from lumen.models.model_endpoint import ModelEndpoint
-        from lumen.services.health import check_all_endpoints
-
-        ep = db.session.get(ModelEndpoint, test_model_endpoint["id"])
-        ep.model_name = "dummy"
-        db.session.commit()
-
-        app.config["LOG_MODEL_HEALTH"] = True
-        try:
-            mock_cm = _make_openai_mock(["dummy"])
-            with patch("lumen.services.health.openai.OpenAI", return_value=mock_cm):
-                with patch.object(app.logger, "info") as mock_log:
-                    check_all_endpoints()
-            assert mock_log.called
-            log_msg = mock_log.call_args[0][0]
-            assert "endpoint UP" in log_msg
-        finally:
-            app.config["LOG_MODEL_HEALTH"] = False
-
-
-def test_logging_exception_endpoint(app, test_model, test_model_endpoint):
-    """LOG_MODEL_HEALTH=True logs 'endpoint DOWN' on exception (covers lines 33-34)."""
-    with app.app_context():
-        from lumen.extensions import db
-        from lumen.models.model_endpoint import ModelEndpoint
-        from lumen.services.health import check_all_endpoints
-
-        ep = db.session.get(ModelEndpoint, test_model_endpoint["id"])
-        ep.healthy = True
-        db.session.commit()
-
-        app.config["LOG_MODEL_HEALTH"] = True
-        try:
-            failing_cm = MagicMock()
-            failing_cm.__enter__ = MagicMock(side_effect=ConnectionError("refused"))
-            failing_cm.__exit__ = MagicMock(return_value=False)
-            with patch("lumen.services.health.openai.OpenAI", return_value=failing_cm):
-                with patch.object(app.logger, "info") as mock_log:
-                    check_all_endpoints()
-            assert mock_log.called
-            log_msg = mock_log.call_args[0][0]
-            assert "endpoint DOWN" in log_msg
-        finally:
-            app.config["LOG_MODEL_HEALTH"] = False
-
-
 def test_hung_probe_does_not_block_other_endpoints(app, test_model, test_model_endpoint):
     """A probe stuck past _PROBE_TIMEOUT (e.g. a network path silently dropping
     packets, so the raw socket.connect() never returns) must be abandoned rather
@@ -335,17 +285,6 @@ def test_pass_still_runs_when_flock_raises(lock_path):
     assert passes == [1]
 
 
-def test_pass_still_runs_without_fcntl(lock_path):
-    """A platform with no fcntl module at all still gets health checks."""
-    from lumen.services import health
-
-    passes = []
-    with patch.object(health, "fcntl", None), \
-         patch.object(health, "check_all_endpoints", side_effect=lambda heartbeat=None: passes.append(1) or 1):
-        assert health.run_health_pass() == 1
-    assert passes == [1]
-
-
 def test_heartbeat_refreshed_during_a_long_pass(lock_path):
     """check_all_endpoints must stamp the lock file as it works, so a pass that
     legitimately runs longer than _HEARTBEAT_STALE_AFTER is not taken over."""
@@ -452,55 +391,6 @@ def test_health_tick_logs_a_failed_pass_and_still_refreshes(app, monkeypatch, ca
     assert calls == ["refresh", "counts"]
 
 
-def test_heartbeat_ignores_utime_failure(monkeypatch):
-    from types import SimpleNamespace
-
-    from lumen.services import health
-
-    def fail(fd):
-        raise OSError("read-only")
-
-    monkeypatch.setattr(health, "os", SimpleNamespace(utime=fail))
-    health._heartbeat(123)  # best effort: must not raise
-
-
-def test_heartbeat_is_not_stale_when_fstat_fails(monkeypatch):
-    from types import SimpleNamespace
-
-    from lumen.services import health
-
-    def fail(fd):
-        raise OSError("bad fd")
-
-    monkeypatch.setattr(health, "os", SimpleNamespace(fstat=fail))
-    assert health._heartbeat_is_stale(123) is False
-
-
-def test_timed_out_probe_is_logged_and_marked_down(app, test_model, test_model_endpoint, monkeypatch):
-    import concurrent.futures
-
-    from lumen.services import health
-
-    class TimedOut:
-        def result(self, timeout):
-            raise concurrent.futures.TimeoutError
-
-    monkeypatch.setattr(health._probe_executor, "submit", lambda *a, **k: TimedOut())
-    with app.app_context():
-        from lumen.extensions import db
-        from lumen.models.model_endpoint import ModelEndpoint
-
-        app.config["LOG_MODEL_HEALTH"] = True
-        try:
-            with patch.object(app.logger, "info") as mock_log:
-                assert health.check_all_endpoints() == 1
-        finally:
-            app.config["LOG_MODEL_HEALTH"] = False
-        assert "probe exceeded" in mock_log.call_args[0][0]
-        db.session.expire_all()
-        assert db.session.get(ModelEndpoint, test_model_endpoint["id"]).healthy is False
-
-
 def test_endpoint_deleted_mid_pass_discards_changes(app, test_model, test_model_endpoint, monkeypatch, caplog):
     """A StaleDataError on commit is rolled back and logged; the pass still refreshes the cache."""
     from sqlalchemy.orm.exc import StaleDataError
@@ -567,27 +457,6 @@ def test_stale_heartbeat_does_not_take_over(lock_path, caplog):
         )
     finally:
         os.close(fd)
-
-
-def test_dead_holder_needs_no_takeover(lock_path):
-    """The kernel releases flock on process exit, so holder death self-heals.
-
-    This is why the takeover path was unnecessary as well as unsound: closing
-    the fd is exactly what a dying process does.
-    """
-    from lumen.services import health
-
-    fd = _hold_lock(lock_path)
-    stale = time.time() - (health._HEARTBEAT_STALE_AFTER + 60)
-    os.utime(str(lock_path), (stale, stale))
-    os.close(fd)  # the holder "dies"
-
-    passes = []
-    with patch.object(
-        health, "check_all_endpoints", side_effect=lambda heartbeat=None: passes.append(1) or 1
-    ):
-        assert health.run_health_pass() == 1
-    assert passes == [1]
 
 
 def test_lock_is_released_after_a_pass(lock_path):

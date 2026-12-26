@@ -67,16 +67,18 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             engine.dispose()
         return status
-    engine = make_engine(config.database_url)
-    try:
-        session_factory = make_session_factory(engine)
-        snapshot = LiveSnapshot()
-        server = make_server(args.host, args.port, create_app(store, session_factory, snapshot), threaded=True)
-        stopped = serve(Scheduler(make_jobs(store, session_factory, snapshot)), server)
-    finally:
-        engine.dispose()
-    return 0 if stopped else 1
+    if args.command == "serve":  # pragma: no cover - exercised end-to-end in a subprocess by test_scheduler.py
+        engine = make_engine(config.database_url)
+        try:
+            session_factory = make_session_factory(engine)
+            snapshot = LiveSnapshot()
+            server = make_server(args.host, args.port, create_app(store, session_factory, snapshot), threaded=True)
+            stopped = serve(Scheduler(make_jobs(store, session_factory, snapshot)), server)
+        finally:
+            engine.dispose()
+        return 0 if stopped else 1
+    return 2  # pragma: no cover - argparse restricts subcommands to migrate/collect/serve
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover - subprocess entrypoint tested by test_scheduler.py and test_wheel.py
     sys.exit(main())

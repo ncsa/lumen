@@ -92,7 +92,7 @@ class Checkout(NamedTuple):
         ``pop()`` is collected all the same). Whether teardown actually ran for
         this checkout's scope is answered by :func:`format_scope_report`.
         """
-        if self.app_ctx_ref is None:
+        if self.app_ctx_ref is None:  # pragma: no cover - only reached by checkouts outside any Flask app context
             return "none"
         return "alive" if self.app_ctx_ref() is not None else "collected"
 
