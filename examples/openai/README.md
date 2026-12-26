@@ -12,8 +12,9 @@ client = OpenAI(base_url=f"{base_url}/v1", api_key=api_key)
 ## Prerequisites
 
 - [uv](https://docs.astral.sh/uv/). The script is a uv inline script, so `uv`
-  installs its one dependency (`openai`) on the first run. Without uv,
-  `pip install openai` and run it with `python3 openai_client.py`.
+  installs its one dependency (`openai`) on the first run. Without uv, use
+  Python 3.11 or newer, `pip install openai` and run it with
+  `python3 openai_client.py`.
 - A Lumen API key and the server URL, and a chat model you can use on that server.
 
 ## Settings

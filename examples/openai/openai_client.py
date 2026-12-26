@@ -25,8 +25,7 @@ import os
 import sys
 from pathlib import Path
 
-import openai
-from openai import OpenAI
+from openai import APIConnectionError, APIStatusError, OpenAI
 
 CONFIG_DIR = Path(os.environ.get("LUMEN_CONFIG_DIR") or Path.home() / ".config" / "lumen")
 CONFIG_FILE = CONFIG_DIR / "config.ini"
@@ -34,8 +33,9 @@ CONFIG_FILE = CONFIG_DIR / "config.ini"
 _config = configparser.ConfigParser(interpolation=None)
 try:
     _config.read(CONFIG_FILE, encoding="utf-8")  # a missing file is fine
-except (configparser.Error, UnicodeDecodeError) as _e:
-    sys.exit(f"Error: cannot read {CONFIG_FILE}: {_e}")
+except (configparser.Error, UnicodeDecodeError):
+    # Not the exception text: it can quote a line of the file, i.e. the API key.
+    sys.exit(f"Error: cannot read {CONFIG_FILE}: not valid UTF-8 INI with a [lumen] section")
 
 
 def _setting(env_name, key, default=""):
@@ -86,9 +86,9 @@ def main(argv=None, http_client=None):
                 print(json.dumps(client.get("/usage", cast_to=dict), indent=2))
             else:
                 chat(client, args.prompt, args.model, args.stream)
-        except openai.APIStatusError as e:
+        except APIStatusError as e:
             sys.exit(f"Error: HTTP {e.status_code}: {e.message}")
-        except openai.APIConnectionError as e:
+        except APIConnectionError as e:
             sys.exit(f"Error: cannot reach {BASE_URL}: {e}")
 
 

@@ -29,8 +29,9 @@ CONFIG_FILE = CONFIG_DIR / "config.ini"
 _config = configparser.ConfigParser(interpolation=None)
 try:
     _config.read(CONFIG_FILE, encoding="utf-8")  # a missing file is fine
-except (configparser.Error, UnicodeDecodeError) as _e:
-    sys.exit(f"Error: cannot read {CONFIG_FILE}: {_e}")
+except (configparser.Error, UnicodeDecodeError):
+    # Not the exception text: it can quote a line of the file, i.e. the API key.
+    sys.exit(f"Error: cannot read {CONFIG_FILE}: not valid UTF-8 INI with a [lumen] section")
 
 
 def _setting(env_name, key, default=""):
@@ -54,7 +55,7 @@ def request(method, path, payload=None):
         return urllib.request.urlopen(req, timeout=120)
     except urllib.error.HTTPError as e:
         with e:
-            sys.exit(f"Error: HTTP {e.code} from {path}: {e.read().decode(errors='replace')}")
+            sys.exit(f"Error: HTTP {e.code} from {path}: {e.read().decode(errors='replace')[:500]}")
     except urllib.error.URLError as e:
         sys.exit(f"Error: cannot reach {BASE_URL}: {e.reason}")
 
@@ -98,13 +99,16 @@ def main(argv=None):
     if not BASE_URL or not API_KEY:
         sys.exit("Error: LUMEN_BASE_URL and LUMEN_API_KEY must be set (in the environment "
                  f"or in {CONFIG_FILE}). Run ./lumen.sh to log in.")
-    if args.command == "models":
-        for model in get_json("/models")["data"]:
-            print(model["id"])
-    elif args.command == "usage":
-        print(json.dumps(get_json("/usage"), indent=2))
-    else:
-        chat(args.prompt, args.model, args.stream)
+    try:
+        if args.command == "models":
+            for model in get_json("/models")["data"]:
+                print(model["id"])
+        elif args.command == "usage":
+            print(json.dumps(get_json("/usage"), indent=2))
+        else:
+            chat(args.prompt, args.model, args.stream)
+    except (TimeoutError, ConnectionError) as e:  # while reading the response
+        sys.exit(f"Error: connection to {BASE_URL} failed: {e}")
 
 
 if __name__ == "__main__":

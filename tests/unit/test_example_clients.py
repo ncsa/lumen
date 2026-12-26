@@ -102,6 +102,17 @@ def test_unreadable_config_ini_exits(name, monkeypatch, tmp_path):
     assert "cannot read" in str(exc.value)
 
 
+@pytest.mark.parametrize("name", SCRIPTS)
+def test_config_ini_without_section_header_does_not_print_key(name, monkeypatch, tmp_path, capsys):
+    with pytest.raises(SystemExit) as exc:
+        load(name, monkeypatch, tmp_path, ini="api_key = sk_synthetic_example\n")
+    message = str(exc.value)
+    assert f"cannot read {tmp_path / 'config.ini'}" in message
+    assert "[lumen] section" in message
+    captured = capsys.readouterr()
+    assert "sk_synthetic_example" not in message + captured.out + captured.err
+
+
 # --- plain Python client ----------------------------------------------------------
 
 @pytest.fixture()
@@ -183,6 +194,32 @@ def test_python_connection_error_exits(py_client, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         m.main(["models"])
     assert "cannot reach http://lumen.test" in str(exc.value)
+
+
+def test_python_http_error_body_is_capped(py_client, monkeypatch):
+    m, _, _ = py_client
+
+    def fail(req, timeout):
+        raise urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", {},
+                                     io.BytesIO(b"x" * 2000))
+
+    monkeypatch.setattr(m.urllib.request, "urlopen", fail)
+    with pytest.raises(SystemExit) as exc:
+        m.main(["models"])
+    assert "x" * 500 in str(exc.value) and "x" * 501 not in str(exc.value)
+
+
+def test_python_read_timeout_exits(py_client, monkeypatch):
+    m, _, _ = py_client
+
+    class SlowBody(io.BytesIO):
+        def read(self, *args):
+            raise TimeoutError("timed out")
+
+    monkeypatch.setattr(m.urllib.request, "urlopen", lambda req, timeout: SlowBody())
+    with pytest.raises(SystemExit) as exc:
+        m.main(["models"])
+    assert "connection to http://lumen.test failed: timed out" in str(exc.value)
 
 
 # --- OpenAI SDK client ------------------------------------------------------------
