@@ -17,15 +17,29 @@ It has no build step and no dependencies. The OAuth and API logic is in
 | `index.html` | The demo page (markup and styles) |
 | `app.js` | Wires the module to the page; uses only the module's public exports |
 
+## Prerequisites
+
+- A Lumen server you can sign in to (a local one is fine, see step 1 below).
+- Python 3, only to serve the files (`python -m http.server`); any static web
+  server works.
+- A modern browser (ES modules, `crypto.subtle`).
+
+## Settings
+
+This example does not read `config.ini` or environment variables. It gets its
+own API key through the OAuth flow. The settings are at the top of `app.js`:
+`baseUrl` (the Lumen server, default `http://localhost:5001`), `clientId` and
+`keyName`.
+
 ## Run it
 
-1. Start Lumen locally (see [`scripts/README.md`](../README.md)): `uv run dummy`
+1. Start Lumen locally (see [Local Development](../../README.md#local-development)): `uv run dummy`
    in one terminal and the app on `http://localhost:5001` with
    `dev.config.yaml` in another.
 2. Serve this directory on its own origin:
 
    ```bash
-   cd scripts/web-oauth
+   cd examples/auth
    python -m http.server 8000
    ```
 

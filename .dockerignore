@@ -45,6 +45,7 @@ backup.dump
 models/
 tests/
 scripts/
+examples/
 chart/
 .github/
 docker-compose*.yml

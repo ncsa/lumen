@@ -1,6 +1,6 @@
 # Ask Questions About Your Files (RAG)
 
-`scripts/rag.py` in the Lumen repository is a small retrieval-augmented generation (RAG) helper. It splits your documents into chunks, embeds them through Lumen's [`/v1/embeddings`](api-reference.md) endpoint, stores the vectors in a local SQLite file, and answers questions by sending the best-matching chunks to a chat model. Everything is billed to your API key like any other request.
+`examples/rag/rag.py` in the Lumen repository is a small retrieval-augmented generation (RAG) helper. It splits your documents into chunks, embeds them through Lumen's [`/v1/embeddings`](api-reference.md) endpoint, stores the vectors in a local SQLite file, and answers questions by sending the best-matching chunks to a chat model. Everything is billed to your API key like any other request.
 
 It is a single script with one dependency (`pypdf`); `uv` installs that for you.
 
@@ -38,12 +38,12 @@ chat_model = your-chat-model
 ## Usage
 
 ```bash
-./scripts/rag.py add report.pdf            # embed and store a file
-./scripts/rag.py add notes.md
-./scripts/rag.py query "What were the main findings?"
-./scripts/rag.py list                      # show stored files
-./scripts/rag.py delete report.pdf         # also: remove, rm
-./scripts/rag.py clear                     # delete everything (asks first)
+./examples/rag/rag.py add report.pdf            # embed and store a file
+./examples/rag/rag.py add notes.md
+./examples/rag/rag.py query "What were the main findings?"
+./examples/rag/rag.py list                      # show stored files
+./examples/rag/rag.py delete report.pdf         # also: remove, rm
+./examples/rag/rag.py clear                     # delete everything (asks first)
 ```
 
 | Command | What it does |
