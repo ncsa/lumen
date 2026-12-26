@@ -23,16 +23,19 @@ def test_subtract_coins_noop_when_blocked(app, test_user, test_model):
     with app.app_context():
         from lumen.extensions import db
         from lumen.models.entity import Entity
+        from lumen.models.entity_balance import EntityBalance
         from lumen.models.model_config import ModelConfig
         from lumen.services.llm import subtract_coins
         owner = Entity(entity_type="user", email="owner@example.com", name="Owner", active=True)
         db.session.add(owner)
         db.session.flush()
         db.session.get(ModelConfig, model_id).owner_entity_id = owner.id
+        db.session.add(EntityBalance(entity_id=entity_id, coins_left=100))
         db.session.commit()
-        # No exception, just no-op
         subtract_coins(entity_id, model_id, 10.0)
         db.session.commit()
+        bal = db.session.execute(select(EntityBalance).filter_by(entity_id=entity_id)).scalar_one()
+        assert float(bal.coins_left) == 100.0
 
 
 def test_subtract_coins_noop_when_unlimited(app, test_user, test_model):

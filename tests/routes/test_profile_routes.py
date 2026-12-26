@@ -838,13 +838,12 @@ def test_profile_page_hides_inactive_model(app, auth_client):
 # ---------------------------------------------------------------------------
 
 def test_profile_page_with_coin_pool(app, auth_client, test_user):
-    """Profile page renders correctly when entity has a token limit (coin pool)."""
+    """Profile page renders the entity's coin pool limit and balance."""
     with app.app_context():
-        from datetime import datetime, timezone
-
         from lumen.extensions import db
         from lumen.models.entity_balance import EntityBalance
         from lumen.models.entity_limit import EntityLimit
+        from lumen.timeutils import utcnow
         db.session.add(EntityLimit(
             entity_id=test_user["id"],
             max_coins=100,
@@ -854,12 +853,14 @@ def test_profile_page_with_coin_pool(app, auth_client, test_user):
         db.session.add(EntityBalance(
             entity_id=test_user["id"],
             coins_left=45,
-            last_refill_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            last_refill_at=utcnow(),
         ))
         db.session.commit()
 
     resp = auth_client.get("/profile")
     assert resp.status_code == HTTPStatus.OK
+    html = resp.data.decode()
+    assert "45" in html and "100" in html
 
 
 # ---------------------------------------------------------------------------
@@ -869,11 +870,10 @@ def test_profile_page_with_coin_pool(app, auth_client, test_user):
 def test_profile_page_hides_inactive_model_with_past_usage(app, auth_client, test_user):
     """Past usage does not expose metadata for a model that is now inactive."""
     with app.app_context():
-        from datetime import datetime, timezone
-
         from lumen.extensions import db
         from lumen.models.model_config import ModelConfig
         from lumen.models.model_stat import ModelStat
+        from lumen.timeutils import utcnow
         mc = ModelConfig(
             model_name="retired-model",
             input_cost_per_million=1.0,
@@ -890,7 +890,7 @@ def test_profile_page_hides_inactive_model_with_past_usage(app, auth_client, tes
             input_tokens=100,
             output_tokens=200,
             cost=0.01,
-            last_used_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            last_used_at=utcnow(),
         ))
         db.session.commit()
 

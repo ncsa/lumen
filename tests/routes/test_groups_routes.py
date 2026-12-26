@@ -127,7 +127,7 @@ def _summary_cards(client):
 # ---------------------------------------------------------------------------
 
 def test_index_requires_login(client):
-    assert client.get("/groups").status_code in (HTTPStatus.FOUND, HTTPStatus.UNAUTHORIZED)
+    assert client.get("/groups").status_code == HTTPStatus.FOUND
 
 
 def test_index_renders_for_plain_user(auth_client):
@@ -928,7 +928,7 @@ def test_project_member_gets_pool_through_group(auth_client, app, owned_group, t
 ])
 def test_auto_join_group_profile_editable_by_admin(admin_client, config_group, method, path, payload):
     resp = admin_client.open(f"/groups/{config_group.uuid}{path}", method=method, json=payload)
-    assert resp.status_code in (HTTPStatus.OK, HTTPStatus.NO_CONTENT), resp.get_json()
+    assert resp.status_code == HTTPStatus.OK, resp.get_json()
 
 
 @pytest.mark.parametrize("method,path,payload", [

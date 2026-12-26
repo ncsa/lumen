@@ -68,19 +68,24 @@ def test_update_stats_entity_stat_aggregates_across_models(app, test_user, test_
 def test_update_stats_last_used_at_advances(app, test_user, test_model):
     entity_id, model_id = test_user["id"], test_model["id"]
     with app.app_context():
+        from datetime import timedelta
+
         from lumen.extensions import db
         from lumen.models.entity_stat import EntityStat
         from lumen.services.llm import update_stats
+        from lumen.timeutils import utcnow
 
         update_stats(entity_id, model_id, "chat", 10, 5, 0.001)
         db.session.commit()
-        t1 = db.session.get(EntityStat, entity_id).last_used_at
+        earlier = utcnow() - timedelta(minutes=5)
+        db.session.get(EntityStat, entity_id).last_used_at = earlier
+        db.session.commit()
 
         update_stats(entity_id, model_id, "chat", 10, 5, 0.001)
         db.session.commit()
         t2 = db.session.get(EntityStat, entity_id).last_used_at
 
-        assert t2 >= t1
+        assert t2 > earlier
 
 
 def test_update_stats_records_the_cached_split_and_bumps_both_totals(app, test_user, test_model):
