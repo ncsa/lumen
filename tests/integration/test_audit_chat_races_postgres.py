@@ -104,12 +104,12 @@ def _run_together(requests):
     return results
 
 
-def _chat_messages(app, user_uuid):
+def _chat_rows(app, user_uuid):
     with app.app_context():
         return db.session.execute(
-            select(AuditLog.message).where(AuditLog.category == "chat", AuditLog.target_type == "user",
-                                           AuditLog.target_ref == user_uuid).order_by(AuditLog.id)
-        ).scalars().all()
+            select(AuditLog.key, AuditLog.old_value, AuditLog.new_value, AuditLog.note)
+            .where(AuditLog.target == "user", AuditLog.target_ref == user_uuid).order_by(AuditLog.id)
+        ).all()
 
 
 def _conversation_count(app, user_id):
@@ -129,7 +129,7 @@ def test_two_concurrent_deletes_of_one_conversation_record_one_row(pg_app, wait_
 
     assert sorted(r.status_code for r in responses) == [HTTPStatus.OK, HTTPStatus.NOT_FOUND]
     assert _conversation_count(pg_app, user_id) == 1
-    assert _chat_messages(pg_app, user_uuid) == ["deleted a conversation"]
+    assert _chat_rows(pg_app, user_uuid) == [("conversation", "(deleted)", None, None)]
 
 
 def test_two_concurrent_clear_alls_record_the_conversations_once(pg_app, wait_before):
@@ -143,7 +143,7 @@ def test_two_concurrent_clear_alls_record_the_conversations_once(pg_app, wait_be
     assert [r.status_code for r in responses] == [HTTPStatus.OK, HTTPStatus.OK]
     assert sorted(r.get_json()["deleted"] for r in responses) == [0, 3]
     assert _conversation_count(pg_app, user_id) == 0
-    assert _chat_messages(pg_app, user_uuid) == ["deleted all conversations (3)"]
+    assert _chat_rows(pg_app, user_uuid) == [("conversations", "3", "0", None)]
 
 
 def test_two_concurrent_store_off_toggles_record_one_change(pg_app, wait_before):
@@ -159,6 +159,6 @@ def test_two_concurrent_store_off_toggles_record_one_change(pg_app, wait_before)
     assert [r.status_code for r in responses] == [HTTPStatus.OK, HTTPStatus.OK]
     assert sorted(r.get_json()["deleted"] for r in responses) == [0, 3]
     assert _conversation_count(pg_app, user_id) == 0
-    assert _chat_messages(pg_app, user_uuid) == ["store_conversations: on → off (3 deleted)"]
+    assert _chat_rows(pg_app, user_uuid) == [("store_conversations", "on", "off", "3 conversations deleted")]
     with pg_app.app_context():
         assert db.session.get(Entity, user_id).store_conversations is False

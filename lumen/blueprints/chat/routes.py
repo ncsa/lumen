@@ -565,6 +565,6 @@ def delete_conversation(cid):
     # DELETE removed the row records it; the other answers as if it never existed.
     if not db.session.execute(delete(Conversation).where(Conversation.id == conv.id)).rowcount:
         return jsonify({"error": "Not found"}), HTTPStatus.NOT_FOUND
-    record_audit("chat", "deleted a conversation", target=g.entity)
+    record_audit(g.entity, "conversation", "(deleted)", None)
     db.session.commit()
     return jsonify({"ok": True})

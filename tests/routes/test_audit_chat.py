@@ -1,6 +1,6 @@
 """Audit rows written for a user's chat-history actions (#862).
 
-Each row has category ``chat``, the user as actor and as target, and never holds a
+Each row has the user as actor and as target (``user / <uuid>``), and never holds a
 conversation's title or text: only that conversations were deleted, and how many.
 A no-op and a rejected request write nothing.
 """
@@ -78,8 +78,12 @@ def second_user(app):
         return {"id": e.id, "uuid": str(e.uuid)}
 
 
-def _row(user, message):
-    return ("chat", user["id"], "user", user["uuid"], message)
+def _row(user, key, old=None, new=None, note=None):
+    """A chat row as audit_rows gives it: the user as actor and as target."""
+    return (user["id"], "user", user["uuid"], key, old, new, note)
+
+
+DELETED = ("conversation", "(deleted)")
 
 
 # ---------------------------------------------------------------------------
@@ -91,7 +95,7 @@ def test_delete_writes_one_row_without_the_title_or_text(app, auth_client, test_
     resp = auth_client.delete(f"/chat/conversations/{cid}")
     assert resp.status_code == HTTPStatus.OK
     assert _count(app, test_user["id"]) == 1
-    assert _rows(app) == [_row(test_user, "deleted a conversation")]
+    assert _rows(app) == [_row(test_user, *DELETED)]
 
 
 def test_rejected_deletes_write_nothing(app, client, auth_client, test_user, second_user):
@@ -114,7 +118,7 @@ def test_a_second_delete_of_the_same_conversation_writes_nothing(app, auth_clien
     assert resp.status_code == HTTPStatus.OK
     resp = auth_client.delete(f"/chat/conversations/{cid}")
     assert resp.status_code == HTTPStatus.NOT_FOUND
-    assert _rows(app) == [_row(test_user, "deleted a conversation")]
+    assert _rows(app) == [_row(test_user, *DELETED)]
 
 
 # ---------------------------------------------------------------------------
@@ -128,7 +132,7 @@ def test_clear_all_writes_one_row_with_the_count(app, auth_client, test_user, se
     assert resp.status_code == HTTPStatus.OK
     assert resp.get_json() == {"deleted": 3}
     assert _count(app, second_user["id"]) == 1
-    assert _rows(app) == [_row(test_user, "deleted all conversations (3)")]
+    assert _rows(app) == [_row(test_user, "conversations", "3", "0")]
 
 
 def test_clear_all_with_nothing_to_delete_writes_nothing(app, auth_client):
@@ -160,7 +164,7 @@ def test_turning_storing_off_writes_one_row_with_the_purge_count(app, auth_clien
     assert resp.status_code == HTTPStatus.OK
     assert resp.get_json() == {"store_conversations": False, "deleted": 3}
     assert _count(app, test_user["id"]) == 0
-    assert _rows(app) == [_row(test_user, "store_conversations: on → off (3 deleted)")]
+    assert _rows(app) == [_row(test_user, "store_conversations", "on", "off", "3 conversations deleted")]
 
 
 def test_turning_storing_on_writes_one_row(app, auth_client, test_user):
@@ -170,7 +174,7 @@ def test_turning_storing_on_writes_one_row(app, auth_client, test_user):
     assert resp.get_json() == {"store_conversations": True, "deleted": 0}
     with app.app_context():
         assert db.session.get(Entity, test_user["id"]).store_conversations is True
-    assert _rows(app) == [_row(test_user, "store_conversations: off → on")]
+    assert _rows(app) == [_row(test_user, "store_conversations", "off", "on")]
 
 
 @pytest.mark.parametrize("value", [True, False])
@@ -244,8 +248,8 @@ def test_a_repeat_disable_that_purges_a_late_saved_chat_records_the_purge(
     assert resp.get_json() == {"store_conversations": False, "deleted": 1}
     assert _count(app, test_user["id"]) == 0
     assert _rows(app) == [
-        _row(test_user, "store_conversations: on → off (0 deleted)"),
-        _row(test_user, "deleted all conversations (1)"),
+        _row(test_user, "store_conversations", "on", "off"),
+        _row(test_user, "conversations", "1", "0"),
     ]
 
 
@@ -268,10 +272,10 @@ def test_erasing_a_user_removes_all_their_chat_rows(app, client, test_user, seco
     resp = _set_store(client, True)
     assert resp.status_code == HTTPStatus.OK
     assert _rows(app) == [
-        _row(second_user, "deleted a conversation"),
-        _row(second_user, "deleted all conversations (1)"),
-        _row(second_user, "store_conversations: on → off (1 deleted)"),
-        _row(second_user, "store_conversations: off → on"),
+        _row(second_user, *DELETED),
+        _row(second_user, "conversations", "1", "0"),
+        _row(second_user, "store_conversations", "on", "off", "1 conversation deleted"),
+        _row(second_user, "store_conversations", "off", "on"),
     ]
     with app.app_context():
         erased = db.session.get(Entity, second_user["id"])
@@ -282,4 +286,4 @@ def test_erasing_a_user_removes_all_their_chat_rows(app, client, test_user, seco
     assert result.exit_code == 0, result.output
     with app.app_context():
         assert_audit_free_of(*traces)
-        assert audit_rows() == [("user", None, "user", None, "a user was erased")]
+        assert audit_rows() == [(None, "user", None, "erased", None, None, None)]

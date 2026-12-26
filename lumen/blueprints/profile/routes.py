@@ -733,7 +733,7 @@ def purge_conversations():
     deleted = _purge_conversations(g.entity_id)
     # The count is what this DELETE removed, so a concurrent purge records only its own share.
     if deleted:
-        record_audit("chat", f"deleted all conversations ({deleted})", target=g.entity)
+        record_audit(g.entity, "conversations", deleted, 0)
     db.session.commit()
     return jsonify({"deleted": deleted})
 
@@ -754,12 +754,12 @@ def set_store_conversations():
     ).rowcount
     deleted = 0 if enabled else _purge_conversations(g.entity_id)
     if changed:
-        message = format_changes({"store_conversations": (not enabled, enabled)})
-        record_audit("chat", message if enabled else f"{message} ({deleted} deleted)", target=g.entity)
+        note = f"{deleted} conversation{'' if deleted == 1 else 's'} deleted" if deleted else None
+        record_audit(g.entity, "store_conversations", not enabled, enabled, note=note)
     elif deleted:
         # Storing was already off, but a chat stream that started while it was on
         # saved a conversation after the switch; this repeat disable deleted it.
-        record_audit("chat", f"deleted all conversations ({deleted})", target=g.entity)
+        record_audit(g.entity, "conversations", deleted, 0)
     db.session.commit()
     return jsonify({"store_conversations": enabled, "deleted": deleted})
 
