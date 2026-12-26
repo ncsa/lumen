@@ -450,11 +450,13 @@ def update_user(eid):
     if error:
         db.session.rollback()
         return jsonify({"error": error}), HTTPStatus.BAD_REQUEST
-    error, status = apply_group_membership_edit(entity.id, data)
-    if error:
-        db.session.rollback()
-        return jsonify({"error": error}), status
     try:
+        # The "groups" audit action flushes the new memberships when it records
+        # several, so the edit itself is inside the handler as well as the commit.
+        error, status = apply_group_membership_edit(entity.id, data)
+        if error:
+            db.session.rollback()
+            return jsonify({"error": error}), status
         db.session.commit()
     except IntegrityError:
         # A concurrent add of the same membership trips UNIQUE(group_id, entity_id).
