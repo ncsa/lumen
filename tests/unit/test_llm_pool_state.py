@@ -3,7 +3,7 @@ from datetime import timedelta
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import event, select
+from sqlalchemy import event
 
 from lumen.extensions import db
 from lumen.models.entity import Entity
@@ -17,7 +17,6 @@ from lumen.services.llm import (
     PoolBalance,
     PoolLimit,
     _load_pool_state,
-    best_group_pool_limit,
     bulk_model_access_info,
     get_pool_limit,
 )
@@ -74,83 +73,67 @@ def test_bulk_access_info_reads_consent_only_for_ack_models(app, test_user):
 
 
 # ---------------------------------------------------------------------------
-# _load_pool_state agrees with the three-query resolution it replaced
+# _load_pool_state precedence: own limit > active group limits > defaults
 # ---------------------------------------------------------------------------
 
 
-def _old_get_pool_limit(app, entity_id):
-    """get_pool_limit as it was before _load_pool_state (one query per table)."""
-    user_limit = db.session.execute(select(EntityLimit).filter_by(entity_id=entity_id)).scalar_one_or_none()
-    if user_limit is not None:
-        if float(user_limit.max_coins) == 0:
-            return None
-        return PoolLimit(float(user_limit.max_coins), float(user_limit.refresh_coins), float(user_limit.starting_coins))
-    group_ids = [
-        m.group_id for m in db.session.execute(
-            select(GroupMember)
-            .join(Group, Group.id == GroupMember.group_id)
-            .where(GroupMember.entity_id == entity_id, Group.active == True)  # noqa: E712
-        ).scalars().all()
-    ]
-    if group_ids:
-        best = best_group_pool_limit(
-            db.session.execute(select(GroupLimit).where(GroupLimit.group_id.in_(group_ids))).scalars().all()
-        )
-        if best is not None:
-            return best
-    td = app.config.get("TOKEN_DEFAULTS")
-    if td and float(td["max"]) != 0:
-        return PoolLimit(float(td["max"]), float(td["refresh"]), float(td["starting"]))
-    return None
-
-
-_OWN = {"none": None, "zero": 0, "positive": 40, "unlimited": -2}
-# (max_coins, active) per group
-_GROUPS = {
-    "none": [],
-    "zero": [(0, True)],
-    "positive": [(30, True)],
-    "unlimited": [(-2, True)],
-    "mixed": [(0, True), (30, True), (70, True)],
-    "inactive": [(-2, False), (20, True)],
-}
-_DEFAULTS = {"zero": 0, "positive": 25, "unlimited": -2}
-_BALANCE = {"missing": None, "zero": 0, "positive": 12.5}
-
-
-@pytest.mark.parametrize("balance", list(_BALANCE))
-@pytest.mark.parametrize("defaults", list(_DEFAULTS))
-@pytest.mark.parametrize("groups", list(_GROUPS))
-@pytest.mark.parametrize("own", list(_OWN))
-def test_pool_state_agrees_with_old_resolution(app, monkeypatch, own, groups, defaults, balance):
-    monkeypatch.setitem(app.config, "TOKEN_DEFAULTS",
-                        {"max": _DEFAULTS[defaults], "refresh": 5, "starting": 15})
+@pytest.mark.parametrize(
+    ("own", "groups", "default_max", "balance", "expected_pool"),
+    [
+        # Own limit wins over everything (including unlimited groups/defaults).
+        (40, [(-2, True)], -2, 12.5, PoolLimit(40.0, 4.0, 8.0)),
+        (-2, [(30, True)], 25, 0, PoolLimit(-2.0, 4.0, 8.0)),
+        (0, [(-2, True)], -2, None, None),
+        # No own limit: best active group wins; inactive groups are ignored.
+        (None, [(-2, True), (30, True)], 25, 12.5, PoolLimit(-2, 0, 0)),
+        (None, [(0, True), (30, True), (70, True)], 25, None, PoolLimit(70.0, 3.0, 4.0)),
+        (None, [(-2, False), (20, True)], 25, None, PoolLimit(20.0, 2.0, 3.0)),
+        # Zero-max group falls back to defaults.
+        (None, [(0, True)], 25, None, PoolLimit(25.0, 5.0, 15.0)),
+        (None, [(0, True)], 0, None, None),
+        # No own or group limit: defaults apply.
+        (None, [], 25, 12.5, PoolLimit(25.0, 5.0, 15.0)),
+        (None, [], -2, None, PoolLimit(-2.0, 5.0, 15.0)),
+        (None, [], 0, 0, None),
+    ],
+    ids=[
+        "own-positive",
+        "own-unlimited",
+        "own-zero-blocks",
+        "group-unlimited-wins",
+        "group-highest-max-wins",
+        "inactive-group-ignored",
+        "zero-group-falls-back-to-default",
+        "zero-group-zero-default-none",
+        "default-positive",
+        "default-unlimited",
+        "default-zero-none",
+    ],
+)
+def test_pool_state_precedence_and_balance(app, monkeypatch, own, groups, default_max, balance, expected_pool):
+    monkeypatch.setitem(app.config, "TOKEN_DEFAULTS", {"max": default_max, "refresh": 5, "starting": 15})
     last_refill = utcnow() - timedelta(minutes=10)
     with app.app_context():
         entity = Entity(entity_type="user", email="pool@example.com", name="Pool", active=True)
         db.session.add(entity)
         db.session.flush()
-        if _OWN[own] is not None:
-            db.session.add(EntityLimit(entity_id=entity.id, max_coins=_OWN[own], refresh_coins=4, starting_coins=8))
-        for i, (max_coins, active) in enumerate(_GROUPS[groups]):
+        if own is not None:
+            db.session.add(EntityLimit(entity_id=entity.id, max_coins=own, refresh_coins=4, starting_coins=8))
+        for i, (max_coins, active) in enumerate(groups):
             group = Group(name=f"g{i}", active=active)
             db.session.add(group)
             db.session.flush()
             db.session.add(GroupMember(entity_id=entity.id, group_id=group.id))
             db.session.add(GroupLimit(group_id=group.id, max_coins=max_coins, refresh_coins=i + 1, starting_coins=i + 2))
-        if _BALANCE[balance] is not None:
-            db.session.add(EntityBalance(entity_id=entity.id, coins_left=Decimal(str(_BALANCE[balance])),
+        if balance is not None:
+            db.session.add(EntityBalance(entity_id=entity.id, coins_left=Decimal(str(balance)),
                                          last_refill_at=last_refill))
         db.session.commit()
 
-        expected = _old_get_pool_limit(app, entity.id)
         pool, bal = _load_pool_state(entity.id)
-        assert pool == expected
-        assert get_pool_limit(entity.id) == expected
-        if _BALANCE[balance] is None:
-            assert bal is None
-        else:
-            assert bal == PoolBalance(_BALANCE[balance], last_refill)
+        assert pool == expected_pool
+        assert get_pool_limit(entity.id) == expected_pool
+        assert bal == (None if balance is None else PoolBalance(balance, last_refill))
 
 
 def test_pool_state_for_unknown_entity_falls_back_to_defaults(app, monkeypatch):

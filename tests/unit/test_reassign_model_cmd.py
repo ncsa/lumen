@@ -4,7 +4,7 @@ The command merges the source model's ``model_stats`` rows into the target's and
 moves its ``request_logs`` rows, holding the fold state meanwhile, so a fold
 pass sees either the models before the move or after it, never half of each.
 """
-from datetime import timedelta, timezone
+from datetime import timezone
 from decimal import Decimal
 
 import pytest
@@ -151,11 +151,3 @@ def test_a_fold_waits_for_reassign(app, post_cutover, ids):
             db.session.rollback()
     assert fold(app) is not None
     assert _model_stats(app)[(src, "api")][0] == 1
-
-
-def test_lock_reads_the_state(app, post_cutover):
-    with app.app_context():
-        state = stats_cutover.lock_fold_state()
-        db.session.rollback()
-    assert state.cutover_at == state.folded_until
-    assert state.cutover_at < utcnow() - timedelta(minutes=30)

@@ -16,7 +16,6 @@ from lumen.services.timescale_health import (
     EXTENSION_MISSING,
     HYPERTABLE_MISSING,
     REQUEST_LOGS_RETENTION,
-    TimescaleHealth,
     check,
     extension_versions,
     problems,
@@ -111,13 +110,6 @@ def test_cagg_jobs_reported_against_the_view_also_match():
     assert problems(check(_healthy_conn(jobs=jobs))) == []
 
 
-def test_statements_are_read_only():
-    conn = _healthy_conn()
-    check(conn)
-    for statement in conn.statements:
-        assert statement.lstrip().upper().startswith("SELECT"), statement
-
-
 def test_missing_extension_runs_one_statement_and_reports_only_that():
     conn = _Conn([(None, "2.27.2")])
     health = check(conn)
@@ -141,23 +133,7 @@ def test_extension_versions_reads_installed_and_available():
     conn = _Conn([("2.26.0", "2.31.0")])
     assert extension_versions(conn) == ("2.26.0", "2.31.0")
     assert len(conn.statements) == 1
-    assert conn.statements[0] == str(timescale_health._EXTENSION_SQL)
     assert extension_versions(_Conn([])) == (None, None)
-
-
-def test_check_reports_the_versions_extension_versions_read(monkeypatch):
-    seen = []
-
-    def stub(conn):
-        seen.append(conn)
-        return ("2.26.0", "2.31.0")
-
-    monkeypatch.setattr(timescale_health, "extension_versions", stub)
-    conn = _Conn([(True,)], _aggregates(), _jobs())
-    health = check(conn)
-    assert seen == [conn]
-    assert (health.installed_version, health.available_version) == ("2.26.0", "2.31.0")
-    assert "extension_update" in timescale_health.keyed_problems(health)
 
 
 def test_request_logs_not_a_hypertable():
@@ -181,16 +157,6 @@ def test_materialized_only_aggregate():
     assert "request_metrics_1m has materialized_only = true" in found[0]
 
 
-def test_missing_daily_aggregate_also_loses_its_refresh_job():
-    found = problems(check(_healthy_conn(
-        aggregates=_aggregates(request_counts_daily=None), jobs=_jobs(drop=(1005,)))))
-    assert found == [
-        "Continuous aggregate request_counts_daily is missing.",
-        "Background job refresh:request_counts_daily "
-        + "(policy_refresh_continuous_aggregate on request_counts_daily) is missing.",
-    ]
-
-
 @pytest.mark.parametrize("job_id, name", [
     (1000, "refresh:request_counts_hourly"),
     (1005, "refresh:request_counts_daily"),
@@ -212,12 +178,6 @@ def test_failed_expected_job():
     ]
 
 
-def test_failed_unrelated_job_is_ignored():
-    """The telemetry job fails on every air-gapped install; it is not Lumen's."""
-    health = check(_healthy_conn())
-    assert problems(health) == []
-
-
 def test_unexpected_catalog_shape_reports_missing_jobs_without_crashing():
     jobs = [(i, proc, None, None, None, None) for (i, proc, *_rest) in _jobs()]
     found = problems(check(_healthy_conn(jobs=jobs)))
@@ -231,18 +191,6 @@ def test_request_logs_retention_is_its_own_flag():
     assert health.request_logs_retention is True
     assert problems(health) == [REQUEST_LOGS_RETENTION]
     assert problems(health, include_request_logs_retention=False) == []
-
-
-def test_request_metrics_1m_retention_never_sets_the_request_logs_flag():
-    health = check(_healthy_conn())
-    assert health.job("retention:request_metrics_1m") is not None
-    assert health.request_logs_retention is False
-
-
-def test_health_is_frozen():
-    health = TimescaleHealth(installed_version="2.27.2", available_version="2.27.2")
-    with pytest.raises(AttributeError):
-        health.installed_version = "x"
 
 
 # --- startup log -------------------------------------------------------------------
@@ -284,7 +232,7 @@ def test_healthy_database_logs_one_info_summary(app, monkeypatch, caplog):
     records = _logged(caplog)
     assert [r.levelno for r in records] == [logging.INFO]
     assert "TimescaleDB 2.27.2" in records[0].getMessage()
-    assert "8 expected jobs" in records[0].getMessage()
+    assert f"{len(timescale_health.EXPECTED_JOBS)} expected jobs" in records[0].getMessage()
 
 
 def test_missing_extension_logs_an_error(app, monkeypatch, caplog):

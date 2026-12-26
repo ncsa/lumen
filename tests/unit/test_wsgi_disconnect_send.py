@@ -153,15 +153,6 @@ def test_stalled_reader_releases_the_wsgi_thread(short_send_timeout):
     assert observed.get("generator_exit") is True, (
         "the response generator must be closed so the abort accounting runs"
     )
-
-
-@pytest.mark.timeout(60)
-def test_stalled_reader_sets_the_disconnect_event(short_send_timeout):
-    """A stall is reported through the same Event a clean disconnect uses."""
-    observed = {}
-
-    _drive(_streaming_app(observed), stall_first_send=True)
-
     event = observed["event"]
     assert isinstance(event, threading.Event)
     assert event.is_set(), "the stall must raise the one 'client is gone' signal"

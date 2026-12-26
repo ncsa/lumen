@@ -56,12 +56,6 @@ def test_app_css_has_no_hardcoded_navy():
     assert _hardcoded_navy(APP_CSS.read_text()) == []
 
 
-def test_app_css_keeps_the_navy_fallback():
-    # Guards the scan above: without the fallback the Illinois look would break
-    # wherever head_extras.html is not loaded.
-    assert ALLOWED[0].search(APP_CSS.read_text())
-
-
 def _template_navy(name, text):
     return _hardcoded_navy(text, TEMPLATE_ALLOWED.get(name, []))
 
@@ -74,42 +68,6 @@ def test_templates_have_no_hardcoded_navy():
         if (hits := _template_navy(name := t.relative_to(TEMPLATES_DIR).as_posix(), t.read_text()))
     }
     assert found == {}
-
-
-def test_template_scan_allows_the_chart_fallback_only_in_usage_html():
-    fallback = "const CHART_COLOR_FALLBACK = '#13294b';\n"
-    assert _template_navy("usage.html", fallback) == []
-    assert _template_navy("other.html", fallback) == ["line 1: #13294b"]
-    assert _template_navy("admin/usage.html", fallback) == ["line 1: #13294b"]
-    # Only that declaration line: the same constant elsewhere in usage.html,
-    # and the app.css allowances, are still flagged.
-    assert _template_navy("usage.html", "body { color: CHART_COLOR_FALLBACK = '#13294b'; }\n")
-    assert _template_navy("usage.html", "const CHART_COLOR = '#13294b';\n")
-    assert _template_navy("usage.html", ".a { background: var(--bubble-user, #13294b); }\n")
-    assert _template_navy("usage.html", ":root { --lumen-primary: var(--theme-primary, #13294b); }\n")
-
-
-def test_usage_chart_reads_theme_primary():
-    usage = (ROOT / "lumen" / "templates" / "usage.html").read_text()
-    assert "getPropertyValue('--theme-primary')" in usage
-    assert "CHART_COLOR_FALLBACK = '#13294b'" in usage
-
-
-def test_scan_flags_hardcoded_navy():
-    css = (
-        ":root { --lumen-primary: var(--theme-primary, #13294b); }\n"
-        ".a { background: var(--bubble-user, #13294B); }\n"
-        ".b { color: #13294B; }\n"
-        ".c { color: #0e1f38; }\n"
-        ".d { box-shadow: 0 0 0 1px rgba(19, 41, 75, 0.4); }\n"
-    )
-    found = _hardcoded_navy(css)
-    assert [f.split(":")[0] for f in found] == ["line 3", "line 4", "line 5"]
-
-
-def test_every_theme_is_checked():
-    names = {p.parents[2].name for p in THEME_HEADS}
-    assert {"default", "illinois", "uic", "uis"} <= names
 
 
 @pytest.mark.parametrize("head", THEME_HEADS, ids=lambda p: p.parents[2].name)

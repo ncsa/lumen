@@ -178,19 +178,6 @@ def test_samples_per_canonical_model(env, lumen):
     assert (samples["big"].status, samples["big"].configured, samples["big"].healthy) == ("degraded", 2, 1)
 
 
-def test_models_up_follows_lumen_model_status(env, lumen):
-    _, session_factory = env
-    lumen.data = [
-        lumen_model("one", status="down", configured=1, healthy=0),
-        lumen_model("two", status="degraded", configured=2, healthy=1),
-    ]
-    probe(env, lumen)
-    [row] = all_rows(session_factory, Probe)
-    assert (row.model_count, row.models_up) == (2, 1)  # only the 1-server model is down
-    samples = {s.model: s.status for s in all_rows(session_factory, Sample)}
-    assert samples == {"one": "down", "two": "degraded"}
-
-
 def test_snapshot_keeps_the_last_success(env, lumen):
     snapshot = LiveSnapshot()
     assert snapshot.get() is None

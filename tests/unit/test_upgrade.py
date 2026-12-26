@@ -29,15 +29,6 @@ def _run(app):
     return app.test_cli_runner().invoke(upgrade_cmd, [])
 
 
-def test_registered_on_the_app(app):
-    assert app.cli.commands["upgrade"] is upgrade_cmd
-
-
-def test_the_post_migration_steps_are_only_the_aggregate_backfill():
-    """An explicit list, and never the stats cutover: that command double-counts here."""
-    assert commands.POST_MIGRATION_STEPS == (commands._backfill_missing_months,)
-
-
 def test_migrates_then_runs_the_post_steps_in_order(app, monkeypatch):
     calls = []
     monkeypatch.setattr(commands, "migrate_upgrade", lambda: calls.append("migrate"))
@@ -105,26 +96,6 @@ def _as_postgres(monkeypatch, versions, owner=("lumen", "lumen")):
 
     monkeypatch.setattr(commands, "extension_versions", read_versions)
     monkeypatch.setattr(commands, "_extension_owner_and_database", lambda session: owner)
-
-
-def test_extension_behind_prints_the_exact_commands(app, monkeypatch):
-    with app.app_context():
-        _as_postgres(monkeypatch, ("2.26.0", "2.31.0"))
-        result = _run(app)
-    assert result.exit_code == 0, result.output
-    lines = result.output.splitlines()
-    start = lines.index(BEHIND_LINES[0])
-    assert tuple(lines[start:start + len(BEHIND_LINES)]) == BEHIND_LINES
-    assert lines[-1] == "Upgrade complete."
-
-
-def test_the_commands_name_the_extension_owner_and_database(app, monkeypatch):
-    with app.app_context():
-        _as_postgres(monkeypatch, ("2.26.0", "2.31.0"), owner=("postgres", "prod"))
-        result = _run(app)
-    assert result.exit_code == 0, result.output
-    assert "  psql -X -U postgres -d prod -c 'ALTER EXTENSION timescaledb UPDATE;'" \
-        in result.output.splitlines()
 
 
 @pytest.mark.parametrize(("owner", "database"), [

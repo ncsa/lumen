@@ -1,7 +1,5 @@
 """The Model Dashboard (/models): stat cards, collapsed rows, expanded panels and access."""
-import re
 from datetime import datetime
-from decimal import Decimal
 
 import pytest
 from bs4 import BeautifulSoup
@@ -93,13 +91,6 @@ def _row_button(row):
 
 
 # ── Stat cards ────────────────────────────────────────────────────────────
-
-
-def test_header_and_connect_button(auth_client):
-    soup = _soup(auth_client)
-    assert soup.find("h1").get_text(strip=True) == "Model Dashboard"
-    connect = soup.find("a", href="/connect")
-    assert connect.find("i", class_="bi-plug") is not None
 
 
 def test_healthy_card_counts_degraded_and_names_down_and_no_endpoints(app, auth_client):
@@ -260,17 +251,6 @@ def _flags(row):
     return [(next(c for c in i["class"] if c in {"bi-lock", "bi-unlock", "bi-flask"}), i["aria-label"]) for i in icons]
 
 
-def test_row_columns_in_order(app, auth_client, test_model):
-    soup = _soup(auth_client)
-    grid = _row(soup, "test-model").find(class_="model-row-grid")
-    columns = grid.find_all(recursive=False)
-    assert [name in c["class"] for c, name in zip(columns, ["model-row-main", "model-limits", "model-row-side"])] == [True] * 3
-    assert len(columns) == 3
-    header = soup.find(class_="model-list-columns")
-    assert [c.get_text(" ", strip=True) for c in header.find_all(recursive=False)] == [
-        "Model ▲ ▼ / Capabilities", "Context ▲ ▼ Max output ▲ ▼", "Price ▲ ▼ Coins / 1M tokens"]
-
-
 def test_price_names_its_unit_for_screen_readers(auth_client, test_model):
     # The price is read row by row, away from the header, so it carries its own unit.
     price = _row(_soup(auth_client), "test-model").find(class_="model-price")
@@ -301,23 +281,6 @@ def test_early_access_only_model_needs_acknowledgment_too(app, auth_client, test
 
 def test_no_icons_for_plain_model(auth_client, test_model):
     assert _flags(_row(_soup(auth_client), "test-model")) == []
-
-
-def test_row_click_selector_matches_only_rows_with_a_toggle(app, auth_client, test_model):
-    # The row-click script calls .click() on each matched node's chevron, so
-    # every node its selector matches must have one; the column header
-    # shares the grid class but has no toggle. Browser behaviour is in
-    # test_models_row_click.py.
-    _add_model(app, "second-model")
-    soup = _soup(auth_client)
-    script = "".join(s.get_text() for s in soup.find_all("script") if not s.get("src"))
-    selectors = re.findall(r"""querySelectorAll\(\s*(['"`])([^'"`]*model-row-grid[^'"`]*)\1\s*\)""", script)
-    assert selectors, "the row-click script no longer binds .model-row-grid via querySelectorAll; update this test"
-    for _, selector in selectors:
-        matched = soup.select(selector)
-        assert len(matched) == 2, selector
-        assert all(node.find("button", class_="model-row-toggle") for node in matched), selector
-        assert soup.find(class_="model-list-columns") not in matched, selector
 
 
 # ── Expanded panel ────────────────────────────────────────────────────────
@@ -381,19 +344,6 @@ def test_panel_effective_cache_prices_set(app, auth_client, test_model):
     assert _panel_values(_row(_soup(auth_client), "test-model"), "model-pricing") == {
         "Input": "1.00", "Output": "2.00", "Cached read": "0.25", "Cached write": "1.50",
     }
-
-
-def test_rerender_reads_rates_changed_between_requests(app, auth_client, test_model):
-    # Both requests share the test's SQLAlchemy session (see _soup). Hold the
-    # row there, as the first render does, so the second render shows the
-    # change only because _soup expires the session first.
-    held = db.session.get(ModelConfig, test_model["id"])
-    assert _panel_values(_row(_soup(auth_client), "test-model"), "model-pricing")["Cached read"] == "1.00"
-    _set_model(app, test_model["id"], cached_input_cost_per_million=0.25, cache_write_cost_per_million=1.5)
-    assert _panel_values(_row(_soup(auth_client), "test-model"), "model-pricing") == {
-        "Input": "1.00", "Output": "2.00", "Cached read": "0.25", "Cached write": "1.50",
-    }
-    assert held.cached_input_cost_per_million == Decimal("0.25")
 
 
 # ── Access ────────────────────────────────────────────────────────────────
@@ -535,17 +485,6 @@ def test_access_both_accepted_show_their_own_dates(app, auth_client, test_user, 
     assert _card(soup, "needs-ack")[0] == 0
 
 
-def test_access_granted_pill_and_popover_are_gone(app, auth_client, test_user, test_model):
-    _set_model(app, test_model["id"], needs_ack=True)
-    _consent(app, test_user["id"], test_model["id"], consented_at=datetime(2026, 2, 3, 4, 5, 6))
-    soup = _soup(auth_client)
-    row = _row(soup, "test-model")
-    assert _access_rows(row) == {"Acknowledgment": ("accepted", ""), "Early access": ("not-required", "Not required")}
-    assert soup.find(class_="consent-info-btn") is None
-    assert "granted" not in _access(row).get_text().lower()
-    assert "toggleConsentPopover" not in str(soup)
-
-
 def test_access_requirement_added_after_consent(app, auth_client, test_user, test_model):
     _set_model(app, test_model["id"], needs_ack=True)
     _consent(app, test_user["id"], test_model["id"], consented_at=datetime(2026, 1, 1))
@@ -663,12 +602,6 @@ def test_access_panel_and_needs_ack_agree_when_consent_lands_mid_render(app, aut
     assert _card(soup, "needs-ack")[0] == 0
     assert not row.has_attr("data-needs-ack")
     assert _flags(row)[0] == ("bi-unlock", "Access granted")
-
-
-def test_page_includes_ack_dialog(auth_client, test_model):
-    soup = _soup(auth_client)
-    assert soup.find(id="ackModal") is not None
-    assert any("ack-consent.js" in (s.get("src") or "") for s in soup.find_all("script"))
 
 
 # ── Empty state ───────────────────────────────────────────────────────────

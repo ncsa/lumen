@@ -98,10 +98,12 @@ def test_five_hour_gap_is_estimated_from_last_day(env):
     store, factory = env
     sf = factory()
     run(store, sf, MIDNIGHT + timedelta(hours=1))
-    first = rows(sf)[DAY].requests
+    before = rows(sf)[DAY]
     run(store, sf, MIDNIGHT + timedelta(hours=6))
     row = rows(sf)[DAY]
-    assert row.requests - first == pytest.approx(DAY_COUNT * 5 / 24)
+    assert row.requests - before.requests == pytest.approx(DAY_COUNT * 5 / 24)
+    assert row.input_tokens - before.input_tokens == pytest.approx(DAY_COUNT * 800 * 5 / 24)
+    assert row.output_tokens - before.output_tokens == pytest.approx(DAY_COUNT * 200 * 5 / 24)
     assert row.estimated
 
 
@@ -116,8 +118,11 @@ def test_three_day_gap_fills_estimated_rows_from_last_month(env):
     per_day = MONTH / 30
     assert sorted(got) == [DAY + timedelta(days=i) for i in range(4)]
     assert got[DAY].requests - before == pytest.approx(per_day / 2)
-    assert got[DAY + timedelta(days=1)].requests == pytest.approx(per_day)
-    assert got[DAY + timedelta(days=2)].requests == pytest.approx(per_day)
+    for offset in (1, 2):
+        row = got[DAY + timedelta(days=offset)]
+        assert row.requests == pytest.approx(per_day)
+        assert row.input_tokens == pytest.approx(MONTH * 800 / 30)
+        assert row.output_tokens == pytest.approx(MONTH * 200 / 30)
     assert got[DAY + timedelta(days=3)].requests == pytest.approx(per_day / 2)
     assert all(row.estimated for row in got.values())
     assert [row.final for row in got.values()] == [True, True, True, False]
@@ -323,31 +328,6 @@ def test_a_metric_reported_later_starts_at_local_midnight(env):
     row = rows(sf)[DAY]
     assert row.requests == pytest.approx(HOUR * 30 / 60)
     assert row.tokens == pytest.approx(HOUR * 1000 * 30 / 60)
-
-
-def test_split_tokens_gap_is_estimated_from_last_day(env):
-    store, factory = env
-    sf = factory()
-    run(store, sf, MIDNIGHT + timedelta(hours=1))
-    before = rows(sf)[DAY]
-    run(store, sf, MIDNIGHT + timedelta(hours=6))
-    row = rows(sf)[DAY]
-    assert row.input_tokens - before.input_tokens == pytest.approx(DAY_COUNT * 800 * 5 / 24)
-    assert row.output_tokens - before.output_tokens == pytest.approx(DAY_COUNT * 200 * 5 / 24)
-    assert row.estimated
-
-
-def test_split_tokens_long_gap_fills_estimated_rows_from_last_month(env):
-    store, factory = env
-    sf = factory()
-    run(store, sf, MIDNIGHT + timedelta(hours=23), [model(month=MONTH)])
-    run(store, sf, MIDNIGHT + timedelta(days=3, hours=23), [model(month=MONTH)])
-    got = rows(sf)
-    for offset in (1, 2):
-        row = got[DAY + timedelta(days=offset)]
-        assert row.input_tokens == pytest.approx(MONTH * 800 / 30)
-        assert row.output_tokens == pytest.approx(MONTH * 200 / 30)
-        assert row.estimated and row.final
 
 
 def test_lumen_without_the_split_leaves_it_empty_and_still_closes_days(env):
