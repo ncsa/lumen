@@ -498,6 +498,14 @@ def test_sampling_params():
     assert extra == {"top_k": 40}
 
 
+@pytest.mark.parametrize("value", [0, 0.0, 1, 1.0])
+@pytest.mark.parametrize("field", ["temperature", "top_p"])
+def test_sampling_params_accept_bounds(field, value):
+    """`temperature: 0` is the usual request for deterministic output, and Anthropic accepts 0 to 1 inclusive."""
+    kwargs = translate_request(_req(**{field: value}))[3]
+    assert kwargs[field] == value
+
+
 def test_stream_flag():
     assert translate_request(_req(stream=True))[2] is True
 
