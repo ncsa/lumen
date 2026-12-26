@@ -1,9 +1,10 @@
 """Audit rows written by the admin config editor's save (#862).
 
-One ``config`` row per save that changes the file, with the admin as actor, the
-first changed top-level section as target and every changed dotted path as
-old → new. Secrets show only as "(changed)". A save that changes nothing, a
-rejected save and a failed write write nothing.
+A save that changes the file is one ``config save`` action by the admin: one
+``config`` child per changed path outside ``models`` (id = its top-level section)
+and one ``model`` child per changed model field. A single change is a plain row.
+Secrets show only as "(changed)". A save that changes nothing, a rejected save and
+a failed write write nothing.
 """
 from http import HTTPStatus
 from unittest.mock import patch
@@ -12,12 +13,12 @@ import pytest
 import yaml
 from sqlalchemy import select
 
-from lumen.commands import erase_entity_cmd, reassign_model_cmd
+from lumen.commands import erase_entity_cmd, reassign_model_cmd, sync_models_from_yaml
 from lumen.extensions import db
 from lumen.models.conversation import Conversation
 from lumen.models.entity import Entity
 from lumen.services.audit import EMAIL_KEYS_PATH
-from tests.conftest import assert_audit_free_of, audit_rows
+from tests.conftest import assert_audit_free_of, assert_no_childless_parents, audit_rows, audit_tree
 
 OLD_SECRET = "client-secret-old-R4T6"
 NEW_SECRET = "client-secret-new-W8N1"
@@ -45,11 +46,13 @@ def config_file(app, tmp_path):
     app.config["CONFIG_YAML"] = original
 
 
-def _rows(app):
+def _tree(app):
+    """Every action (see audit_tree), after checking they are well formed and hold no name, email or secret."""
     with app.app_context():
         users = db.session.execute(select(Entity)).scalars().all()
         assert_audit_free_of(*users, OLD_SECRET, NEW_SECRET, ENDPOINT_KEY)
-        return audit_rows()
+        assert_no_childless_parents()
+        return audit_tree()
 
 
 def _email_of(app, user):
@@ -64,46 +67,61 @@ def _masked(data):
     return data
 
 
-def test_a_save_writes_one_row_with_the_admin_as_actor(app, admin_client, admin_user, config_file):
+def test_a_save_is_one_action_by_the_admin(app, admin_client, admin_user, config_file):
     data = _masked(_config(name="After", chat="120 per minute"))
     data["oauth2"]["client_secret"] = NEW_SECRET
+    data["models"][0]["input_cost_per_million"] = 0.056721
     resp = admin_client.post("/admin/api/config", json=data)
     assert resp.status_code == HTTPStatus.OK
     assert NEW_SECRET in config_file.read_text()
-    assert _rows(app) == [(
-        "config", admin_user["id"], "config", "app",
-        "app.name: Before → After; oauth2.client_secret: (changed); "
-        "rate_limiting.chat: 60 per minute → 120 per minute",
+    admin = admin_user["id"]
+    assert _tree(app) == [(
+        (admin, "config", None, "config save", None, None, None),
+        [
+            # In the order of the file.
+            (admin, "config", "app", "app.name", "Before", "After", None),
+            (admin, "model", "m1", "input_cost_per_million", "1", "0.056721", None),
+            (admin, "config", "oauth2", "oauth2.client_secret", None, "(changed)", None),
+            (admin, "config", "rate_limiting", "rate_limiting.chat", "60 per minute", "120 per minute", None),
+        ],
     )]
+
+
+def test_a_save_with_one_change_is_a_plain_row(app, admin_client, admin_user, config_file):
+    resp = admin_client.post("/admin/api/config", json=_masked(_config(chat="120 per minute")))
+    assert resp.status_code == HTTPStatus.OK
+    assert _tree(app) == [((admin_user["id"], "config", "rate_limiting", "rate_limiting.chat",
+                            "60 per minute", "120 per minute", None), [])]
 
 
 def test_a_save_that_changes_nothing_writes_nothing(app, admin_client, config_file):
     resp = admin_client.post("/admin/api/config", json=_masked(_config()))
     assert resp.status_code == HTTPStatus.OK
-    assert _rows(app) == []
+    assert _tree(app) == []
 
 
 def test_a_rejected_save_writes_nothing(app, admin_client, config_file):
     resp = admin_client.post("/admin/api/config", json={**_config(name="After"), "version": 2})
     assert resp.status_code == HTTPStatus.BAD_REQUEST
-    assert _rows(app) == []
+    assert _tree(app) == []
 
 
 def test_a_failed_write_writes_nothing(app, admin_client, config_file):
     with patch("lumen.blueprints.admin.routes.write_config_yaml", side_effect=OSError("disk full")):
         resp = admin_client.post("/admin/api/config", json=_masked(_config(name="After")))
     assert resp.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
-    assert _rows(app) == []
+    assert _tree(app) == []
 
 
 def test_users_named_in_the_config_leave_no_trace_after_erasure(app, admin_client, admin_user, test_user,
                                                                  config_file, restore_config):
     """A user's email anywhere in config.yaml never reaches the log, through the editor,
     the watcher's reload with the real model sync, or reassign-model: identity settings
-    show only "(changed)", other values and keys hold "(email)" instead, and a model
-    named by an address is stored without a target id. No row holds the address before
-    erase-entity, and none holds the user's name, email or uuid after it."""
-    from tests.unit.test_audit_system import _watch_once
+    show only (set) / (changed) / (cleared), other values and keys are hidden the same
+    way or hold "(email)", and a model named by an address is stored without an id. No
+    row holds the address before erase-entity, and none holds the user's name, email or
+    uuid after it."""
+    from tests.unit.test_audit_system import _watch
 
     email = _email_of(app, test_user)
     model = _config()["models"][0]
@@ -124,7 +142,7 @@ def test_users_named_in_the_config_leave_no_trace_after_erasure(app, admin_clien
         resp = admin_client.post("/admin/api/config", json=data)
         assert resp.status_code == HTTPStatus.OK, resp.get_json()
     app.config["YAML_DATA"] = _config()
-    _watch_once(app, config_file)  # the real sync creates both models
+    _watch(app, config_file)  # the real sync creates both models
 
     with app.app_context():
         db.session.add(Conversation(entity_id=admin_user["id"], model=email))
@@ -133,23 +151,21 @@ def test_users_named_in_the_config_leave_no_trace_after_erasure(app, admin_clien
     assert result.exit_code == 0, result.output
 
     with app.app_context():
+        assert_no_childless_parents()
         rows = audit_rows()
-        messages = [r[4] for r in rows]
-        assert "admins: (changed)" in messages[0]
-        assert "app.email_themes: (changed)" in messages[1]
-        assert "app.dev_user: (changed)" in messages[2] and "app.dev_user: (changed)" in messages[3]
-        assert "app.support: (changed)" in messages[4]
+        changes = {(r[1], r[2], r[3], r[5]) for r in rows}
+        assert ("config", "admins", "admins", "(set)") in changes
+        assert ("config", "app", "app.email_themes", "(set)") in changes
+        assert ("config", "app", "app.dev_user", "(set)") in changes
+        assert ("config", "app", "app.dev_user", "(changed)") in changes
+        assert ("config", "app", "app.support", "(set)") in changes
         # The root key holding the address is opaque; the unrelated change beside it is kept.
-        assert messages[5].startswith(f"{EMAIL_KEYS_PATH}: (changed); app.name: Before → After")
-        watcher, created_m1, created_by_email, reassigned = rows[6:]
-        assert watcher[:4] == ("config", None, "config", EMAIL_KEYS_PATH)
-        assert "app.name: Before → After" in watcher[4]
-        assert created_m1 == ("model", None, "model", "m1", "config.yaml sync (reload): created")
-        assert created_by_email == ("model", None, "model", None, "config.yaml sync (reload): created")
-        # Its actor is covered in test_audit_system; this test's admin requests can leave
-        # a request context behind that the CLI runner reuses.
-        assert reassigned[2:] == ("model", None, "history reassigned to m1")
-        assert len(rows) == 10
+        assert ("config", EMAIL_KEYS_PATH, EMAIL_KEYS_PATH, "(set)") in changes
+        assert ("config", "app", "app.name", "After") in changes
+        # The model named by the address, created by the reload's sync and then reassigned, has no id.
+        ((_, reload_children),) = [action for action in audit_tree() if action[0][3] == "config.yaml reload"]
+        assert (None, "model", None, "created", None, None, None) in reload_children
+        assert rows[-1][1:] == ("model", None, "reassigned to", None, "m1", None)
         assert_audit_free_of(email)
         assert not any("@" in str(v) for row in rows for v in row if v is not None)
         user = db.session.get(Entity, test_user["id"])
@@ -159,11 +175,11 @@ def test_users_named_in_the_config_leave_no_trace_after_erasure(app, admin_clien
     assert result.exit_code == 0, result.output
     with app.app_context():
         assert_audit_free_of(*traces)
+        assert_no_childless_parents()
 
 
 def test_an_email_alias_or_endpoint_in_a_model_change_is_redacted(app, config_file, restore_config, test_user):
-    """A changed model's message never holds an address, whatever field it came from."""
-    from lumen.commands import sync_models_from_yaml
+    """A changed model's rows never hold an address, whatever field it came from."""
     email = _email_of(app, test_user)
     model = _config()["models"][0]
     with app.app_context():
@@ -171,10 +187,13 @@ def test_an_email_alias_or_endpoint_in_a_model_change_is_redacted(app, config_fi
         changed = {**model, "aliases": [f"m1-{email}"],
                    "endpoints": [{"url": f"http://{email}/v1", "api_key": ENDPOINT_KEY}]}
         sync_models_from_yaml({"models": [changed]}, "reload")
-        assert audit_rows()[-1] == (
-            "model", None, "model", "m1",
-            "config.yaml sync (reload): endpoints: +http://(email)/v1, −http://a/v1; aliases: (email)")
+        assert audit_tree()[-1][1] == [
+            (None, "model", "m1", "endpoint", None, "http://(email)/v1", None),
+            (None, "model", "m1", "endpoint", "http://a/v1", None, None),
+            (None, "model", "m1", "alias", None, "(email)", None),
+        ]
         assert_audit_free_of(email)
+        assert_no_childless_parents()
 
 
 def test_setting_a_key_to_null_and_removing_it_are_both_recorded(app, admin_client, admin_user, config_file):
@@ -183,4 +202,7 @@ def test_setting_a_key_to_null_and_removing_it_are_both_recorded(app, admin_clie
     with_null["app"]["config_editor"] = None
     assert admin_client.post("/admin/api/config", json=with_null).status_code == HTTPStatus.OK
     assert admin_client.post("/admin/api/config", json=_masked(_config())).status_code == HTTPStatus.OK
-    assert [r[4] for r in _rows(app)] == ["app.config_editor: (unset) → null", "app.config_editor: null → (unset)"]
+    assert [(r[0][3], r[0][4], r[0][5]) for r in _tree(app)] == [
+        ("app.config_editor", None, "null"),
+        ("app.config_editor", "null", None),
+    ]

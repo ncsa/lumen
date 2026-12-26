@@ -10,7 +10,7 @@ import yaml
 from sqlalchemy import select, text
 
 from lumen.blueprints.profile.routes import _fetch_model_context
-from lumen.commands import sync_models_from_yaml
+from lumen.commands import apply_models_from_yaml, sync_models_from_yaml
 from lumen.extensions import db
 from lumen.models.model_config import ModelConfig
 from lumen.models.model_endpoint import ModelEndpoint
@@ -188,7 +188,7 @@ def test_watcher_retries_failed_removal_sync_until_it_converges(
     sync_calls = []
     state_at_failure = {}
 
-    def flaky_sync(data, source):
+    def flaky_sync(data, parent):
         reloaded_logged = sum(1 for r in caplog.records if r.getMessage() == "config.yaml reloaded")
         sync_calls.append({
             "endpoints": [ep["url"] for ep in data["models"][0]["endpoints"]],
@@ -204,7 +204,7 @@ def test_watcher_retries_failed_removal_sync_until_it_converges(
                 ep["url"] for ep in app.config["YAML_DATA"]["models"][0]["endpoints"]
             ]
             raise RuntimeError("simulated transient sync failure")
-        return sync_models_from_yaml(data, "reload")
+        return apply_models_from_yaml(data, parent)
 
     sleep_count = 0
 
@@ -228,7 +228,7 @@ def test_watcher_retries_failed_removal_sync_until_it_converges(
         return v
 
     with caplog.at_level(logging.INFO), \
-         patch("lumen.services.config_watcher.sync_models_from_yaml", side_effect=flaky_sync), \
+         patch("lumen.services.config_watcher.apply_models_from_yaml", side_effect=flaky_sync), \
          patch("lumen.services.config_watcher.time.sleep", side_effect=fake_sleep), \
          patch("lumen.services.config_watcher.os.path.getmtime", side_effect=fake_getmtime):
         try:

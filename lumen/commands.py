@@ -33,7 +33,7 @@ from lumen.models.model_config import ModelConfig, is_embedding_model
 from lumen.models.model_endpoint import ModelEndpoint
 from lumen.models.model_stat import ModelStat
 from lumen.models.request_log import RequestLog
-from lumen.services.audit import format_changes, join_changes, record_audit, text_change
+from lumen.services.audit import audit_action, record_audit, record_changes, text_change
 from lumen.services.erasure import (
     _erase_dependents,
     _ghost_keys,
@@ -389,7 +389,7 @@ def _reconcile_aliases(config, model_def):
             row.model_config_id = config.id
 
 
-#: What started a model sync; recorded in its audit rows.
+#: What started a model sync; the note of its audit rows.
 SYNC_SOURCES = ("startup", "reload", "init-db")
 
 # The model_configs columns a sync sets, named as in config.yaml, and the free-text
@@ -430,44 +430,43 @@ def _model_snapshots():
 
 
 def _model_changes(before, after):
-    """The audit text for one model's sync: ``field: old → new; endpoints: +a, −b; aliases: +c``.
+    """``[(key, (old, new))]`` for one model's sync, for record_changes.
 
-    "" when nothing changed. Endpoints are listed by URL; a changed endpoint key shows
-    only "(changed)" (format_changes treats ``api_key`` as secret).
+    Fields are keyed by their config.yaml name, free text is masked (see text_change),
+    an endpoint added or removed is an ``endpoint`` change to or from its URL, a
+    changed endpoint key is ``endpoints[<url>].api_key`` (secret, so only "(changed)")
+    and an alias moved in or out is an ``alias`` change. Unchanged pairs are left
+    for record_changes to drop.
     """
-    added, removed, endpoint_fields = [], [], {}
+    changes = [(f, (before["fields"][f], after["fields"][f])) for f in _SYNCED_FIELDS]
+    changes += [(f, text_change(before["text"][f], after["text"][f])) for f in _SYNCED_TEXT]
     old_eps, new_eps = before["endpoints"], after["endpoints"]
+    endpoint_fields = {}
     for url in list(new_eps) + [u for u in old_eps if u not in new_eps]:
         old, new = old_eps.get(url, []), new_eps.get(url, [])
-        added += [url] * (len(new) - len(old))
-        removed += [url] * (len(old) - len(new))
+        changes += [("endpoint", (None, url))] * (len(new) - len(old))
+        changes += [("endpoint", (url, None))] * (len(old) - len(new))
         for (old_key, old_model), (new_key, new_model) in zip(old, new):
             for field, pair in ((f"endpoints[{url}].api_key", (old_key, new_key)),
                                 (f"endpoints[{url}].model", (old_model, new_model))):
                 if pair[0] != pair[1]:
                     endpoint_fields.setdefault(field, pair)
+    changes += list(endpoint_fields.items())
     old_aliases, new_aliases = before["aliases"], after["aliases"]
-    endpoints = ", ".join([f"+{u}" for u in added] + [f"−{u}" for u in removed])
-    aliases = ", ".join([f"+{a}" for a in sorted(new_aliases - old_aliases)]
-                        + [f"−{a}" for a in sorted(old_aliases - new_aliases)])
-    return join_changes(
-        format_changes({f: (before["fields"][f], after["fields"][f]) for f in _SYNCED_FIELDS}),
-        *(text_change(f, before["text"][f], after["text"][f]) for f in _SYNCED_TEXT),
-        endpoints and f"endpoints: {endpoints}",
-        format_changes(endpoint_fields),
-        aliases and f"aliases: {aliases}",
-    )
+    changes += [("alias", (None, a)) for a in sorted(new_aliases - old_aliases)]
+    changes += [("alias", (a, None)) for a in sorted(old_aliases - new_aliases)]
+    return changes
 
 
-def sync_models_from_yaml(yaml_data, source):
-    """Upsert ModelConfig and ModelEndpoint rows from yaml_data. Must run inside an app context.
+def apply_models_from_yaml(yaml_data, parent):
+    """Upsert ModelConfig and ModelEndpoint rows from yaml_data and audit them under ``parent``.
 
-    ``source`` is what started the sync, one of SYNC_SOURCES. Each model the sync
-    creates or changes gets one system ``model`` audit row, written in the sync's
-    commit; an unchanged sync writes none.
+    ``parent`` is an audit_action collector. Every changed
+    model field, endpoint and alias becomes one ``model`` child of it; a model the
+    sync creates is a single ``created`` child, since its fields are in config.yaml.
+    Only flushes, never commits: the caller commits once, after its audit_action
+    block. Must run inside an app context.
     """
-    if source not in SYNC_SOURCES:
-        raise ValueError(f"unknown sync source {source!r}")
     validate_model_aliases(yaml_data)
     # Every model as it was before anything changed: reconciling one model can take an
     # alias from another, so a snapshot taken when a model's turn comes could miss it.
@@ -492,12 +491,26 @@ def sync_models_from_yaml(yaml_data, source):
     db.session.flush()
     db.session.expire_all()
     after = _model_snapshots()
-    audit_prefix = f"config.yaml sync ({source}): "
     for name in yaml_names + sorted(n for n in after if n not in yaml_names):
         config, snapshot = after[name]
-        message = "created" if name not in before else _model_changes(before[name][1], snapshot)
-        if message:
-            record_audit("model", audit_prefix + message, target=config)
+        if name not in before:
+            record_audit(config, "created", part_of=parent)
+        else:
+            record_changes(config, _model_changes(before[name][1], snapshot), parent=parent)
+
+
+def sync_models_from_yaml(yaml_data, source):
+    """Upsert ModelConfig and ModelEndpoint rows from yaml_data and commit. Must run inside an app context.
+
+    ``source`` is what started the sync, one of SYNC_SOURCES, and becomes the note
+    of its audit rows: a ``config.yaml sync`` parent with one ``model`` child per
+    change (see apply_models_from_yaml), a single plain row for one change, nothing
+    for none. Commits once, after the audit action.
+    """
+    if source not in SYNC_SOURCES:
+        raise ValueError(f"unknown sync source {source!r}")
+    with audit_action("config", "config.yaml sync", note=source) as parent:
+        apply_models_from_yaml(yaml_data, parent)
     db.session.commit()
 
 
@@ -684,7 +697,7 @@ def _reassign_model(from_name, to_name):
     click.echo(f"  model_stats moved: {stats_moved}, merged: {stats_merged}")
     click.echo(f"  request_logs updated: {log_count}")
     if conv_count or log_count or stats_moved or stats_merged:
-        record_audit("model", f"history reassigned to {to_name}", target=db.session.get(ModelConfig, from_id))
+        record_audit(db.session.get(ModelConfig, from_id), "reassigned to", new=to_name)
 
     db.session.commit()
 

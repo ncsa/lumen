@@ -1,13 +1,17 @@
-"""Audit rows written by system jobs, config changes and the CLI (#862).
+"""Audit rows written by system jobs, config reloads and the CLI (#862).
 
-The config.yaml model sync writes one system ``model`` row per model it creates or
-changes, the config watcher one system ``config`` row per reload, the key clamp one
-``key`` row per key it shortens and ``reassign-model`` one ``model`` row. Secrets
-(endpoint keys and the config.yaml secret paths) only ever show as "(changed)", and
-a run that changes nothing writes nothing.
+- The startup and ``init-db`` model sync is one ``config.yaml sync`` action (note
+  ``startup`` / ``init-db``) with one ``model`` child per changed field, endpoint
+  and alias, and a single ``created`` child per new model.
+- A watcher reload is one ``config.yaml reload`` action (note ``reload``): the
+  changed config paths outside ``models``, then the model sync's children.
+- The key clamp is one ``max TTL clamp`` action with an ``expires_at`` child per
+  shortened key; ``reassign-model`` writes ``reassigned to``.
+
+An action with one change is a plain row with the action's note, and one without
+changes writes nothing. Endpoint keys and config secrets show only as "(changed)".
 """
 import logging
-import time
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -15,17 +19,14 @@ import pytest
 import yaml
 from sqlalchemy import select
 
-from lumen.commands import init_db_cmd, reassign_model_cmd, sync_models_from_yaml
+from lumen.commands import apply_models_from_yaml, init_db_cmd, reassign_model_cmd, sync_models_from_yaml
 from lumen.extensions import db
 from lumen.models.api_key import KEY_TYPE_NORMAL, APIKey
 from lumen.models.audit_log import AuditLog
 from lumen.models.entity import Entity
 from lumen.models.model_config import ModelConfig
 from lumen.services import key_expiry
-from lumen.services.audit import _UNSET as UNSET
-from lumen.services.audit import EMAIL_KEYS_PATH, config_changes, record_audit, record_config_change, redact_emails
-from lumen.timeutils import utcnow
-from tests.conftest import assert_audit_free_of, audit_rows
+from tests.conftest import assert_audit_free_of, assert_no_childless_parents, audit_rows, audit_tree
 from tests.unit.test_commands import reassign_data  # noqa: F401 (fixture)
 
 KEY_A = "sk-endpoint-secret-A7Q2"
@@ -39,124 +40,41 @@ def _model(name="m1", input_cost=1, url="http://a/v1", api_key=KEY_A, **extra):
             "endpoints": [{"url": url, "api_key": api_key}], **extra}
 
 
-def _rows():
-    """Every audit row, after checking none holds an endpoint key or a config secret."""
+def _tree():
+    """Every action (see audit_tree), after checking the actions are well formed and hold no secret."""
+    assert_no_childless_parents()
     assert_audit_free_of(KEY_A, KEY_B, SECRET)
-    return audit_rows()
+    return audit_tree()
+
+
+def _clear():
+    db.session.execute(AuditLog.__table__.delete())
+    db.session.commit()
 
 
 def _sync(app, *models, source="reload"):
+    """Sync ``models`` and return the actions it wrote, with the earlier ones cleared first."""
     with app.app_context():
+        _clear()
         sync_models_from_yaml({"models": list(models)}, source)
-        return _rows()
+        return _tree()
+
+
+def _sync_parent(note, *children):
+    return ((None, "config", None, "config.yaml sync", None, None, note), list(children))
+
+
+def _child(ref, key, old=None, new=None):
+    return (None, "model", ref, key, old, new, None)
 
 
 # ---------------------------------------------------------------------------
-# config_changes / record_config_change
+# Model sync (startup, init-db)
 # ---------------------------------------------------------------------------
 
-def test_config_changes_lists_changed_leaves_as_dotted_paths():
-    old = {"version": 3, "app": {"name": "A", "debug": False}, "rate_limiting": {"chat": "60/minute"}}
-    new = {"version": 3, "app": {"name": "B", "debug": False}, "rate_limiting": {"chat": "120/minute"},
-           "chat": {"remove": "hide"}}
-    assert config_changes(old, new) == {
-        "app.name": ("A", "B"),
-        "rate_limiting.chat": ("60/minute", "120/minute"),
-        "chat.remove": (UNSET, "hide"),
-    }
-    assert config_changes(new, old)["chat.remove"] == ("hide", UNSET)
-    assert config_changes(old, old) == {}
-    assert config_changes(None, {}) == {}
-
-
-def test_config_changes_keys_models_by_name_and_endpoints_by_url():
-    old = {"models": [_model("m1"), _model("m2")]}
-    new = {"models": [_model("m2"), _model("m1", input_cost=5, input_modalities=["text", "image"])]}
-    assert config_changes(old, new) == {
-        "models[m1].input_cost_per_million": (1, 5),
-        "models[m1].input_modalities": (UNSET, ["text", "image"]),
-    }
-    new["models"][1]["endpoints"][0]["api_key"] = KEY_B
-    assert "models[m1].endpoints[http://a/v1].api_key" in config_changes(old, new)
-
-
-def test_config_changes_keys_other_lists_by_position():
-    old = {"x": [{"a": 1}, {"a": 2}], "y": [[1], [2]]}
-    new = {"x": [{"a": 1}, {"a": 3}], "y": [[1], [3]]}
-    assert config_changes(old, new) == {"x[1].a": (2, 3), "y[1]": ([2], [3])}
-
-
-def test_record_config_change_masks_secrets_and_targets_the_first_section(app):
-    old = {"version": 3, "oauth2": {"client_id": "c1", "client_secret": "old-" + SECRET},
-           "models": [_model("m1")], "app": {"database": {"url": "postgresql://u:" + SECRET + "@db/x"}}}
-    new = {"version": 3, "oauth2": {"client_id": "c2", "client_secret": SECRET},
-           "models": [_model("m1", api_key=KEY_B)],
-           "app": {"database": {"url": {"nested": SECRET}}}}
-    with app.app_context():
-        assert record_config_change({**old, "models": [_model("m1", api_key=KEY_A)]}, new) is True
-        db.session.commit()
-        (row,) = _rows()
-    category, actor, target_type, target_ref, message = row
-    assert (category, actor, target_type, target_ref) == ("config", None, "config", "oauth2")
-    assert message == ("oauth2.client_id: c1 → c2; oauth2.client_secret: (changed); "
-                       "models[m1].endpoints[http://a/v1].api_key: (changed); "
-                       "app.database.url: (changed)")
-
-
-@pytest.mark.parametrize("secret", [
-    {"value": "private-" + SECRET},
-    ["private-" + SECRET],
-    "private-" + SECRET,
-])
-def test_a_secret_of_any_shape_is_opaque(app, secret):
-    """A mapping or list where a secret belongs is never descended into, on either side of a change."""
-    with_secret = {"version": 3, "models": [_model(api_key=secret)], "oauth2": {"client_secret": secret}}
-    plain = {"version": 3, "models": [_model(api_key="other")], "oauth2": {"client_secret": "other"}}
-    with app.app_context():
-        for old, new in ((plain, with_secret), (with_secret, plain)):
-            assert record_config_change(old, new) is True
-        db.session.commit()
-        rows = audit_rows()
-    assert_audit_free_of("private-" + SECRET, "value")
-    assert [r[4] for r in rows] == [
-        "models[m1].endpoints[http://a/v1].api_key: (changed); oauth2.client_secret: (changed)",
-    ] * 2
-
-
-def test_null_and_absent_are_different_values(app):
-    """A key set to null where it was absent (or the reverse) is a change, rendered so it shows."""
-    assert config_changes({"app": {}}, {"app": {"config_editor": None}}) != {}
-    with app.app_context():
-        record_config_change({"app": {"name": "L"}}, {"app": {"name": "L", "config_editor": None}})
-        record_config_change({"app": {"name": "L", "config_editor": None}}, {"app": {"name": "L"}})
-        record_config_change({"app": {"x": [], "n": 1}}, {"app": {"n": 1}})
-        record_config_change({"app": {"x": {}}}, {"app": {"x": None}})
-        db.session.commit()
-        assert [r[4] for r in audit_rows()] == [
-            "app.config_editor: (unset) → null",
-            "app.config_editor: null → (unset)",
-            "app.x: [] → (unset)",
-            "app.x: {} → null",
-        ]
-
-
-def test_record_config_change_writes_nothing_when_equal(app):
-    data = {"version": 3, "app": {"name": "Same"}, "models": [_model()]}
-    with app.app_context():
-        assert record_config_change(data, yaml.safe_load(yaml.dump(data))) is False
-        db.session.commit()
-        assert audit_rows() == []
-
-
-# ---------------------------------------------------------------------------
-# Model sync
-# ---------------------------------------------------------------------------
-
-def test_first_sync_records_each_created_model_with_its_source(app):
-    rows = _sync(app, _model("m1"), _model("m2"), source="startup")
-    assert rows == [
-        ("model", None, "model", "m1", "config.yaml sync (startup): created"),
-        ("model", None, "model", "m2", "config.yaml sync (startup): created"),
+def test_first_sync_records_each_created_model_under_one_action(app):
+    assert _sync(app, _model("m1"), _model("m2"), source="startup") == [
+        _sync_parent("startup", _child("m1", "created"), _child("m2", "created")),
     ]
 
 
@@ -164,58 +82,58 @@ def test_an_unchanged_sync_writes_nothing(app):
     model = _model(input_cost=0.1, aliases=["m1-latest"], description="A model", end_date="2027-01-01",
                    input_modalities=["text"], context_window=1000)
     _sync(app, model)
-    with app.app_context():
-        db.session.execute(AuditLog.__table__.delete())
-        db.session.commit()
     assert _sync(app, model, source="startup") == []
 
 
-def test_a_price_change_writes_one_row_with_old_and_new(app):
+def test_one_change_is_a_plain_row_with_the_source_as_note(app):
+    _sync(app, _model("m1", input_cost=0.054335), _model("m2"))
+    assert _sync(app, _model("m1", input_cost=0.056721), _model("m2"), source="init-db") == [
+        ((None, "model", "m1", "input_cost_per_million", "0.054335", "0.056721", "init-db"), []),
+    ]
+
+
+def test_two_changes_are_one_action_with_two_children(app):
     _sync(app, _model("m1"), _model("m2"))
-    with app.app_context():
-        db.session.execute(AuditLog.__table__.delete())
-        db.session.commit()
-    rows = _sync(app, _model("m1", input_cost=2.5), _model("m2"))
-    assert rows == [("model", None, "model", "m1",
-                     "config.yaml sync (reload): input_cost_per_million: 1 → 2.5")]
+    assert _sync(app, _model("m1", input_cost=2.5), _model("m2", disabled=True), source="startup") == [
+        _sync_parent("startup", _child("m1", "input_cost_per_million", "1", "2.5"),
+                     _child("m2", "disabled", "off", "on")),
+    ]
 
 
-def test_endpoint_alias_and_field_changes_are_listed(app):
+def test_endpoint_alias_and_field_changes_are_one_child_each(app):
     _sync(app, _model(aliases=["m1-old"], description="first"))
-    with app.app_context():
-        db.session.execute(AuditLog.__table__.delete())
-        db.session.commit()
     changed = _model(url="http://b/v1", aliases=["m1-latest"], description="second", disabled=True)
     changed["endpoints"].append({"url": "http://c/v1", "api_key": KEY_B})
-    ((*_, message),) = _sync(app, changed)
-    assert message == ("config.yaml sync (reload): disabled: off → on; description: (changed); "
-                       "endpoints: +http://b/v1, +http://c/v1, −http://a/v1; aliases: +m1-latest, −m1-old")
+    ((_, children),) = _sync(app, changed)
+    assert children == [
+        _child("m1", "disabled", "off", "on"),
+        _child("m1", "description", None, "(changed)"),
+        _child("m1", "endpoint", None, "http://b/v1"),
+        _child("m1", "endpoint", None, "http://c/v1"),
+        _child("m1", "endpoint", "http://a/v1", None),
+        _child("m1", "alias", None, "m1-latest"),
+        _child("m1", "alias", "m1-old", None),
+    ]
 
 
 def test_an_endpoint_key_change_shows_changed_never_the_key(app):
     _sync(app, _model())
-    with app.app_context():
-        db.session.execute(AuditLog.__table__.delete())
-        db.session.commit()
     moved = _model(api_key=KEY_B)
     moved["endpoints"][0]["model"] = "upstream-name"
-    ((*_, message),) = _sync(app, moved, source="init-db")
-    assert message == ("config.yaml sync (init-db): endpoints[http://a/v1].api_key: (changed); "
-                       "endpoints[http://a/v1].model: — → upstream-name")
+    assert _sync(app, moved, source="init-db") == [_sync_parent(
+        "init-db",
+        _child("m1", "endpoints[http://a/v1].api_key", None, "(changed)"),
+        _child("m1", "endpoints[http://a/v1].model", None, "upstream-name"),
+    )]
 
 
 def test_a_model_removed_from_the_config_is_recorded_as_disabled(app):
     _sync(app, _model("m1"), _model("m2", url="http://b/v1"))
-    with app.app_context():
-        db.session.execute(AuditLog.__table__.delete())
-        db.session.commit()
-    assert _sync(app, _model("m1")) == [
-        ("model", None, "model", "m2", "config.yaml sync (reload): disabled: off → on; endpoints: −http://b/v1"),
-    ]
+    assert _sync(app, _model("m1")) == [_sync_parent(
+        "reload", _child("m2", "disabled", "off", "on"), _child("m2", "endpoint", "http://b/v1", None),
+    )]
     # Already disabled with no active endpoint: nothing more to record.
-    assert _sync(app, _model("m1"))[1:] == []
-    with app.app_context():
-        assert len(audit_rows()) == 1
+    assert _sync(app, _model("m1")) == []
 
 
 def _aliases(app):
@@ -226,27 +144,47 @@ def _aliases(app):
 
 @pytest.mark.parametrize("taker_first", [True, False])
 def test_an_alias_moved_between_models_is_recorded_on_both(app, taker_first):
-    """An alias moving from B to A shows as −latest on B and +latest on A, in either YAML order."""
+    """An alias moving from B to A is removed on B and added on A, in either YAML order."""
     a, b = _model("a", url="http://a/v1"), _model("b", url="http://b/v1", aliases=["latest"])
     _sync(app, a, b)
-    with app.app_context():
-        db.session.execute(AuditLog.__table__.delete())
-        db.session.commit()
     a_new, b_new = {**a, "aliases": ["latest"]}, {**b, "aliases": []}
     models = (a_new, b_new) if taker_first else (b_new, a_new)
-    rows = _sync(app, *models)
-    assert sorted(rows, key=lambda r: r[3]) == [
-        ("model", None, "model", "a", "config.yaml sync (reload): aliases: +latest"),
-        ("model", None, "model", "b", "config.yaml sync (reload): aliases: −latest"),
+    ((parent, children),) = _sync(app, *models)
+    assert parent[3] == "config.yaml sync"
+    assert sorted(children, key=lambda r: r[2]) == [
+        _child("a", "alias", None, "latest"),
+        _child("b", "alias", "latest", None),
     ]
     assert _aliases(app) == {"a": ["latest"], "b": []}
     # The same config again changes nothing and writes nothing.
-    assert _sync(app, *models) == rows
+    assert _sync(app, *models) == []
 
 
 def test_an_unknown_source_is_refused(app):
     with app.app_context(), pytest.raises(ValueError, match="unknown sync source"):
         sync_models_from_yaml({"models": []}, "cron")
+
+
+def test_sync_commits_once_after_the_action(app):
+    with app.app_context(), patch.object(db.session, "commit", wraps=db.session.commit) as commit:
+        sync_models_from_yaml({"models": [_model("m1"), _model("m2")]}, "startup")
+        assert commit.call_count == 1
+    with app.app_context():
+        db.session.rollback()
+        assert len(audit_rows()) == 3
+        assert {c.model_name for c in db.session.execute(select(ModelConfig)).scalars()} == {"m1", "m2"}
+
+
+def test_apply_models_only_flushes(app):
+    """apply_models_from_yaml leaves committing to its caller: a rollback undoes it."""
+    from lumen.services.audit import audit_action
+    with app.app_context():
+        with audit_action("config", "config.yaml sync") as parent:
+            apply_models_from_yaml({"models": [_model()]}, parent)
+        assert db.session.execute(select(ModelConfig)).scalar_one().model_name == "m1"
+        db.session.rollback()
+        assert db.session.execute(select(ModelConfig)).first() is None
+        assert audit_rows() == []
 
 
 def test_a_failed_sync_writes_no_rows(app):
@@ -263,66 +201,110 @@ def test_init_db_records_its_source(app, restore_config):
     result = app.test_cli_runner().invoke(init_db_cmd)
     assert result.exit_code == 0, result.output
     with app.app_context():
-        assert ("model", None, "model", "cli-model", "config.yaml sync (init-db): created") in _rows()
+        assert _tree() == [((None, "model", "cli-model", "created", None, None, "init-db"), [])]
 
 
 # ---------------------------------------------------------------------------
-# Config watcher
+# Config watcher reload
 # ---------------------------------------------------------------------------
 
-def _watch_once(app, config_file, sync=None):
-    """Run ``_watcher`` through one reload of ``config_file`` (a changed mtime on poll 2)."""
+def _watch(app, config_file, polls=2, sync=None):
+    """Run ``_watcher`` through a reload of ``config_file`` (a changed mtime on poll 2)."""
     from tests.unit.test_config_watcher import _run_watcher
     with patch("lumen.services.config_watcher.apply_hot_config"), patch("lumen.services.config_watcher._apply_theme"):
-        _run_watcher(app, config_file, polls=2, sync=sync or sync_models_from_yaml)
+        _run_watcher(app, config_file, polls=polls, sync=sync or apply_models_from_yaml)
 
 
-def test_watcher_writes_its_config_and_model_rows_in_one_commit(app, tmp_path, restore_config):
-    old = {"version": 3, "app": {"name": "Before"}, "oauth2": {"client_secret": "old-" + SECRET},
-           "models": [_model()]}
+def _old_config():
+    return {"version": 3, "app": {"name": "Before"}, "oauth2": {"client_secret": "old-" + SECRET},
+            "rate_limiting": {"chat": "60 per minute"}, "models": [_model(input_cost=0.054335)]}
+
+
+@pytest.fixture
+def reload_from(app, tmp_path, restore_config):
+    """Start from _old_config (synced and audited away); returns ``write(new)`` for the next file."""
+    old = _old_config()
     app.config["YAML_DATA"] = old
     with app.app_context():
         sync_models_from_yaml(old, "startup")
-        db.session.execute(AuditLog.__table__.delete())
-        db.session.commit()
-    new = {**old, "app": {"name": "After"}, "oauth2": {"client_secret": SECRET}, "models": [_model(input_cost=3)]}
+        _clear()
     config_file = tmp_path / "config.yaml"
-    config_file.write_text(yaml.dump(new))
 
-    commits = []
-    real_commit = db.session.commit
+    def write(new):
+        config_file.write_text(yaml.dump(new))
+        return config_file
+    return write
 
-    def counting_commit():
-        commits.append(1)
-        real_commit()
 
-    with patch.object(db.session, "commit", side_effect=counting_commit):
-        _watch_once(app, config_file)
-
-    assert len(commits) == 1  # the sync's commit, holding the config row and then the model row
+def test_reload_is_one_action_with_config_and_model_children(app, reload_from):
+    new = _old_config()
+    new["rate_limiting"]["chat"] = "120 per minute"
+    new["models"][0]["input_cost_per_million"] = 0.056721
+    config_file = reload_from(new)
+    with patch.object(db.session, "commit", wraps=db.session.commit) as commit:
+        _watch(app, config_file)
+    assert commit.call_count == 1
     with app.app_context():
-        assert _rows() == [
-            ("config", None, "config", "app",
-             # Paths follow the file, which yaml.dump wrote with sorted keys.
-             "app.name: Before → After; models[m1].input_cost_per_million: 1 → 3; oauth2.client_secret: (changed)"),
-            ("model", None, "model", "m1", "config.yaml sync (reload): input_cost_per_million: 1 → 3"),
-        ]
+        assert _tree() == [(
+            (None, "config", None, "config.yaml reload", None, None, "reload"),
+            [
+                # No config / models[…] row: the model sync is the one source for models.
+                (None, "config", "rate_limiting", "rate_limiting.chat", "60 per minute", "120 per minute", None),
+                (None, "model", "m1", "input_cost_per_million", "0.054335", "0.056721", None),
+            ],
+        )]
 
 
-def test_watcher_failed_sync_leaves_no_rows(app, tmp_path, restore_config, caplog):
-    app.config["YAML_DATA"] = {"version": 3, "app": {"name": "Before"}, "models": []}
-    config_file = tmp_path / "config.yaml"
-    config_file.write_text(yaml.dump({"version": 3, "app": {"name": "After"}, "models": [_model()]}))
+def test_a_price_only_reload_is_a_single_row_noted_reload(app, reload_from):
+    new = _old_config()
+    new["models"][0]["input_cost_per_million"] = 0.056721
+    _watch(app, reload_from(new))
+    with app.app_context():
+        assert _tree() == [((None, "model", "m1", "input_cost_per_million", "0.054335", "0.056721", "reload"), [])]
 
-    def failing_sync(data, source):
-        assert source == "reload"
-        raise RuntimeError("db down")
 
-    with caplog.at_level(logging.WARNING, logger="lumen.services.config_watcher"):
-        _watch_once(app, config_file, sync=failing_sync)
-    assert any("sync_models_from_yaml failed" in r.getMessage() for r in caplog.records)
+def test_a_reload_masks_secrets(app, reload_from):
+    new = _old_config()
+    new["oauth2"]["client_secret"] = SECRET
+    _watch(app, reload_from(new))
+    with app.app_context():
+        assert _tree() == [((None, "config", "oauth2", "oauth2.client_secret", None, "(changed)", "reload"), [])]
+
+
+def test_an_unchanged_reload_writes_nothing(app, reload_from):
+    _watch(app, reload_from(_old_config()))
     with app.app_context():
         assert audit_rows() == []
+
+
+def test_a_failed_reload_writes_nothing_and_its_retry_writes_once(app, reload_from, caplog):
+    new = _old_config()
+    new["app"]["name"] = "After"
+    new["models"][0]["input_cost_per_million"] = 0.056721
+    config_file = reload_from(new)
+    seen_before_retry = []
+
+    def flaky(data, parent):
+        if not seen_before_retry:
+            apply_models_from_yaml(data, parent)  # the sync's changes are made, then lost
+            seen_before_retry.append(None)
+            raise RuntimeError("db down")
+        price = db.session.execute(select(ModelConfig.input_cost_per_million)).scalar_one()
+        seen_before_retry[0] = (audit_rows(), str(price))
+        return apply_models_from_yaml(data, parent)
+
+    with caplog.at_level(logging.WARNING, logger="lumen.services.config_watcher"):
+        _watch(app, config_file, polls=4, sync=flaky)
+    assert any("sync_models_from_yaml failed" in r.getMessage() for r in caplog.records)
+    assert seen_before_retry == [([], "0.054335")]
+    with app.app_context():
+        assert _tree() == [(
+            (None, "config", None, "config.yaml reload", None, None, "reload"),
+            [
+                (None, "config", "app", "app.name", "Before", "After", None),
+                (None, "model", "m1", "input_cost_per_million", "0.054335", "0.056721", None),
+            ],
+        )]
 
 
 # ---------------------------------------------------------------------------
@@ -335,10 +317,20 @@ def _key(name, uid, **fields):
     return key
 
 
-def test_clamp_writes_one_row_per_shortened_key(app, restore_config, test_user, monkeypatch):
-    now = utcnow().replace(microsecond=0)
+def _iso(value):
+    return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@pytest.fixture
+def clamp_now(app, restore_config, monkeypatch):
+    now = key_expiry.utcnow().replace(microsecond=0)
     monkeypatch.setattr("lumen.services.key_expiry.utcnow", lambda: now)
     app.config.update(KEY_TTL=30 * DAY, KEY_MAX_ADMIN_TTL=0, KEY_MAX_MONITOR_TTL=0)
+    return now
+
+
+def test_clamp_is_one_action_with_a_child_per_shortened_key(app, clamp_now, test_user):
+    now = clamp_now
     long_at = now + timedelta(days=90)
     with app.app_context():
         uid = test_user["id"]
@@ -346,26 +338,35 @@ def test_clamp_writes_one_row_per_shortened_key(app, restore_config, test_user, 
         _key("short", uid, expires_at=now + timedelta(days=1))
         _key("revoked", uid, revoked_at=now)
         db.session.commit()
-        refs = {str(never.uuid): None, str(long_key.uuid): long_at}
+        limit = _iso(now + timedelta(days=30))
 
         assert key_expiry.clamp_key_expiry() == {KEY_TYPE_NORMAL: 2}
-        limit = (now + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        rows = sorted(_rows(), key=lambda r: r[3])
-        assert rows == sorted([
-            ("key", None, "key", ref,
-             f"expires_at: {old.strftime('%Y-%m-%dT%H:%M:%SZ') if old else '—'} → {limit} (max TTL lowered)")
-            for ref, old in refs.items()
-        ], key=lambda r: r[3])
+        ((parent, children),) = _tree()
+        assert parent == (None, "key", None, "max TTL clamp", None, None, None)
+        assert sorted(children, key=lambda r: r[2]) == sorted([
+            (None, "key", str(never.uuid), "expires_at", None, limit, None),
+            (None, "key", str(long_key.uuid), "expires_at", _iso(long_at), limit, None),
+        ], key=lambda r: r[2])
         assert_audit_free_of(*db.session.execute(select(Entity)).scalars())
 
         # A second run shortens nothing and writes nothing.
         assert key_expiry.clamp_key_expiry() == {}
-        assert len(audit_rows()) == 2
+        assert len(audit_rows()) == 3
+
+
+def test_clamp_of_a_single_key_is_a_plain_row(app, clamp_now, test_user):
+    long_at = clamp_now + timedelta(days=90)
+    with app.app_context():
+        key = _key("long", test_user["id"], expires_at=long_at)
+        db.session.commit()
+        assert key_expiry.clamp_key_expiry() == {KEY_TYPE_NORMAL: 1}
+        assert _tree() == [((None, "key", str(key.uuid), "expires_at", _iso(long_at),
+                             _iso(clamp_now + timedelta(days=30)), None), [])]
 
 
 def test_expire_keys_writes_nothing(app, test_user):
     with app.app_context():
-        _key("overdue", test_user["id"], expires_at=utcnow() - timedelta(hours=1))
+        _key("overdue", test_user["id"], expires_at=key_expiry.utcnow() - timedelta(hours=1))
         db.session.commit()
         assert key_expiry.expire_keys() == 1
         assert audit_rows() == []
@@ -380,63 +381,10 @@ def test_reassign_model_writes_its_row(app, reassign_data):  # noqa: F811
     result = runner.invoke(reassign_model_cmd, ["old-model", "new-model"])
     assert result.exit_code == 0, result.output
     with app.app_context():
-        assert audit_rows() == [("model", None, "model", "old-model", "history reassigned to new-model")]
+        assert _tree() == [((None, "model", "old-model", "reassigned to", None, "new-model", None), [])]
         assert_audit_free_of("reassign@example.com")
 
     # A re-run that finds nothing left to move writes nothing.
     assert runner.invoke(reassign_model_cmd, ["old-model", "new-model"]).exit_code == 0
     with app.app_context():
         assert len(audit_rows()) == 1
-
-
-# ---------------------------------------------------------------------------
-# Email addresses never reach a row
-# ---------------------------------------------------------------------------
-
-@pytest.mark.parametrize("text, redacted", [
-    ("mail a@b.com, or c.d@e-f.org.", "mail (email), or (email)."),
-    ("http://u:pw@db.example.com/x", "http://u:(email)/x"),
-    ("http://ann@host.example/v1", "http://(email)/v1"),
-    ("@example.org and a@b and a@.com and a@b.", "@example.org and a@b and a@.com and a@b."),
-    ("a@b.c@d.e", "(email)@d.e"),
-    ("[user:0b7e] and no address", "[user:0b7e] and no address"),
-])
-def test_redact_emails(text, redacted):
-    assert redact_emails(text) == redacted
-
-
-def test_the_email_scan_is_linear():
-    """Long text without an address, or with many separators, scans in linear time."""
-    texts = ["a" * (1 << 20), "a" * (1 << 20) + "@", ("a" * 50 + "@") * 20000, "@" * (1 << 20)]
-    start = time.perf_counter()
-    for text in texts:
-        assert redact_emails(text) == text
-    assert time.perf_counter() - start < 2  # a backtracking regex takes minutes here
-
-
-def test_record_audit_drops_a_target_id_holding_an_address(app):
-    with app.app_context():
-        db.session.add(ModelConfig(model_name="ann@example.com", input_cost_per_million=1,
-                                   output_cost_per_million=1))
-        db.session.flush()
-        config = db.session.execute(select(ModelConfig)).scalar_one()
-        record_audit("model", "renamed from ann@example.com", target=config)
-        record_audit("config", "x", target=("config", "bob@example.com"))
-        db.session.commit()
-        assert audit_rows() == [
-            ("model", None, "model", None, "renamed from (email)"),
-            ("config", None, "config", None, "x"),
-        ]
-
-
-def test_a_top_level_key_holding_an_address_is_opaque_and_other_changes_stay(app):
-    old = {"version": 3, "app": {"name": "A"}}
-    new = {"ann@example.com": {"theme": "uic"}, "version": 3, "app": {"name": "B"}}
-    with app.app_context():
-        record_config_change(old, new)
-        record_config_change(new, old)
-        db.session.commit()
-        assert audit_rows() == [
-            ("config", None, "config", EMAIL_KEYS_PATH, f"{EMAIL_KEYS_PATH}: (changed); app.name: A → B"),
-            ("config", None, "config", "app", f"app.name: B → A; {EMAIL_KEYS_PATH}: (changed)"),
-        ]

@@ -321,7 +321,7 @@ def test_config_watcher_refreshes_after_sync(app, test_model, tmp_path, restore_
     with app.app_context():
         assert model_cache.resolve("test-model") is not None
 
-    def fake_sync(data, source):
+    def fake_sync(data, parent):
         db.session.get(ModelConfig, test_model["id"]).disabled = True
         db.session.commit()
 
@@ -336,7 +336,7 @@ def test_config_watcher_refreshes_after_sync(app, test_model, tmp_path, restore_
     mtimes = iter([1.0, 2.0])
     with patch("lumen.services.config_watcher.time.sleep", side_effect=fake_sleep), \
          patch("lumen.services.config_watcher.os.path.getmtime", side_effect=lambda p: next(mtimes, 2.0)), \
-         patch("lumen.services.config_watcher.sync_models_from_yaml", side_effect=fake_sync):
+         patch("lumen.services.config_watcher.apply_models_from_yaml", side_effect=fake_sync):
         with pytest.raises(SystemExit):
             _watcher(app, str(config_file))
 
@@ -363,7 +363,7 @@ def test_config_watcher_does_not_refresh_after_failed_sync(app, test_model, tmp_
     mtimes = iter([1.0, 2.0])
     with patch("lumen.services.config_watcher.time.sleep", side_effect=fake_sleep), \
          patch("lumen.services.config_watcher.os.path.getmtime", side_effect=lambda p: next(mtimes, 2.0)), \
-         patch("lumen.services.config_watcher.sync_models_from_yaml", side_effect=RuntimeError("db down")), \
+         patch("lumen.services.config_watcher.apply_models_from_yaml", side_effect=RuntimeError("db down")), \
          patch("lumen.services.config_watcher.model_cache.refresh") as refresh:
         with pytest.raises(SystemExit):
             _watcher(app, str(config_file))

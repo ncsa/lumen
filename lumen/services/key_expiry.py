@@ -35,7 +35,7 @@ from sqlalchemy import func, or_, select, update
 
 from lumen.extensions import db
 from lumen.models.api_key import KEY_TYPE_ADMIN, KEY_TYPE_MONITORING, KEY_TYPE_NORMAL, APIKey
-from lumen.services.audit import format_changes, record_audit
+from lumen.services.audit import audit_action, record_audit
 from lumen.timeutils import utcnow
 
 logger = logging.getLogger(__name__)
@@ -210,30 +210,32 @@ def clamp_key_expiry() -> dict[str, int]:
     """
     now = utcnow()
     shortened = {}
-    for key_type, cap in key_type_caps().items():
-        if not cap:
-            continue
-        limit = now + timedelta(seconds=cap)
-        # Locked, so a concurrent run waits and then finds them no longer over the cap;
-        # the guarded UPDATE returns only the keys this run shortened, one audit row each.
-        keys = db.session.execute(
-            select(APIKey).where(*_over_cap(key_type, limit)).with_for_update()
-        ).scalars().all()
-        if not keys:
-            continue
-        old_expiry = {key.id: key.expires_at for key in keys}
-        shortened_ids = set(db.session.execute(
-            update(APIKey)
-            .where(APIKey.id.in_(old_expiry), *_over_cap(key_type, limit))
-            .values(expires_at=limit)
-            .returning(APIKey.id)
-        ).scalars())
-        for key in keys:
-            if key.id in shortened_ids:
-                record_audit("key", format_changes({"expires_at": (old_expiry[key.id], limit)})
-                             + " (max TTL lowered)", target=key)
-        if shortened_ids:
-            shortened[key_type] = len(shortened_ids)
+    # One action per run: a parent with one expires_at child per shortened key, a
+    # plain row for a single key, nothing when no key changed.
+    with audit_action("key", "max TTL clamp") as parent:
+        for key_type, cap in key_type_caps().items():
+            if not cap:
+                continue
+            limit = now + timedelta(seconds=cap)
+            # Locked, so a concurrent run waits and then finds them no longer over the cap;
+            # the guarded UPDATE returns only the keys this run shortened, one audit row each.
+            keys = db.session.execute(
+                select(APIKey).where(*_over_cap(key_type, limit)).with_for_update()
+            ).scalars().all()
+            if not keys:
+                continue
+            old_expiry = {key.id: key.expires_at for key in keys}
+            shortened_ids = set(db.session.execute(
+                update(APIKey)
+                .where(APIKey.id.in_(old_expiry), *_over_cap(key_type, limit))
+                .values(expires_at=limit)
+                .returning(APIKey.id)
+            ).scalars())
+            for key in keys:
+                if key.id in shortened_ids:
+                    record_audit(key, "expires_at", old_expiry[key.id], limit, part_of=parent)
+            if shortened_ids:
+                shortened[key_type] = len(shortened_ids)
     db.session.commit()
     if shortened:
         logger.warning(
