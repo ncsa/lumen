@@ -446,6 +446,8 @@ def test_an_endpoint_url_that_does_not_parse_cleanly_is_keyed_by_position(app, u
     (f"https://example.com/test path?api_key={URL_SECRET}", "https://example.com/test path?"),
     (f"https://example.com/test path#{URL_SECRET}", "https://example.com/test path#"),
     (f"//user:{URL_SECRET}@host.example/v1", None),
+    (f"//user:{URL_SECRET}=@localhost/v1", None),
+    (f"//user:{URL_SECRET}@localhost/v1?k=@x", None),
     (f"https://[::1/v1;x={URL_SECRET}", "https://[::1/v1;x="),
 ])
 def test_an_endpoint_url_that_does_not_parse_cleanly_is_cut_short(app, url, cut):
@@ -462,7 +464,7 @@ def test_an_endpoint_url_that_does_not_parse_cleanly_is_cut_short(app, url, cut)
     _config_rows(app, rotated, plain)
     with app.app_context():
         urls = [r[4:6] for r in audit_rows() if r[3] == "endpoints[0].url"]
-        if cut is None:  # it reads as an email address, so it is opaque
+        if cut is None:  # an email address, or user info holding a ? = or #: opaque
             assert urls == [(None, "(set)"), (None, "(changed)"), (None, "(cleared)")]
         else:
             assert urls == [(None, cut), (None, "(changed)"), (cut, None)]
@@ -475,8 +477,11 @@ def test_a_model_url_that_does_not_parse_cleanly_is_cut_short(app):
         record_changes(("model", "m1"), {"url": (None, f"//h/v1?api_key={URL_SECRET}")})
         record_changes(("model", "m1"), {"url": (f"//h/v1?api_key={URL_SECRET}", "")})
         record_changes(("model", "m1"), {"url": (f"//u:{URL_SECRET}@h/v1", "https://h/v1")})
+        record_changes(("model", "m1"), {"url": ("https://h/v1", f"//u:{URL_SECRET}=@h/v1")})
+        record_changes(("model", "m1"), {"url": (f"//u:{URL_SECRET}=@h/v1", None)})
         db.session.commit()
-        assert [r[4:6] for r in audit_rows()] == [(None, "//h/v1?"), ("//h/v1?", None), ("h/v1", "https://h/v1")]
+        assert [r[4:6] for r in audit_rows()] == [(None, "//h/v1?"), ("//h/v1?", None), ("h/v1", "https://h/v1"),
+                                                  (None, "(changed)"), (None, "(cleared)")]
         assert_audit_free_of(URL_SECRET)
 
 
