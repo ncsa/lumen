@@ -4,14 +4,14 @@ All notable changes to Lumen will be documented in this file.
 
 ## [Unreleased]
 
-**Upgrade:** the Lumen image and the Helm chart run as UID/GID 65532 instead of 1000. Compose: run `sudo chown -R 65532:65532 ./lumen` before pulling, or add `user: "1000:1000"` to `lumen` and `lumen-upgrade`. Helm: every mounted theme PVC must be traversable and readable by 65532, or Lumen fails to start (`chmod -R o+rX` or `podSecurityContext.fsGroup: 65532`); `securityContext.runAsUser: 1000` and `runAsGroup: 1000` keep the old identity. (#816)
+**Upgrade:** the Lumen image, the monitor image and the Helm chart run as UID/GID 65532 instead of 1000. Compose: run `sudo chown -R 65532:65532 ./lumen` before pulling, or add `user: "1000:1000"` to `lumen` and `lumen-upgrade`. Helm: every mounted theme PVC must be traversable and readable by 65532, or Lumen fails to start (`chmod -R o+rX` or `podSecurityContext.fsGroup: 65532`); `securityContext.runAsUser: 1000` and `runAsGroup: 1000` keep the old identity. Monitor: its mounted `config.yaml` must be readable by 65532 without opening it to other users: `setfacl -m u:65532:r config.yaml`, or `sudo chown 65532 config.yaml`. (#816)
 
 ### Added
 - The API Reference endpoint table marks each `/v1/` endpoint as OpenAI-compatible, Anthropic-compatible or Lumen only.
 
 ### Changed
 
-- The Lumen image's entrypoint is a Python module (`python -m lumen.entrypoint`) instead of a shell script. The image runs as UID/GID 65532. Published images are built on Docker Hardened Images and have no shell; local builds use `python:3.14-slim`. The entrypoint's `bash` mode is gone: use `docker debug` or `kubectl debug`. (#816)
+- The Lumen image's entrypoint is a Python module (`python -m lumen.entrypoint`) instead of a shell script. The Lumen and monitor images run as UID/GID 65532. Published images are built on Docker Hardened Images and have no shell; local builds use `python:3.14-slim`. The entrypoint's `bash` mode is gone: use `docker debug` or `kubectl debug`. The monitor image runs the new `monitor start` (migrate, then serve). (#816)
 
 ### Fixed
 - Admin coin-pool edits reject `NaN` and `Infinity` with a 400 validation error instead of raising a 500.

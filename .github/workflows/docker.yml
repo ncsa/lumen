@@ -49,6 +49,7 @@ jobs:
             context: scripts/monitor
             image: lumen-monitor
             compose: scripts/monitor/compose.yaml
+            no_shell: true
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -201,6 +202,54 @@ jobs:
         run: |
           docker logs lumen-smoke || true
           docker logs lumen-smoke-db || true
+
+      # The Compose example runs the loaded image (--no-build fails instead of building
+      # another one); migrate, then serve. Lumen's address refuses connections, so the
+      # probes fail and the dashboard still answers.
+      - name: Smoke test (monitor)
+        if: matrix.project.name == 'monitor'
+        env:
+          MONITOR_IMAGE: smoke/lumen-monitor:ci
+          MONITOR_LUMEN_API_KEY: smoke
+        run: |
+          set -euo pipefail
+          compose=${{ matrix.project.compose }}
+          config=$(dirname "$compose")/config.yaml
+          sed 's|^  url: https://lumen.example.edu$|  url: http://127.0.0.1:9|' \
+            "$(dirname "$compose")/config.yaml.example" > "$config"
+          grep -qx '  url: http://127.0.0.1:9' "$config"
+
+          docker compose -f "$compose" up -d --no-build
+          ctr=$(docker compose -f "$compose" ps -q monitor)
+          test -n "$ctr"
+          running=$(docker inspect --format '{{.Image}}' "$ctr")
+          loaded=$(docker image inspect --format '{{.Id}}' "$MONITOR_IMAGE")
+          echo "Running $running; loaded $MONITOR_IMAGE is $loaded"
+          test "$running" = "$loaded"
+
+          for _ in $(seq 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:5002/ && break
+            sleep 2
+          done
+          curl -fsS -o /dev/null http://127.0.0.1:5002/
+          echo "Port 5002 answers"
+
+          # As in the lumen smoke test: pid first, because docker top needs a pid column.
+          ids=$(docker top "$ctr" -eo pid,uid,gid | tail -n +2 | awk '{print $2 ":" $3}' | sort -u)
+          echo "Monitor processes run as: $ids"
+          test "$ids" = "65532:65532"
+
+      - name: Smoke test logs (monitor)
+        if: failure() && matrix.project.name == 'monitor'
+        env:
+          MONITOR_IMAGE: smoke/lumen-monitor:ci
+        run: docker compose -f ${{ matrix.project.compose }} logs || true
+
+      - name: Stop the monitor smoke test
+        if: always() && matrix.project.name == 'monitor'
+        env:
+          MONITOR_IMAGE: smoke/lumen-monitor:ci
+        run: docker compose -f ${{ matrix.project.compose }} down -v || true
 
       # The hardened runtime image has no shell; slim has one. Only the runtime's
       # "sh not found" (exit 127) passes: a shell, a missing image or a Docker error

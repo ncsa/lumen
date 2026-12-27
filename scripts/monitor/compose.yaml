@@ -1,11 +1,14 @@
 # Example: the monitor and its own PostgreSQL database.
 #   cp config.yaml.example config.yaml   # then edit: lumen.url, price, models
 #   MONITOR_LUMEN_API_KEY=... docker compose -f scripts/monitor/compose.yaml up -d --build
+# --build tags the image lumen-monitor:local; MONITOR_IMAGE names another tag to run,
+# e.g. a prebuilt image with --no-build.
 # The dashboard has no login: keep port 5002 on an internal network or behind the reverse proxy.
 # Run a single replica; two would double-write probes and double-count totals.
 services:
   monitor:
     build: .
+    image: ${MONITOR_IMAGE:-lumen-monitor:local}
     restart: unless-stopped
     depends_on:
       postgres:
