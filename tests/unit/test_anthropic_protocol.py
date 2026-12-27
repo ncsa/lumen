@@ -506,6 +506,14 @@ def test_sampling_params_accept_bounds(field, value):
     assert kwargs[field] == value
 
 
+@pytest.mark.parametrize("value", [-0.01, 1.01, True, float("nan")])
+@pytest.mark.parametrize("field", ["temperature", "top_p"])
+def test_sampling_params_reject_out_of_range(field, value):
+    """The invalid neighbours of the 0 to 1 range, a bool and NaN are still refused."""
+    with pytest.raises(AnthropicError, match=f"{field} must be a number between 0 and 1"):
+        translate_request(_req(**{field: value}))
+
+
 def test_stream_flag():
     assert translate_request(_req(stream=True))[2] is True
 
