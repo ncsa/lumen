@@ -3,10 +3,10 @@
 # `.github/workflows/docker.yml` (dhi.io/python:3.14-debian13-dev and
 # dhi.io/python:3.14-debian13). Always pass a matched pair: the venv links to the
 # builder's interpreter path, which the runtime image must have too.
-# CI tests this version: keep the `image: true` leg in `.github/workflows/test.yml` in step
 ARG BUILD_BASE=python:3.14-slim
 ARG RUNTIME_BASE=python:3.14-slim
 
+# CI tests this version: keep the `image: true` leg in `.github/workflows/test.yml` in step
 FROM ${BUILD_BASE} AS builder
 
 COPY --from=ghcr.io/astral-sh/uv:0.13.7 /uv /bin/uv

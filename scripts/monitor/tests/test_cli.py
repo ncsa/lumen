@@ -24,7 +24,7 @@ def test_bad_config_exits_2(tmp_path):
 
 
 @pytest.mark.parametrize("command", [["serve"], ["start"], ["collect", "--probe"], ["collect", "--price"]])
-def test_collect_and_serve_require_lumen_url(tmp_path, monkeypatch, caplog, command):
+def test_commands_require_lumen_url(tmp_path, monkeypatch, caplog, command):
     monkeypatch.setenv("MONITOR_DATABASE_URL", f"sqlite:///{tmp_path / 'monitor.db'}")
     path = tmp_path / "config.yaml"
     path.write_text("timezone: UTC\n")

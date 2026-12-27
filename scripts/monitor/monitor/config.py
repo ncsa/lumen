@@ -3,7 +3,7 @@
 `load_config()` raises `ConfigError` for a config the service cannot run with
 (bad durations, `refresh` values out of order, an unknown timezone);
 `check_lumen_url()` rejects a missing or non-http(s) `lumen.url`, which only
-`collect` and `serve` need (`ConfigStore(require_lumen=True)`). Problems
+`collect`, `serve` and `start` need (`ConfigStore(require_lumen=True)`). Problems
 that only disable part of the service (an unknown GPU type, a missing `kwh`,
 a short `retention`) are collected in `Config.warnings` and logged, so the
 probes keep running while the hardware cost for that model is skipped.
