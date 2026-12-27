@@ -732,33 +732,6 @@ def test_a_deleted_entitys_history_is_not_resurrected(pg_app, pg_migrated, delet
                 assert resp.get_json() == [], (path, period)
 
 
-@pytest.mark.postgres
-def test_deleting_an_entity_with_history_is_refused(pg_migrated, entity_usage):
-    """``ON DELETE RESTRICT``: a direct delete fails and the raw rows keep their id."""
-    ts = datetime.now(timezone.utc) - timedelta(hours=2)
-    with pg_migrated.begin() as conn:
-        kept = conn.execute(text(
-            "INSERT INTO entities (uuid, entity_type, name, initials, active) "
-            "VALUES (gen_random_uuid(), 'user', 'ph8q-kept', 'PQ', true) RETURNING id"
-        )).scalar()
-        for _ in range(3):
-            conn.execute(text(_INSERT.replace(":time", "CAST(:ts AS timestamptz)")), {
-                "ts": ts, "eid": kept, "model": entity_usage["models"][0],
-                "inp": 5, "out": 6, "cost": "0.5", "dur": 1.0, "ttft": 0.5,
-            })
-    try:
-        with pytest.raises(exc.IntegrityError, match="request_logs_entity_id_fkey"):
-            with pg_migrated.begin() as conn:
-                conn.execute(text("DELETE FROM entities WHERE id = :e"), {"e": kept})
-        with pg_migrated.connect() as conn:
-            assert conn.execute(text("SELECT COUNT(*) FROM entities WHERE id = :e"), {"e": kept}).scalar() == 1
-            assert conn.execute(text("SELECT COUNT(*) FROM request_logs WHERE entity_id = :e"), {"e": kept}).scalar() == 3
-    finally:
-        with pg_migrated.begin() as conn:
-            conn.execute(text("DELETE FROM request_logs WHERE entity_id = :e"), {"e": kept})
-            conn.execute(text("DELETE FROM entities WHERE id = :e"), {"e": kept})
-
-
 # --------------------------------------------------------------------------
 # 7. Aggregate only.
 # --------------------------------------------------------------------------

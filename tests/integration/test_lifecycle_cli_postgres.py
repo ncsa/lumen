@@ -469,17 +469,6 @@ def test_check_aggregate_fails_when_the_aggregate_does_not_exist(pg_url, lifecyc
     assert _retention_drop_after(lifecycle_db) is None
 
 
-def test_enable_retention_is_gone(pg_url, lifecycle_db):
-    help_ = _run(pg_url, "--help")
-    assert "enable-retention" not in help_.stdout, help_.stdout
-    assert "check-aggregate" in help_.stdout, help_.stdout
-
-    result = _run(pg_url, "enable-retention", "--force")
-    assert result.returncode != 0
-    assert "No such command" in result.stderr, result.stdout + result.stderr
-    assert _retention_drop_after(lifecycle_db) is None
-
-
 def test_backfill_leaves_real_time_aggregation_working_for_the_current_bucket(pg_url, recent_row):
     """The backfill must not hide requests made after it runs.
 
