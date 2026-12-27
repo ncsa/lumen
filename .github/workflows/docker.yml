@@ -119,8 +119,8 @@ jobs:
             type=semver,pattern={{major}}
             type=raw,value=latest
 
-      # Build once and load it for the smoke tests; the push step below rebuilds from
-      # the builder's cache, so it publishes the image that was tested.
+      # Build once and load it for the smoke tests. Push publishes this same image ID;
+      # it never rebuilds, so a DHI tag republished mid-run cannot slip past the gates.
       - name: Build
         uses: docker/build-push-action@v7
         with:
@@ -221,15 +221,14 @@ jobs:
 
       - name: Push
         if: github.event_name == 'push'
-        uses: docker/build-push-action@v7
-        with:
-          context: ${{ matrix.project.context }}
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            BUILD_BASE=${{ steps.base.outputs.build_base }}
-            RUNTIME_BASE=${{ steps.base.outputs.runtime_base }}
-            APP_VERSION=${{ github.ref_name }}
-            GIT_COMMIT=${{ github.sha }}
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          id=$(docker image inspect --format '{{.Id}}' smoke/${{ matrix.project.image }}:ci)
+          echo "Publishing tested image $id"
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            docker tag "$id" "$tag"
+            docker push "$tag"
+          done <<<"$TAGS"
