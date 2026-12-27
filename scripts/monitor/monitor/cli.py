@@ -72,7 +72,8 @@ def main(argv: list[str] | None = None) -> int:
         return status
     if args.command == "start":
         # The config is checked first (lumen.url included), so a bad one never touches the schema.
-        migrate.upgrade(config.database_url, "head")
+        # The server keeps logging at INFO afterwards: Alembic must not apply alembic.ini's levels.
+        migrate.upgrade(config.database_url, "head", configure_logging=False)
     if args.command in ("serve", "start"):  # pragma: no cover - serve is exercised end-to-end in a subprocess by test_scheduler.py
         engine = make_engine(config.database_url)
         try:

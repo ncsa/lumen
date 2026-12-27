@@ -4,7 +4,7 @@ All notable changes to Lumen will be documented in this file.
 
 ## [Unreleased]
 
-**Upgrade:** the Lumen image, the monitor image and the Helm chart run as UID/GID 65532 instead of 1000. Compose: run `sudo chown -R 65532:65532 ./lumen` before pulling, or add `user: "1000:1000"` to `lumen` and `lumen-upgrade`. Helm: every mounted theme PVC must be traversable and readable by 65532, or Lumen fails to start (`chmod -R o+rX` or `podSecurityContext.fsGroup: 65532`); `securityContext.runAsUser: 1000` and `runAsGroup: 1000` keep the old identity. Monitor: its mounted `config.yaml` must be readable by 65532 (`chmod o+r config.yaml`). (#816)
+**Upgrade:** the Lumen image, the monitor image and the Helm chart run as UID/GID 65532 instead of 1000. Compose: run `sudo chown -R 65532:65532 ./lumen` before pulling, or add `user: "1000:1000"` to `lumen` and `lumen-upgrade`. Helm: every mounted theme PVC must be traversable and readable by 65532, or Lumen fails to start (`chmod -R o+rX` or `podSecurityContext.fsGroup: 65532`); `securityContext.runAsUser: 1000` and `runAsGroup: 1000` keep the old identity. Monitor: its mounted `config.yaml` must be readable by 65532 without opening it to other users: `setfacl -m u:65532:r config.yaml`, or `sudo chown 65532 config.yaml`. (#816)
 
 ### Added
 - The API Reference endpoint table marks each `/v1/` endpoint as OpenAI-compatible, Anthropic-compatible or Lumen only.

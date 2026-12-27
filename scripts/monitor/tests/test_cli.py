@@ -1,11 +1,14 @@
 import logging
 
 import pytest
+from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from sqlalchemy import inspect
 
 from monitor import cli
 from monitor.cli import main
 from monitor.db import make_engine
+from monitor.migrate import alembic_config
 
 
 def test_migrate_creates_schema(tmp_path, monkeypatch):
@@ -39,16 +42,17 @@ def test_start_migrates_to_head_then_serves(tmp_path, monkeypatch):
     monkeypatch.setenv("MONITOR_DATABASE_URL", url)
     path = tmp_path / "config.yaml"
     path.write_text("lumen: {url: 'http://lumen.test'}\n")
-    servers, tables = [], []
+    servers, heads = [], []
 
     def make_server(host, port, app, threaded):
         servers.append((host, port, threaded))
         return "server"
 
     def serve(scheduler, server):
-        # The schema is in place before the loops and the dashboard start.
+        # The schema is at the package's head before the loops and the dashboard start.
         engine = make_engine(url)
-        tables.extend(inspect(engine).get_table_names())
+        with engine.connect() as connection:
+            heads.extend(MigrationContext.configure(connection).get_current_heads())
         engine.dispose()
         return True
 
@@ -57,7 +61,7 @@ def test_start_migrates_to_head_then_serves(tmp_path, monkeypatch):
 
     assert main(["--config", str(path), "start", "--host", "127.0.0.1", "--port", "5099"]) == 0
     assert servers == [("127.0.0.1", 5099, True)]
-    assert {"alembic_version", "daily_stats", "probes", "samples"} <= set(tables)
+    assert heads and sorted(heads) == sorted(ScriptDirectory.from_config(alembic_config(url)).get_heads())
 
 
 def test_collect_needs_a_collector(tmp_path, capsys):
