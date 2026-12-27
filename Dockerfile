@@ -1,11 +1,21 @@
+# Base images. Local builds and pull requests use python:3.14-slim; published images
+# (main, release tags) pass the Docker Hardened Images pair from
+# `.github/workflows/docker.yml` (dhi.io/python:3.14-debian13-dev and
+# dhi.io/python:3.14-debian13). Always pass a matched pair: the venv links to the
+# builder's interpreter path, which the runtime image must have too.
 # CI tests this version: keep the `image: true` leg in `.github/workflows/test.yml` in step
-FROM python:3.14-slim AS builder
+ARG BUILD_BASE=python:3.14-slim
+ARG RUNTIME_BASE=python:3.14-slim
+
+FROM ${BUILD_BASE} AS builder
 
 COPY --from=ghcr.io/astral-sh/uv:0.13.7 /uv /bin/uv
 
+# The venv uses the base image's Python, never one uv downloads.
 ENV UV_NO_CACHE=1 \
     UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never
 
 WORKDIR /app
 
@@ -15,8 +25,8 @@ RUN uv sync --frozen --no-dev --no-install-project
 COPY . .
 RUN uv sync --frozen --no-dev
 
-# CI tests this version: keep the `image: true` leg in `.github/workflows/test.yml` in step
-FROM python:3.14-slim
+# No RUN in this stage: the hardened runtime image has no shell.
+FROM ${RUNTIME_BASE}
 
 WORKDIR /app
 
