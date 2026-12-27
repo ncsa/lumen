@@ -480,6 +480,35 @@ def test_a_model_url_that_does_not_parse_cleanly_is_cut_short(app):
         assert_audit_free_of(URL_SECRET)
 
 
+@pytest.mark.parametrize("path", ["app.llmhub_url", "app.github_url", "oauth2.server_metadata_url"])
+def test_a_url_setting_that_does_not_parse_cleanly_is_cut_short(app, path):
+    """Any setting whose name ends in ``url`` is cut like an endpoint URL, in both directions."""
+    section, name = path.split(".")
+    plain, secret = "https://example.com/v1", f"//host.example/v1?api_key={URL_SECRET}"
+    configs = [{section: {name: url}} for url in (plain, secret, secret + "x", plain)]
+    for old, new in zip(configs, configs[1:]):
+        _config_rows(app, old, new, models=False)
+    with app.app_context():
+        assert [r[1:6] for r in audit_rows() if r[3] == path] == [
+            ("config", section, path, plain, "//host.example/v1?"),
+            ("config", section, path, None, "(changed)"),
+            ("config", section, path, "//host.example/v1?", plain),
+        ]
+        assert_audit_free_of(URL_SECRET)
+
+
+@pytest.mark.parametrize("path", ["app.database.url", "rate_limiting.storage_url"])
+def test_a_secret_url_setting_stays_masked(app, path):
+    *parents, name = path.split(".")
+    old, new = {name: "https://example.com/v1"}, {name: f"//host.example/v1?api_key={URL_SECRET}"}
+    for parent in reversed(parents):
+        old, new = {parent: old}, {parent: new}
+    _config_rows(app, old, new, models=False)
+    with app.app_context():
+        assert [r[3:6] for r in audit_rows() if r[3] == path] == [(path, None, "(changed)")]
+        assert_audit_free_of(URL_SECRET, "example.com")
+
+
 def test_the_url_scan_is_linear():
     texts = ["a" * (1 << 20), "a" * (1 << 20) + "://", ("a" * 50 + "://") * 20000, ":" * (1 << 20)]
     start = time.perf_counter()

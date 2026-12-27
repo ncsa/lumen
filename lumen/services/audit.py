@@ -301,7 +301,8 @@ def _masked(old, new):
 
 
 def _is_url_key(key):
-    return isinstance(key, str) and (key == "url" or key.endswith(".url"))
+    """Whether ``key`` names a URL setting: its last dotted part ends in ``url`` (``url``, ``app.github_url``)."""
+    return isinstance(key, str) and key.rsplit(".", 1)[-1].lower().endswith("url")
 
 
 def _unparsed_url(value):
