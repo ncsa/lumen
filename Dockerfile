@@ -34,4 +34,4 @@ USER 1000
 
 EXPOSE 5001
 
-ENTRYPOINT ["sh", "entrypoint.sh"]
+ENTRYPOINT ["python", "-m", "lumen.entrypoint"]
