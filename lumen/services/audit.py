@@ -300,11 +300,35 @@ def _masked(old, new):
     return None, "(cleared)" if _blank(new) else "(changed)"
 
 
+def _is_url_key(key):
+    return isinstance(key, str) and (key == "url" or key.endswith(".url"))
+
+
+def _unparsed_url(value):
+    """Whether ``value`` is a URL setting that does not parse cleanly (no scheme, a space in it, …)."""
+    return isinstance(value, str) and value != "" and _endpoint_label(value) is None
+
+
+def _over_stripped(url):
+    """An unparsed ``url`` cut after its first ``?``, ``=`` or ``#``, with everything up to its last ``@`` dropped.
+
+    It cannot be told reliably where its user info, query or fragment are, so it loses
+    more than it needs to, never less.
+    """
+    cut = min(i + 1 for i in (url.find("?"), url.find("="), url.find("#"), len(url) - 1) if i != -1)
+    return url[:cut].rpartition("@")[2]
+
+
 def _values(key, old, new):
     """The stored ``(old_value, new_value)`` of a change to ``key``: masked when secret, or a URL with credentials."""
     if (isinstance(key, str) and _is_secret(key)) or isinstance(old, _Hidden) or isinstance(new, _Hidden):
         return _masked(old.value if isinstance(old, _Hidden) else old,
                        new.value if isinstance(new, _Hidden) else new)
+    if _is_url_key(key) and (_unparsed_url(old) or _unparsed_url(new)):
+        old_cut, new_cut = (_over_stripped(v) if _unparsed_url(v) else v for v in (old, new))
+        if old_cut == new_cut:
+            return _masked(old, new)  # the change is all in the part that was cut off
+        return _text(old_cut), _text(new_cut)
     old_text, new_text = _render(old), _render(new)
     if has_url_secret(old_text) or has_url_secret(new_text):
         # A URL carrying a credential in its user info or query is shown only as changed.

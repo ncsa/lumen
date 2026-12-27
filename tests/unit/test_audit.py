@@ -441,6 +441,45 @@ def test_an_endpoint_url_that_does_not_parse_cleanly_is_keyed_by_position(app, u
         assert_audit_free_of(URL_SECRET, KEY_A, KEY_B)
 
 
+@pytest.mark.parametrize("url, cut", [
+    (f"//host.example/v1?api_key={URL_SECRET}", "//host.example/v1?"),
+    (f"https://example.com/test path?api_key={URL_SECRET}", "https://example.com/test path?"),
+    (f"https://example.com/test path#{URL_SECRET}", "https://example.com/test path#"),
+    (f"//user:{URL_SECRET}@host.example/v1", None),
+    (f"https://[::1/v1;x={URL_SECRET}", "https://[::1/v1;x="),
+])
+def test_an_endpoint_url_that_does_not_parse_cleanly_is_cut_short(app, url, cut):
+    """Validation accepts URLs urlsplit cannot place a credential in: cut at the first ``?``, ``=`` or ``#``.
+
+    Such an endpoint is keyed by position, so going to and from a plain URL is one
+    endpoint removed and one added; each URL edit is checked in every column.
+    """
+    plain = {"models": [_model("m1", url="https://example.com/v1")]}
+    secret = {"models": [_model("m1", url=url)]}
+    rotated = {"models": [_model("m1", url=url.replace(URL_SECRET, URL_SECRET + "x"))]}
+    _config_rows(app, plain, secret)
+    _config_rows(app, secret, rotated)
+    _config_rows(app, rotated, plain)
+    with app.app_context():
+        urls = [r[4:6] for r in audit_rows() if r[3] == "endpoints[0].url"]
+        if cut is None:  # it reads as an email address, so it is opaque
+            assert urls == [(None, "(set)"), (None, "(changed)"), (None, "(cleared)")]
+        else:
+            assert urls == [(None, cut), (None, "(changed)"), (cut, None)]
+        assert {r[3] for r in audit_rows()} >= {"endpoints[https://example.com/v1].url"}
+        assert_audit_free_of(URL_SECRET)
+
+
+def test_a_model_url_that_does_not_parse_cleanly_is_cut_short(app):
+    with app.app_context():
+        record_changes(("model", "m1"), {"url": (None, f"//h/v1?api_key={URL_SECRET}")})
+        record_changes(("model", "m1"), {"url": (f"//h/v1?api_key={URL_SECRET}", "")})
+        record_changes(("model", "m1"), {"url": (f"//u:{URL_SECRET}@h/v1", "https://h/v1")})
+        db.session.commit()
+        assert [r[4:6] for r in audit_rows()] == [(None, "//h/v1?"), ("//h/v1?", None), ("h/v1", "https://h/v1")]
+        assert_audit_free_of(URL_SECRET)
+
+
 def test_the_url_scan_is_linear():
     texts = ["a" * (1 << 20), "a" * (1 << 20) + "://", ("a" * 50 + "://") * 20000, ":" * (1 << 20)]
     start = time.perf_counter()
