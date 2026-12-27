@@ -1017,6 +1017,19 @@ def test_validate_url_rejects_link_local(monkeypatch, url, resolves_to):
         model_sync._validate_endpoint_url(url)
 
 
+@pytest.mark.parametrize("url", [
+    # Ranges where Python's ipaddress reports is_private == False, so they rely
+    # specifically on is_multicast / is_reserved.
+    "http://224.0.0.1/v1",
+    "http://[ff02::1]/v1",
+    "http://[4000::1]/v1",
+], ids=["v4-multicast", "v6-multicast", "v6-reserved"])
+def test_validate_url_rejects_multicast_and_reserved(monkeypatch, url):
+    monkeypatch.setattr(socket, "getaddrinfo", _echo_literal_addrinfo)
+    with pytest.raises(ValueError, match="private/reserved"):
+        model_sync._validate_endpoint_url(url)
+
+
 def test_validate_url_rejects_loopback_after_public_ip(monkeypatch):
     """Every resolved IP is checked, not only the first (pinned) one."""
 
