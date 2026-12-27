@@ -2,8 +2,9 @@
 
 `lumen_client.R` talks to Lumen from R with
 [httr2](https://httr2.r-lib.org/) and [jsonlite](https://cran.r-project.org/package=jsonlite).
-Lumen's `/v1/` API is OpenAI-compatible, so the same requests work against any
-OpenAI-style server.
+Lumen's `/v1/models` and `/v1/chat/completions` are OpenAI-compatible, so
+`models` and `chat` work against any OpenAI-style server; `/v1/usage` (the
+`usage` command) is Lumen only.
 
 ## Prerequisites
 

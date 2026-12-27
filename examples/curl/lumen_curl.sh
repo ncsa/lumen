@@ -75,7 +75,12 @@ stream() {
       line="${line%$'\r'}"
       case "${line}" in
         "data: [DONE]" | "data:[DONE]") break ;;
-        data:*) jq -j '.choices[]?.delta.content // empty' <<<"${line#data:}" || exit 1 ;;
+        # A failure after the 200 (upstream or billing) arrives as an event
+        # with a top-level "error" object, followed by [DONE].
+        data:*) jq -j 'if .error != null
+                       then "Error: \(.error.message? // .error)\n" | halt_error(1)
+                       else .choices[]?.delta.content // empty end' <<<"${line#data:}" \
+                  || { echo; exit 1; } ;;
         __curl_exit=0) ;;
         __curl_exit=*) die "request to /chat/completions failed (curl exit ${line#__curl_exit=}): ${err:0:500}" ;;
         "") ;;

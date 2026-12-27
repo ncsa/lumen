@@ -151,6 +151,12 @@ chat <- function(prompt, model, stream) {
     event <- httr2::resp_stream_sse(resp)
     if (is.null(event) || identical(event$data, "[DONE]")) break
     chunk <- jsonlite::fromJSON(event$data, simplifyVector = FALSE)
+    # A failure after the 200 (upstream or billing) arrives as an event with a
+    # top-level "error" object, followed by [DONE].
+    if (!is.null(chunk$error)) {
+      cat("\n")
+      die(if (is.list(chunk$error)) chunk$error$message %||% "unknown error" else chunk$error)
+    }
     for (choice in chunk$choices) cat(choice$delta$content %||% "")
     flush(stdout())
   }

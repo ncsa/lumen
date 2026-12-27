@@ -46,9 +46,6 @@ SSE_BODY = (
 class StubLumen(BaseHTTPRequestHandler):
     """Records each request and answers with canned JSON or SSE."""
 
-    requests = None  # set per server
-    status = 200
-
     def log_message(self, *args):
         pass
 
@@ -72,7 +69,7 @@ class StubLumen(BaseHTTPRequestHandler):
             self._reply(200, json.dumps(USAGE).encode())
         elif self.command == "POST" and self.path == "/v1/chat/completions":
             if body.get("stream"):
-                self._reply(200, SSE_BODY, "text/event-stream")
+                self._reply(200, self.server.sse_body, "text/event-stream")
             else:
                 self._reply(200, json.dumps(COMPLETION).encode())
         else:
@@ -86,6 +83,7 @@ def server():
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), StubLumen)
     httpd.requests = []
     httpd.status = 200
+    httpd.sse_body = SSE_BODY
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
@@ -155,6 +153,20 @@ def test_chat_stream(server, tmp_path):
     assert r.stdout == "Hello there\nfriend\n"
     assert server.requests[0]["body"] == {"model": "model-a", "stream": True,
                                           "messages": [{"role": "user", "content": "hi"}]}
+
+
+def test_chat_stream_error_event_fails(server, tmp_path):
+    # Lumen reports a failure after the 200 (upstream or billing) as an error
+    # event followed by [DONE].
+    server.sse_body = (
+        f"data: {json.dumps(_chunk('partial'))}\n\n"
+        'data: {"error": {"message": "Upstream model failed", "type": "server_error"}}\n\n'
+        "data: [DONE]\n\n"
+    ).encode()
+    r = run(tmp_path, "chat", "hi", "--stream", env=env_for(server))
+    assert r.returncode != 0
+    assert r.stdout == "partial\n"
+    assert r.stderr == "Error: Upstream model failed\n"
 
 
 def test_config_ini_used_when_env_empty(server, tmp_path):
