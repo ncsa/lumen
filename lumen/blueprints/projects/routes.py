@@ -392,8 +392,15 @@ def update_project(sid):
 
     data = request.get_json() or {}
     caller = db.session.get(Entity, entity_id)
-    if ("max_coins" in data or "refresh_coins" in data) and not is_admin(caller):
+    edits_pool = "max_coins" in data or "refresh_coins" in data
+    if edits_pool and not is_admin(caller):
         return jsonify({"error": "Only administrators can change coin limits"}), HTTPStatus.FORBIDDEN
+    if edits_pool:
+        # The pool edit reads the pool and records what it changes from that read.
+        # Lock the project row first (it exists even when the pool does not yet), so
+        # a concurrent save of the same pool waits for this one to commit and then
+        # reads the pool as this one left it, instead of recording the same change.
+        db.session.execute(select(Entity.id).where(Entity.id == sid).with_for_update())
 
     name = None
     if "name" in data:

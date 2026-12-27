@@ -13,6 +13,7 @@ import pytest
 from flask import request
 from sqlalchemy import select
 
+from lumen.blueprints.admin import routes as admin_routes
 from lumen.blueprints.oauth import routes as oauth_routes
 from lumen.blueprints.projects import routes as projects_routes
 from lumen.extensions import db
@@ -20,6 +21,7 @@ from lumen.models.api_key import APIKey
 from lumen.models.audit_log import AuditLog
 from lumen.models.auth_request import AuthRequest
 from lumen.models.entity import Entity
+from lumen.models.entity_limit import EntityLimit
 from lumen.models.entity_manager import EntityManager
 from lumen.services.crypto import hash_api_key
 from lumen.timeutils import utcnow
@@ -187,6 +189,53 @@ def test_two_concurrent_renames_to_the_same_name_record_one_change(pg_app, monke
     assert _project_changes(pg_app, project_uuid) == [("name", None, "(changed)")]
     with pg_app.app_context():
         assert db.session.get(Entity, project_id).name == new_name
+
+
+def test_two_concurrent_identical_pool_saves_record_one_action(pg_app, monkeypatch):
+    """Two admin saves of the same pool and active change record one ``updated`` action.
+
+    Each request is held where it records the pool change, after reading the pool.
+    Without a lock both read the pool before either commits and both record
+    ``refresh_coins 10 → 20``. With the project row locked before the pool is read,
+    the second request waits for the first to commit, so the first one's hold times
+    out alone; the second then reads the saved pool and records nothing.
+    """
+    _, project_id, project_uuid = _owned_project(pg_app)
+    with pg_app.app_context():
+        db.session.add(EntityLimit(entity_id=project_id, max_coins=100, refresh_coins=10, starting_coins=100,
+                                   config_managed=False))
+        db.session.commit()
+    barrier = threading.Barrier(2, timeout=3)
+    real_record = admin_routes.record_pool_change
+
+    def wait_then_record(*args, **kwargs):
+        try:
+            barrier.wait()
+        except threading.BrokenBarrierError:
+            pass  # the other request is waiting on the lock, not here
+        return real_record(*args, **kwargs)
+
+    monkeypatch.setattr(admin_routes, "record_pool_change", wait_then_record)
+    admin_id = _admin(pg_app)
+    clients = [_client_as(pg_app, admin_id, admin=True) for _ in range(2)]
+    payload = {"active": False, "max_coins": "100", "refresh_coins": "20"}
+
+    responses = _run_together([
+        lambda c=c: c.patch(f"/projects/{project_uuid}", json=payload) for c in clients
+    ])
+
+    assert [r.status_code for r in responses] == [HTTPStatus.OK, HTTPStatus.OK]
+    assert _project_changes(pg_app, project_uuid) == [
+        ("updated", None, None), ("refresh_coins", "10", "20"), ("active", "on", "off"),
+    ]
+    with pg_app.app_context():
+        rows = db.session.execute(
+            select(AuditLog.id, AuditLog.part_of)
+            .where(AuditLog.target == "project", AuditLog.target_ref == project_uuid).order_by(AuditLog.id)
+        ).all()
+        assert [part_of for _, part_of in rows] == [None, rows[0].id, rows[0].id]
+        limit = db.session.execute(select(EntityLimit).filter_by(entity_id=project_id)).scalar_one()
+        assert limit.refresh_coins == 20
 
 
 def test_two_concurrent_deletes_record_one_deletion(pg_app, monkeypatch):
