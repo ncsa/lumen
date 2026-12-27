@@ -460,7 +460,7 @@ def generate_key():
         return error
     key = KEY_PREFIXES[key_type] + secrets.token_urlsafe(32)
     # A random normal key could (very rarely) look like an admin or monitoring one.
-    while key_type == KEY_TYPE_NORMAL and _reserved_prefix(key):
+    while key_type == KEY_TYPE_NORMAL and _reserved_prefix(key):  # pragma: no cover - probability ~1.5e-11 for random token_urlsafe(32)
         key = KEY_PREFIXES[key_type] + secrets.token_urlsafe(32)
     return jsonify({"key": key})
 

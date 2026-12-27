@@ -25,7 +25,7 @@ def _url() -> str:
     return config.get_main_option("sqlalchemy.url") or load_config(os.environ.get("MONITOR_CONFIG", DEFAULT_CONFIG_PATH)).database_url
 
 
-def run_migrations_offline() -> None:
+def run_migrations_offline() -> None:  # pragma: no cover - monitor migrate only runs online migrations
     url = _url()
     context.configure(url=url, target_metadata=target_metadata, literal_binds=True, render_as_batch=url.startswith("sqlite"))
     with context.begin_transaction():
@@ -44,7 +44,7 @@ def run_migrations_online() -> None:
         engine.dispose()
 
 
-if context.is_offline_mode():
+if context.is_offline_mode():  # pragma: no cover - monitor migrate only runs online migrations
     run_migrations_offline()
 else:
     run_migrations_online()

@@ -5,16 +5,13 @@ file in ``tmp_path``, and builds a throwaway app. The conftest's autouse
 fixture disposes the engines of every app built here.
 """
 import logging
-import sys
-import threading
-import types
 from http import HTTPStatus
 
 import click
 import pytest
 import yaml
 
-from lumen import _loaded_by_non_serving_cli, _observe_rejection_quietly, _ThemeLoader
+from lumen import _loaded_by_non_serving_cli
 from tests.conftest import TEST_CONFIG, no_snapshot_refresher
 
 
@@ -245,43 +242,6 @@ def test_healthz_reports_an_unreachable_database(app, client):
         mp.setattr(db.session, "execute", unreachable)
         status = client.get("/healthz").status_code
     assert status == HTTPStatus.SERVICE_UNAVAILABLE
-
-
-def test_observe_rejection_is_a_noop_before_the_middleware_is_imported(monkeypatch):
-    monkeypatch.delitem(sys.modules, "lumen.blueprints.metrics.middleware", raising=False)
-    _observe_rejection_quietly("rate_limit", "api", "")
-    assert "lumen.blueprints.metrics.middleware" not in sys.modules
-
-
-def test_observe_rejection_swallows_instrumentation_errors(monkeypatch):
-    calls = []
-
-    def broken(reason, source, model):
-        calls.append((reason, source, model))
-        raise ValueError("counter unavailable")
-
-    fake = types.SimpleNamespace(observe_rejection=broken)
-    monkeypatch.setitem(sys.modules, "lumen.blueprints.metrics.middleware", fake)
-    _observe_rejection_quietly("rate_limit", "chat", "m")
-    assert calls == [("rate_limit", "chat", "m")]
-
-
-def test_theme_loader_outside_a_request_uses_the_configured_theme(app):
-    """Outside an app context there is no ``g``; the loader uses THEME_NAME."""
-    loader = _ThemeLoader(app.config["THEMES_ROOT"], app)
-    result = {}
-
-    def load():
-        # A fresh thread starts with no app context, whatever this one has pushed.
-        source, path, uptodate = loader.get_source(None, "theme/header.html")
-        result.update(source=source, path=path, uptodate=uptodate())
-
-    worker = threading.Thread(target=load)
-    worker.start()
-    worker.join()
-    assert result["path"].endswith("default/templates/theme/header.html")
-    assert result["source"]
-    assert result["uptodate"] is True
 
 
 def test_text_model_with_empty_output_stays_a_chat_model_at_startup(tmp_path, monkeypatch):

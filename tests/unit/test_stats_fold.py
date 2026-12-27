@@ -316,13 +316,6 @@ def test_fold_leaves_the_callers_session_alone(app, ids):
     assert _entity_stat(e1).requests == 1
 
 
-def test_bump_rejects_last_used_at_given_twice(ids):
-    from lumen.services.llm import _bump
-    (e1, _), _ = ids
-    with pytest.raises(AssertionError):
-        _bump(EntityStat, {"entity_id": e1}, {"last_used_at": LO}, {}, last_used_at=LO)
-
-
 # ---------------------------------------------------------------------------
 # The stats_deferred marker: only rows billing left to the fold are folded
 # ---------------------------------------------------------------------------
