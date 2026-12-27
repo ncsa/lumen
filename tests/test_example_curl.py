@@ -15,16 +15,6 @@ pytestmark = pytest.mark.skipif(
     not (shutil.which("curl") and shutil.which("jq")), reason="needs curl and jq")
 
 API_KEY = "sk_test1234567890abcd"
-MODELS = {"object": "list", "data": [
-    {"id": "model-a", "object": "model", "created": 0, "owned_by": "lumen"},
-    {"id": "model-b", "object": "model", "created": 0, "owned_by": "lumen"},
-]}
-USAGE = {"tokens": 42, "coins": 1.5}
-COMPLETION = {
-    "id": "c1", "object": "chat.completion", "created": 0, "model": "model-a",
-    "choices": [{"index": 0, "finish_reason": "stop",
-                 "message": {"role": "assistant", "content": "Hello there"}}],
-}
 
 
 def _chunk(content):
@@ -39,43 +29,31 @@ SSE_BODY = (
     + "".join(f"data: {json.dumps(_chunk(t))}\r\n\r\n" for t in ("Hel", "lo", " there\n", "friend"))
     + 'data: {"choices": []}\r\n\r\n'
     + "data: [DONE]\r\n\r\n"
-    + f"data: {json.dumps(_chunk('never'))}\r\n\r\n"
 ).encode()
 
 
 class StubLumen(BaseHTTPRequestHandler):
-    """Records each request and answers with canned JSON or SSE."""
+    """Records each request and answers with canned SSE (or an error)."""
 
     def log_message(self, *args):
         pass
 
-    def _reply(self, status, body, content_type="application/json"):
+    def _reply(self, status, body, content_type):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
-    def _handle(self):
+    def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(length)) if length else None
-        self.server.requests.append({"method": self.command, "path": self.path,
-                                     "auth": self.headers.get("Authorization"), "body": body})
+        self.server.requests.append({"path": self.path, "auth": self.headers.get("Authorization"),
+                                     "body": json.loads(self.rfile.read(length))})
         if self.server.status != 200:
-            self._reply(self.server.status, b'{"error": {"message": "invalid api key"}}')
-        elif self.command == "GET" and self.path == "/v1/models":
-            self._reply(200, json.dumps(MODELS).encode())
-        elif self.command == "GET" and self.path == "/v1/usage":
-            self._reply(200, json.dumps(USAGE).encode())
-        elif self.command == "POST" and self.path == "/v1/chat/completions":
-            if body.get("stream"):
-                self._reply(200, self.server.sse_body, "text/event-stream")
-            else:
-                self._reply(200, json.dumps(COMPLETION).encode())
+            self._reply(self.server.status, b'{\n  "error": {"message": "invalid api key"}\n}\n',
+                        "application/json")
         else:
-            self._reply(404, b'{"error": "not found"}')
-
-    do_GET = do_POST = _handle
+            self._reply(200, self.server.sse_body, "text/event-stream")
 
 
 @pytest.fixture()
@@ -94,68 +72,38 @@ def server():
         thread.join(timeout=5)
 
 
-def url(server):
-    return f"http://127.0.0.1:{server.server_address[1]}"
-
-
-def run(tmp_path, *args, env=None, ini=None):
-    """Run the script with a clean environment and HOME/LUMEN_CONFIG_DIR in tmp_path."""
-    config_dir = tmp_path / "config"
-    if ini is not None:
-        config_dir.mkdir(parents=True, exist_ok=True)
-        (config_dir / "config.ini").write_text(ini)
-    full_env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path / "home"),
-                "LUMEN_CONFIG_DIR": str(config_dir)}
-    full_env.update(env or {})
+def run(server, *args, **env):
+    """Run the script with a clean environment pointing at the stub."""
+    full_env = {"PATH": os.environ["PATH"], "HOME": "/nonexistent",
+                "LUMEN_BASE_URL": f"http://127.0.0.1:{server.server_address[1]}/",
+                "LUMEN_API_KEY": API_KEY}
+    full_env.update(env)
+    full_env = {k: v for k, v in full_env.items() if v is not None}
     return subprocess.run(["bash", str(SCRIPT), *args], env=full_env,
                           capture_output=True, text=True, timeout=30)
 
 
-def env_for(server, **extra):
-    return {"LUMEN_BASE_URL": url(server) + "/", "LUMEN_API_KEY": API_KEY, **extra}
-
-
-def test_models(server, tmp_path):
-    r = run(tmp_path, "models", env=env_for(server))
-    assert r.returncode == 0, r.stderr
-    assert r.stdout == "model-a\nmodel-b\n"
-    assert server.requests == [{"method": "GET", "path": "/v1/models",
-                                "auth": f"Bearer {API_KEY}", "body": None}]
-
-
-def test_usage(server, tmp_path):
-    r = run(tmp_path, "usage", env=env_for(server))
-    assert r.returncode == 0, r.stderr
-    assert json.loads(r.stdout) == USAGE
-    assert server.requests[0]["path"] == "/v1/usage"
-    assert server.requests[0]["auth"] == f"Bearer {API_KEY}"
-
-
-def test_chat_uses_default_model(server, tmp_path):
-    r = run(tmp_path, "chat", 'Say "hi" & $HOME', env=env_for(server))
-    assert r.returncode == 0, r.stderr
-    assert r.stdout == "Hello there\n"
-    req = server.requests[0]
-    assert (req["method"], req["path"], req["auth"]) == ("POST", "/v1/chat/completions", f"Bearer {API_KEY}")
-    assert req["body"] == {"model": "qwen3.8-27b", "stream": False,
-                           "messages": [{"role": "user", "content": 'Say "hi" & $HOME'}]}
-
-
-def test_chat_model_option_wins(server, tmp_path):
-    r = run(tmp_path, "chat", "--model", "model-b", "hi", env=env_for(server, LUMEN_CHAT_MODEL="model-a"))
-    assert r.returncode == 0, r.stderr
-    assert server.requests[0]["body"]["model"] == "model-b"
-
-
-def test_chat_stream(server, tmp_path):
-    r = run(tmp_path, "chat", "hi", "--stream", env=env_for(server, LUMEN_CHAT_MODEL="model-a"))
+def test_streams_answer(server):
+    r = run(server, 'Say "hi" & $HOME')
     assert r.returncode == 0, r.stderr
     assert r.stdout == "Hello there\nfriend\n"
-    assert server.requests[0]["body"] == {"model": "model-a", "stream": True,
-                                          "messages": [{"role": "user", "content": "hi"}]}
+    assert server.requests == [{
+        "path": "/v1/chat/completions",
+        "auth": f"Bearer {API_KEY}",
+        "body": {"model": "qwen3.8-27b", "stream": True,
+                 "messages": [{"role": "user", "content": 'Say "hi" & $HOME'}]},
+    }]
 
 
-def test_chat_stream_error_event_fails(server, tmp_path):
+def test_model_from_environment_and_default_prompt(server):
+    r = run(server, LUMEN_CHAT_MODEL="model-b")
+    assert r.returncode == 0, r.stderr
+    body = server.requests[0]["body"]
+    assert body["model"] == "model-b"
+    assert body["messages"][0]["content"] == "Say hello in three words"
+
+
+def test_error_event_fails(server):
     # Lumen reports a failure after the 200 (upstream or billing) as an error
     # event followed by [DONE].
     server.sse_body = (
@@ -163,56 +111,24 @@ def test_chat_stream_error_event_fails(server, tmp_path):
         'data: {"error": {"message": "Upstream model failed", "type": "server_error"}}\n\n'
         "data: [DONE]\n\n"
     ).encode()
-    r = run(tmp_path, "chat", "hi", "--stream", env=env_for(server))
+    r = run(server, "hi")
     assert r.returncode != 0
     assert r.stdout == "partial\n"
     assert r.stderr == "Error: Upstream model failed\n"
 
 
-def test_config_ini_used_when_env_empty(server, tmp_path):
-    ini = f"[other]\napi_key = wrong\n\n[lumen]\n; a comment\nbase_url = {url(server)}\napi_key = {API_KEY}\nchat_model = model-b\n"
-    r = run(tmp_path, "chat", "hi", ini=ini, env={"LUMEN_BASE_URL": "", "LUMEN_API_KEY": ""})
-    assert r.returncode == 0, r.stderr
-    assert server.requests[0]["auth"] == f"Bearer {API_KEY}"
-    assert server.requests[0]["body"]["model"] == "model-b"
-
-
-def test_env_wins_over_config_ini(server, tmp_path):
-    ini = "[lumen]\nbase_url = http://127.0.0.1:9\napi_key = sk_from_ini\nchat_model = ini-model\n"
-    r = run(tmp_path, "chat", "hi", ini=ini, env=env_for(server, LUMEN_CHAT_MODEL="env-model"))
-    assert r.returncode == 0, r.stderr
-    assert server.requests[0]["auth"] == f"Bearer {API_KEY}"
-    assert server.requests[0]["body"]["model"] == "env-model"
+def test_http_error_fails(server):
+    server.status = 401
+    r = run(server, "hi")
+    assert r.returncode != 0
+    assert r.stdout == ""
+    assert "invalid api key" in r.stderr
+    assert API_KEY not in r.stderr
 
 
 @pytest.mark.parametrize("missing", ["LUMEN_BASE_URL", "LUMEN_API_KEY"])
-def test_missing_setting_says_to_run_lumen_sh(server, tmp_path, missing):
-    env = env_for(server)
-    del env[missing]
-    r = run(tmp_path, "models", env=env)
+def test_missing_setting_says_to_run_lumen_sh(server, missing):
+    r = run(server, "hi", **{missing: None})
     assert r.returncode != 0
-    assert "LUMEN_BASE_URL and LUMEN_API_KEY must be set" in r.stderr
-    assert "lumen.sh" in r.stderr
+    assert missing in r.stderr and "lumen.sh" in r.stderr
     assert server.requests == []
-
-
-@pytest.mark.parametrize("args", [("models",), ("chat", "hi"), ("chat", "hi", "--stream")])
-def test_http_error_fails_with_status(server, tmp_path, args):
-    server.status = 401
-    r = run(tmp_path, *args, env=env_for(server))
-    assert r.returncode != 0
-    assert "invalid api key" in r.stderr
-    assert API_KEY not in r.stderr + r.stdout
-
-
-def test_unreachable_server_fails(tmp_path):
-    r = run(tmp_path, "models", env={"LUMEN_BASE_URL": "http://127.0.0.1:9", "LUMEN_API_KEY": API_KEY})
-    assert r.returncode != 0
-    assert "cannot reach http://127.0.0.1:9" in r.stderr
-
-
-@pytest.mark.parametrize("args", [(), ("bogus",), ("chat",), ("models", "extra")])
-def test_bad_arguments_print_usage(tmp_path, args):
-    r = run(tmp_path, *args)
-    assert r.returncode != 0
-    assert "Usage:" in r.stdout + r.stderr

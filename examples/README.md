@@ -9,8 +9,8 @@ the repository and follow its README.
 | [`auth/`](auth/README.md) | A browser page that gets an API key with the OAuth (PKCE) flow, with a reusable JS module |
 | [`python/`](python/README.md) | `lumen_client.py`: list models, show usage and chat (optionally streamed) with only the Python standard library |
 | [`openai/`](openai/README.md) | `openai_client.py`: the same commands with the OpenAI Python SDK |
-| [`curl/`](curl/README.md) | `lumen_curl.sh`: the same commands with bash, `curl` and `jq` |
-| [`r/`](r/README.md) | `lumen_client.R`: the same commands in R with httr2 and jsonlite |
+| [`curl/`](curl/README.md) | The raw `curl` request for a streamed chat answer, and `lumen_curl.sh`, which prints just the streamed text |
+| [`r/`](r/README.md) | `lumen_client.R`: a streamed chat answer in R with ellmer |
 
 ## Settings
 
@@ -35,5 +35,6 @@ api_key = sk_...
 chat_model = your-chat-model
 ```
 
-The browser example in `auth/` does not read these settings; it gets its own key
+The `curl/` and `r/` examples read only the environment variables, not
+`config.ini`. The browser example in `auth/` does not read these settings; it gets its own key
 and sets the server at the top of its `app.js`.
