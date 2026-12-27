@@ -41,6 +41,20 @@ SSE_ERROR_BODY = (
     "data: [DONE]\n\n"
 ).encode()
 
+def _error_body(error):
+    """One token, then a chunk whose top-level error is `error`, then [DONE]."""
+    return (f"data: {json.dumps(_chunk('Hel'))}\n\n"
+            f"data: {json.dumps({'error': error})}\n\n"
+            "data: [DONE]\n\n").encode()
+
+
+# A chunk with "error": null is an ordinary chunk.
+SSE_NULL_ERROR_BODY = (
+    f"data: {json.dumps(_chunk('Hel'))}\n\n"
+    f"data: {json.dumps({**_chunk('lo'), 'error': None})}\n\n"
+    "data: [DONE]\n\n"
+).encode()
+
 SSE_BODY = (
     'data: {"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "model-a", '
     '"choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]}\n\n'
@@ -189,6 +203,23 @@ def test_python_chat_stream_error_event_exits(py_client, capsys):
     assert capsys.readouterr().out == "Hel\n"
 
 
+@pytest.mark.parametrize("error", [{}, ""])
+def test_python_chat_stream_empty_error_exits(error, py_client, capsys):
+    m, _, responses = py_client
+    responses[("POST", "http://lumen.test/v1/chat/completions")] = _error_body(error)
+    with pytest.raises(SystemExit) as exc:
+        m.main(["chat", "hi", "--stream"])
+    assert exc.value.code == "Error: stream failed: unknown error"
+    assert capsys.readouterr().out == "Hel\n"
+
+
+def test_python_chat_stream_null_error_is_not_an_error(py_client, capsys):
+    m, _, responses = py_client
+    responses[("POST", "http://lumen.test/v1/chat/completions")] = SSE_NULL_ERROR_BODY
+    m.main(["chat", "hi", "--stream"])
+    assert capsys.readouterr().out == "Hello\n"
+
+
 def test_python_http_error_exits(py_client, monkeypatch):
     m, _, _ = py_client
 
@@ -315,6 +346,25 @@ def test_openai_chat_stream_error_event_exits(oa_client, capsys):
         run("chat", "hi", "--stream")
     assert exc.value.code == "Error: stream failed: upstream went away"
     assert capsys.readouterr().out == "Hel\n"
+
+
+@pytest.mark.parametrize("error", [{}, ""])
+def test_openai_chat_stream_empty_error_exits(error, oa_client, capsys):
+    run, _, routes = oa_client
+    routes[("POST", "/v1/chat/completions")] = (
+        200, {"content-type": "text/event-stream"}, _error_body(error))
+    with pytest.raises(SystemExit) as exc:
+        run("chat", "hi", "--stream")
+    assert exc.value.code == "Error: stream failed: unknown error"
+    assert capsys.readouterr().out == "Hel\n"
+
+
+def test_openai_chat_stream_null_error_is_not_an_error(oa_client, capsys):
+    run, _, routes = oa_client
+    routes[("POST", "/v1/chat/completions")] = (
+        200, {"content-type": "text/event-stream"}, SSE_NULL_ERROR_BODY)
+    run("chat", "hi", "--stream")
+    assert capsys.readouterr().out == "Hello\n"
 
 
 def test_openai_http_error_exits(oa_client):

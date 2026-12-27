@@ -82,7 +82,7 @@ def chat(prompt, model, stream):
                 break
             chunk = json.loads(data)
             # Lumen reports a failure after the 200 as an {"error": {...}} event.
-            if chunk.get("error"):
+            if chunk.get("error") is not None:
                 print()
                 error = chunk["error"]
                 message = error.get("message") if isinstance(error, dict) else error

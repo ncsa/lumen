@@ -56,7 +56,14 @@ def chat(client, prompt, model, stream):
         return
     with client.chat.completions.create(model=model, messages=messages, stream=True) as chunks:
         for chunk in chunks:
-            for choice in chunk.choices:
+            # The SDK raises APIError for a populated {"error": {...}} event but
+            # passes an empty one ({} or "") through as a chunk without choices.
+            error = getattr(chunk, "error", None)
+            if error is not None:
+                message = error.get("message") if isinstance(error, dict) else error
+                print()
+                sys.exit(f"Error: stream failed: {message or 'unknown error'}")
+            for choice in chunk.choices or []:
                 print(choice.delta.content or "", end="", flush=True)
     print()
 
