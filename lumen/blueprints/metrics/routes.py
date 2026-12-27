@@ -45,7 +45,7 @@ def _metrics_auth_required(*token_keys):
             if not prom_cfg.get("enabled", False):
                 return Response("Not found", status=HTTPStatus.NOT_FOUND)
             token = next((prom_cfg.get(k) for k in token_keys if prom_cfg.get(k)), "")
-            if not token:  # pragma: no cover - startup disables prometheus when token is absent
+            if not token:
                 return Response("Unauthorized", status=HTTPStatus.UNAUTHORIZED, headers={"WWW-Authenticate": "Bearer"})
             import hmac as _hmac
             auth = request.headers.get("Authorization", "")
