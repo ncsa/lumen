@@ -322,6 +322,18 @@ def test_api_key_count_counts_only_usable_normal_keys(app, client, target):
     assert _get(client, _user_url(target["uuid"])).get_json()["lumen"]["api_key_count"] == 3
 
 
+def test_api_key_count_excludes_key_at_exact_expiry(app, client, target, monkeypatch):
+    now = utcnow().replace(microsecond=0)
+    monkeypatch.setattr(admin_api_routes, "utcnow", lambda: now)
+    with app.app_context():
+        # Same boundary as expire_keys: a key with expires_at <= now is expired, so only the no-expiry key counts.
+        for i, expires_at in enumerate((now, None)):
+            db.session.add(APIKey(entity_id=target["id"], key_type=KEY_TYPE_NORMAL,
+                                  key_hash=hash_api_key(f"sk_boundary_{i}"), expires_at=expires_at))
+        db.session.commit()
+    assert _get(client, _user_url(target["uuid"])).get_json()["lumen"]["api_key_count"] == 1
+
+
 def test_no_integer_ids_keys_or_usage_leak(app, client, target):
     with app.app_context():
         db.session.add(APIKey(entity_id=target["id"], key_type=KEY_TYPE_NORMAL, key_hash=hash_api_key("sk_leak"),
