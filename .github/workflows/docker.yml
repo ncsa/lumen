@@ -194,12 +194,20 @@ jobs:
           docker logs lumen-smoke || true
           docker logs lumen-smoke-db || true
 
-      # The hardened runtime image has no shell; slim has one.
+      # The hardened runtime image has no shell; slim has one. Only the runtime's
+      # "sh not found" (exit 127) passes: a shell, a missing image or a Docker error
+      # all fail, so a transient error can never let Push run unchecked.
       - name: Check the image has no shell
         if: env.HARDENED == 'true' && matrix.project.no_shell
         run: |
-          if docker run --rm --entrypoint sh smoke/${{ matrix.project.image }}:ci -c true; then
-            echo "::error::smoke/${{ matrix.project.image }}:ci has a shell"
+          image=smoke/${{ matrix.project.image }}:ci
+          status=0
+          out=$(docker run --rm --entrypoint sh "$image" -c true 2>&1) || status=$?
+          printf '%s\n' "$out"
+          if [ "$status" -eq 127 ] && grep -qF 'exec: "sh": executable file not found in $PATH' <<<"$out"; then
+            echo "$image has no shell"
+          else
+            echo "::error::expected $image to have no shell (exit 127, sh not found); docker run exited $status"
             exit 1
           fi
 
