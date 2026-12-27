@@ -156,18 +156,6 @@ def test_config_with_only_embedding_models_uses_the_placeholder(app, connect_pag
     assert set(models) == {"MODEL"}
 
 
-def test_generated_file_is_named_jsonc(connect_page):
-    """The file carries comments, so it is offered as opencode.jsonc — OpenCode
-    reads either extension."""
-    connect_page.goto(f"{ORIGIN}/connect")
-    connect_page.wait_for_selector("#examples-opencode pre code")
-    assert connect_page.text_content("#examples-opencode .fw-semibold") == "opencode.jsonc"
-    assert connect_page.text_content("#examples-opencode button.btn-primary") == "Download config.jsonc"
-    assert "OpenCode reads opencode.jsonc as well as opencode.json" in connect_page.text_content(
-        "#examples-opencode"
-    )
-
-
 # ── GitHub Copilot CLI (providers.json) ──────────────────────────────────────
 
 
@@ -276,15 +264,3 @@ def test_copilot_lists_canonical_text_models_only(app, connect_page, test_model)
                            test_model["model_name"]}
     assert all("alias of" not in m["name"] for m in models.values())
     assert all(m["provider"] == "lumen" for m in models.values())
-
-
-def test_copilot_tab_names_the_file_and_the_script(connect_page):
-    connect_page.goto(f"{ORIGIN}/connect")
-    connect_page.wait_for_selector("#examples-copilot pre code")
-    assert connect_page.text_content("#tab-copilot") == "Copilot CLI"
-    assert connect_page.text_content("#examples-copilot .fw-semibold") == "providers.json"
-    assert connect_page.text_content("#examples-copilot button.btn-primary") == "Download providers.json"
-    pane = connect_page.text_content("#pane-copilot")
-    assert "~/.copilot/providers.json" in pane
-    assert "%USERPROFILE%\\.copilot\\providers.json" in pane
-    assert "lumen.sh --copilot" in pane

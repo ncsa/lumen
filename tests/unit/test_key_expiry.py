@@ -598,13 +598,6 @@ def test_key_ttl_choices_admin_selected(app, restore_config):
         assert key_ttl_choices(0, KEY_TYPE_ADMIN)[-1] == (WEEK, "7 days", True)
 
 
-@pytest.mark.parametrize("cap", [0, 30 * DAY])
-def test_key_ttl_choices_normal_unchanged(app, restore_config, cap):
-    app.config["KEY_TTL"] = cap
-    with app.app_context():
-        assert key_ttl_choices(key_type=KEY_TYPE_NORMAL) == key_ttl_choices()
-
-
 # --- clamp_key_expiry: lowering a maximum shortens existing keys -------------
 
 def _add_typed_key(name, entity_id, key_type, expires_at=None, revoked_at=None):

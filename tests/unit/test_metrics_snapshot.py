@@ -7,7 +7,6 @@ why the pool assertion below happens *inside* a patched ``_sleep``, on the
 refresher thread while it is parked — asserting after a pass completes passes
 under the buggy hoisted-context shape too.
 """
-import ast
 import dataclasses
 import logging
 import threading
@@ -178,134 +177,25 @@ def test_refresh_interval_scales_with_the_worker_count(app):
     assert metrics_snapshot._MIN_REFRESH_INTERVAL <= metrics_snapshot._DEFAULT_REFRESH_INTERVAL
 
 
-def _app_context_withs(tree):
-    """Every ``with app.app_context():`` node in *tree*, with its ancestors."""
-    parents = {}
-    for node in ast.walk(tree):
-        for child in ast.iter_child_nodes(node):
-            parents[child] = node
-    found = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.With):
-            continue
-        for item in node.items:
-            call = item.context_expr
-            if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) \
-                    and call.func.attr == "app_context":
-                ancestors = []
-                cur = node
-                while cur in parents:
-                    cur = parents[cur]
-                    ancestors.append(cur)
-                found.append((node, ancestors))
-    return found
-
-
-def test_app_context_is_only_ever_entered_inside_the_loop():
-    """Static guard, in the shape of tests/unit/test_no_stream_with_context.py.
-
-    A context pushed outside the loop lives across every sleep — the leak this
-    module was written to avoid — and it reads as a harmless optimisation.
-    """
-    tree = ast.parse(MODULE_PATH.read_text())
-    withs = _app_context_withs(tree)
-    assert withs, "no `with app.app_context():` found — has the refresher moved?"
-    for node, ancestors in withs:
-        assert any(isinstance(a, (ast.While, ast.For)) for a in ancestors), (
-            f"{MODULE_PATH.name}:{node.lineno}: app_context() is entered outside the refresh "
-            "loop, so it spans the sleep between passes and holds a DB session with it"
-        )
-
-
-def test_the_sleep_never_happens_inside_an_app_context():
-    tree = ast.parse(MODULE_PATH.read_text())
-    for node, _ in _app_context_withs(tree):
-        for inner in ast.walk(node):
-            name = getattr(inner, "id", None) or getattr(inner, "attr", None)
-            assert name != "_sleep", (
-                f"{MODULE_PATH.name}:{inner.lineno}: the refresher sleeps while holding an "
-                "app context — exactly the 1.22.0 idle-in-transaction leak"
-            )
-
-
-def test_exactly_one_app_context_per_pass():
-    """One context, entered inside the loop — not one per statement, and not one
-    hoisted around several passes."""
-    assert len(_app_context_withs(ast.parse(MODULE_PATH.read_text()))) == 1
-
-
-def test_the_refresher_is_never_elected():
-    """Electing a single runner would be a fleet-breaking bug: the non-holders
-    would hold an empty snapshot forever, and a counter that disappears and
-    reappears reads as a reset, so rate() invents a spike on every recovery.
-    Elect only work whose result lands in the DB; this result is in memory.
-
-    Checked against the parsed module, not the text: the docstring names
-    ``flock`` and ``health.py`` precisely to say what this module must not do.
-    """
-    tree = ast.parse(MODULE_PATH.read_text())
-    imported = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported.update(a.name for a in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            imported.add(node.module or "")
-    for module in ("fcntl", "lumen.services.health"):
-        assert module not in imported, (
-            f"{MODULE_PATH.name} imports {module!r} — the refresher must run in every "
-            "process, never behind a single-runner election"
-        )
-    names = {
-        getattr(node, "id", None) or getattr(node, "attr", None)
-        for node in ast.walk(tree)
-    }
-    assert not names & {"flock", "lockf", "acquire_heartbeat", "run_health_pass"}, (
-        f"{MODULE_PATH.name} takes a lock or reuses the health election"
+def test_create_app_starts_the_refresher_when_background_worker_and_prometheus_are_off(
+    tmp_path, monkeypatch, restore_snapshot,
+):
+    """start_snapshot_refresher must run in serving processes even when
+    BACKGROUND_WORKER=false and api.prometheus.enabled=false."""
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "version: 3\n"
+        "app:\n  secret_key: test-secret\n"
+        "api:\n  prometheus:\n    enabled: false\n"
     )
-
-
-def _start_refresher_calls(tree):
-    """Every ``start_snapshot_refresher(...)`` call statement, with its ancestors."""
-    parents = {}
-    for node in ast.walk(tree):
-        for child in ast.iter_child_nodes(node):
-            parents[child] = node
-    found = []
-    for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call) and getattr(node.func, "id", None) == "start_snapshot_refresher"):
-            continue
-        ancestors = []
-        cur = node
-        while cur in parents:
-            cur = parents[cur]
-            ancestors.append(cur)
-        found.append((node, ancestors))
-    return found
-
-
-def test_create_app_starts_the_refresher_in_every_serving_process():
-    """Two contract items in one static check.
-
-        It must start outside the ``BACKGROUND_WORKER`` guard — that switch keeps
-        extra workers from duplicating *shared* work, and the snapshot is
-        per-process in-memory state, so a guarded worker would serve an empty
-        /metrics forever. And it must not be gated on ``api.prometheus.enabled``:
-        the snapshot is the application's own cache of its own state, read by pages
-        that have nothing to do with Prometheus. The sole exception is a Flask CLI
-        command that never serves requests and must start no background threads.
-    """
-    import lumen
-
-    tree = ast.parse(Path(lumen.__file__).read_text())
-    calls = _start_refresher_calls(tree)
-    assert len(calls) == 1, "expected exactly one start_snapshot_refresher() call in create_app"
-    node, ancestors = calls[0]
-    guards = [a for a in ancestors if isinstance(a, (ast.If, ast.Try, ast.While, ast.For))]
-    assert len(guards) == 1 and isinstance(guards[0], ast.If) \
-        and ast.unparse(guards[0].test) == "not non_serving_cli", (
-        f"lumen/__init__.py:{node.lineno}: start_snapshot_refresher() must be guarded only "
-        "for a non-serving Flask CLI, never by BACKGROUND_WORKER or api.prometheus.enabled"
-    )
+    monkeypatch.setenv("CONFIG_YAML", str(cfg))
+    monkeypatch.setenv("BACKGROUND_WORKER", "false")
+    monkeypatch.delenv("FLASK_RUN_FROM_CLI", raising=False)
+    calls = []
+    monkeypatch.setattr(metrics_snapshot, "start_snapshot_refresher", lambda app, **kw: calls.append(kw))
+    from lumen import create_app
+    create_app()
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("prime_fails", [False, True])

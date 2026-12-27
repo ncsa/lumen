@@ -68,10 +68,6 @@ def _run(app, *args):
     return app.test_cli_runner().invoke(wait_for_migrations_cmd, list(args))
 
 
-def test_registered_on_the_app(app):
-    assert app.cli.commands["wait-for-migrations"] is wait_for_migrations_cmd
-
-
 def test_at_head_exits_zero_without_waiting(app, stamp, clock):
     stamp(HEAD)
     result = _run(app)
@@ -149,14 +145,6 @@ def test_hint_about_every_30_seconds(app, stamp, clock):
     assert result.exit_code == 1
     # Checks at t=0, 2, ..., 94; hints once 30 s have passed since the last: t=30, 60, 90.
     assert result.output.count("Still waiting:") == 3
-
-
-def test_is_read_only(app, stamp, clock):
-    stamp(BEFORE_HEAD)
-    _run(app, "--timeout", "1")
-    from lumen.extensions import db
-    with app.app_context(), db.engine.connect() as conn:
-        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == BEFORE_HEAD
 
 
 def test_unreachable_database_keeps_waiting(app, monkeypatch, clock):

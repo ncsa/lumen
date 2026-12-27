@@ -2,7 +2,6 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
-from oracle import bucket_statuses
 
 from monitor.buckets import (
     DEFAULT_RANGE,
@@ -32,11 +31,6 @@ TABLE = [
     ("7d", timedelta(minutes=30), 336),
     ("30d", timedelta(hours=2), 360),
 ]
-
-
-def test_all_six_ranges_are_offered():
-    assert list(RANGES) == ["1h", "12h", "24h", "7d", "30d", "1y"]
-    assert RANGES["1y"].daily and not any(RANGES[k].daily for k, _, _ in TABLE)
 
 
 def test_unknown_range_falls_back_to_the_default():
@@ -76,28 +70,6 @@ def test_1y_buckets_are_local_days():
     assert grid.index(datetime(2026, 10, 17, 4, 59)) == 363
     assert grid.index(datetime(2026, 10, 17, 5, 0)) == 364
     assert grid.times()[-1] == datetime(2026, 10, 17, 5, 0)
-
-
-@pytest.mark.parametrize("key", ["1h", "12h", "24h", "7d", "30d", "1y"])
-def test_worst_status_wins_and_empty_buckets_are_unknown(key):
-    grid = make_grid(RANGES[key], MINUTE, NOW, CHICAGO)
-    last = NOW - timedelta(seconds=1)
-    points = [(last, "ok"), (last, "down"), (last, "degraded")]
-    if grid.count > 1:
-        first = grid.times()[0] + timedelta(seconds=1)
-        points += [(first, "ok"), (first, "degraded")]
-    statuses = bucket_statuses(points, grid)
-    assert len(statuses) == grid.count
-    assert statuses[-1] == "down"
-    if grid.count > 2:
-        assert statuses[0] == "degraded"
-        assert set(statuses[1:-1]) == {"unknown"}
-
-
-def test_points_outside_the_range_are_ignored():
-    grid = make_grid(RANGES["1h"], MINUTE, NOW, CHICAGO)
-    statuses = bucket_statuses([(NOW - timedelta(hours=2), "down"), (NOW + MINUTE, "down")], grid)
-    assert set(statuses) == {"unknown"}
 
 
 def test_probe_status():

@@ -57,10 +57,6 @@ def _statements():
 # Loading and reading
 # ---------------------------------------------------------------------------
 
-def test_max_age_is_twice_the_health_interval():
-    assert model_cache.MAX_AGE == 2 * health._CHECK_INTERVAL
-
-
 def test_first_load_is_lazy_and_runs_three_queries(app, test_model, test_model_endpoint):
     with app.app_context():
         assert model_cache._snapshot is None

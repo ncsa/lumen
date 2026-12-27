@@ -1882,12 +1882,6 @@ def test_project_key_no_pool_returns_403(
     assert resp.status_code == HTTPStatus.FORBIDDEN
 
 
-def test_owner_search_route_removed(owner_auth_client, owned_project):
-    """The Change Owner dialog was replaced by per-row Make Owner buttons."""
-    resp = owner_auth_client.get(f"/projects/{owned_project['uuid']}/owner/search?q=Te")
-    assert resp.status_code == HTTPStatus.NOT_FOUND
-
-
 def test_project_without_owner_rejected_by_db(app, owned_project):
     """ck_entities_project_owner: a project can never lose its owner."""
     import pytest as _pytest

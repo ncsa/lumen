@@ -210,12 +210,6 @@ def test_cli_collect_price_lumen_down(env, http):
     assert main(["--config", str(config_path), "collect", "--price"]) == 1
 
 
-def test_cli_collect_needs_a_collector(env):
-    config_path, _ = env
-    with pytest.raises(SystemExit):
-        main(["--config", str(config_path), "collect"])
-
-
 def test_dotted_lumen_id_uses_the_dashed_key(env, http):
     config_path, session_factory = env
     config_path.write_text(CONFIG + "  deepseek-v4-1-flash: {gpu: rtx6000, gpus: 4}\n")

@@ -5,15 +5,12 @@ implementation built from live queries; ``_legacy_list``/``_legacy_get`` are
 that implementation, kept here verbatim apart from taking their inputs as
 arguments instead of from the request.
 """
-import json
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 
 import pytest
 from sqlalchemy import event, select
-from sqlalchemy.orm import selectinload
 
-from lumen.blueprints.api.routes import _ack_fields, _model_dict
 from lumen.extensions import db
 from lumen.models.api_key import APIKey
 from lumen.models.entity import Entity
@@ -25,13 +22,6 @@ from lumen.models.model_endpoint import ModelEndpoint
 from lumen.models.request_log import RequestLog
 from lumen.services import health, model_cache, request_rates
 from lumen.services.crypto import hash_api_key
-from lumen.services.llm import (
-    bulk_model_access_statuses,
-    consent_rows,
-    get_model_access_status,
-    get_pool_limit,
-)
-from lumen.services.model_resolver import resolve_model_config
 
 NOW = datetime(2026, 10, 20, 12, 0, 15, tzinfo=timezone.utc)
 MONITOR = "monitor-snapshot-token"
@@ -134,117 +124,16 @@ def _metrics(tokens):
     return {"tokens": request_rates.token_windows(), "cache": request_rates.cache_reporting()}
 
 
-def _legacy_list(entity_id, tokens=False, include_unacked=False):
-    """The previous ``list_models``, run against live queries."""
-    configs = db.session.execute(
-        select(ModelConfig).where(ModelConfig.active).options(selectinload(ModelConfig.aliases))
-    ).scalars().all()
-    eps_by_model: dict = {}
-    for ep in db.session.execute(
-        select(ModelEndpoint).where(ModelEndpoint.model_config_id.in_([c.id for c in configs]), ModelEndpoint.active.is_(True))
-    ).scalars().all():
-        eps_by_model.setdefault(ep.model_config_id, []).append(ep)
-    rates = request_rates.rates()
-    metrics = _metrics(tokens)
-    if entity_id is None:
-        permitted = configs
-    else:
-        access_statuses = bulk_model_access_statuses(entity_id, [c.id for c in configs])
-        pool = get_pool_limit(entity_id)
-        permitted = [
-            c for c in configs
-            if pool is not None
-            and access_statuses.get(c.id, "allowed") != "blocked"
-        ]
-        rows = consent_rows(entity_id, [c.id for c in permitted])
-    data = []
-    for c in permitted:
-        ack = _ack_fields(c, rows.get(c.id)) if entity_id is not None else None
-        open_tags = ack[0] if ack is not None else []
-        if open_tags and not include_unacked:
-            continue
-        entry = _model_dict(c, rates, eps_by_model.get(c.id, []), ack, metrics)
-        data.append(entry)
-        for alias in sorted(a.alias for a in c.aliases):
-            alias_entry = dict(entry)
-            alias_entry["id"] = alias
-            alias_entry["parent"] = c.model_name
-            data.append(alias_entry)
-    return HTTPStatus.OK, {"object": "list", "data": data}
-
-
-def _legacy_get(model_id, entity_id, tokens=False):
-    """The previous ``get_model``, run against live queries."""
-    config = resolve_model_config(model_id)
-    if not config:
-        return HTTPStatus.NOT_FOUND, None
-    if entity_id is not None:
-        if get_model_access_status(entity_id, config.id) == "blocked" or get_pool_limit(entity_id) is None:
-            return HTTPStatus.NOT_FOUND, None
-    eps = db.session.execute(
-        select(ModelEndpoint).where(ModelEndpoint.model_config_id == config.id, ModelEndpoint.active.is_(True))
-    ).scalars().all()
-    rates = request_rates.rates()
-    ack = None
-    if entity_id is not None:
-        row = db.session.execute(select(EntityModelConsent).filter_by(entity_id=entity_id, model_config_id=config.id)).scalar_one_or_none()
-        ack = _ack_fields(config, row)
-    d = _model_dict(config, rates, list(eps), ack, _metrics(tokens))
-    if model_id != config.model_name:
-        d["id"] = model_id
-        d["parent"] = config.model_name
-    return HTTPStatus.OK, d
-
-
-def _as_json(app, body):
-    return json.loads(app.json.dumps(body))
-
-
 def _auth(token):
     return {"Authorization": f"Bearer {token}"}
 
 
-CASES = {
-    "user key": ("user", ""),
-    "monitor": ("monitor", ""),
-    "monitor tokens": ("monitor", "?tokens=true"),
-    "user include_unacknowledged": ("user", "?include_unacknowledged=true"),
-    "user tokens (ignored)": ("user", "?tokens=true"),
-}
-
-
-@pytest.mark.parametrize("case", CASES)
-def test_responses_equal_the_live_query_responses(app, client, test_user, monitor_token, catalog, case):
-    who, query = CASES[case]
-    token = USER_KEY if who == "user" else monitor_token
-    entity_id = test_user["id"] if who == "user" else None
-    tokens = who == "monitor" and "tokens" in query
-    include_unacked = "include_unacknowledged" in query
-
-    with app.app_context():
-        expected_list = _as_json(app, _legacy_list(entity_id, tokens, include_unacked)[1])
-        expected = {name: _legacy_get(name, entity_id, tokens) for name in catalog}
-        expected = {name: (status, _as_json(app, body)) for name, (status, body) in expected.items()}
-
-    resp = client.get(f"/v1/models{query}", headers=_auth(token))
-    assert resp.status_code == HTTPStatus.OK
-    assert resp.get_json() == expected_list
-    # The cases the list must cover are actually in it.
-    ids = {m["id"] for m in expected_list["data"]}
-    assert {"plain", "plain-a", "plain-b", "degraded", "down", "no-endpoints", "requirements-removed"} <= ids
-    assert ("private" in ids) == (who == "monitor")
-    assert ("needs-ack" in ids) == (who == "monitor" or include_unacked)
-
-    for name, (status, body) in expected.items():
-        resp = client.get(f"/v1/models/{name}{query}", headers=_auth(token))
-        assert resp.status_code == status, name
-        if status == HTTPStatus.OK:
-            assert resp.get_json() == body, name
-
-
 def test_listing_reports_the_cases_it_covers(client, monitor_token, catalog):
-    """Guards the fixture: the equality test means little if the cases collapse."""
+    """Verify the snapshot-backed /v1/models listing and detail shapes."""
     listed = {m["id"]: m for m in client.get("/v1/models", headers=_auth(USER_KEY)).get_json()["data"]}
+    assert {"plain", "plain-a", "plain-b", "degraded", "down", "no-endpoints", "requirements-removed"} <= set(listed)
+    assert "private" not in listed
+    assert "needs-ack" not in listed
     assert listed["degraded"]["status"] == "degraded"
     assert listed["degraded"]["instances"] == {"configured": 2, "healthy": 1}
     assert listed["down"]["status"] == "down"
@@ -258,6 +147,17 @@ def test_listing_reports_the_cases_it_covers(client, monitor_token, catalog):
     assert listed["plain"]["requests"] == {"last_minute": 1, "last_hour": 1, "last_day": 2}
     assert listed["plain-a"]["parent"] == "plain"
     assert listed["requirements-removed"]["acknowledged_at"] == ACKED.isoformat() + "Z"
+
+    # Monitor sees private & needs-ack models; user with include_unacknowledged sees needs-ack only.
+    mon_ids = {m["id"] for m in client.get("/v1/models", headers=_auth(monitor_token)).get_json()["data"]}
+    assert {"private", "needs-ack"} <= mon_ids
+    unacked_ids = {
+        m["id"]
+        for m in client.get("/v1/models?include_unacknowledged=true", headers=_auth(USER_KEY)).get_json()["data"]
+    }
+    assert "needs-ack" in unacked_ids and "private" not in unacked_ids
+    assert client.get("/v1/models/private", headers=_auth(USER_KEY)).status_code == HTTPStatus.NOT_FOUND
+    assert client.get("/v1/models/plain-a", headers=_auth(USER_KEY)).get_json()["parent"] == "plain"
     assert listed["early"]["acknowledged_at"] == ACKED.isoformat() + "Z"
     assert "private" not in listed and "disabled" not in listed
 

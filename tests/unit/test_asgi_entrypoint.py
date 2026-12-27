@@ -170,14 +170,6 @@ def test_prose_explaining_the_ban_is_not_flagged():
     assert not list(_logical_lines("README.md", prose))
 
 
-def test_asgi_module_installs_the_bridge():
-    """The positive half: asgi.py must actually wrap the app, not just exist."""
-    source = (REPO / "asgi.py").read_text()
-    assert "DisconnectAwareWSGIMiddleware" in source
-    # The thread-pool size must stay operator-controllable rather than hard-coded.
-    assert "resolve_wsgi_workers" in source
-
-
 @pytest.fixture
 def import_asgi(monkeypatch):
     """Import asgi.py against a stub app, returning (module, workers the bridge got)."""

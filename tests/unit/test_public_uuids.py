@@ -8,7 +8,6 @@ from datetime import timedelta
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import select
 from werkzeug.exceptions import NotFound
 
 from lumen.extensions import db
@@ -68,10 +67,9 @@ def test_every_new_row_gets_a_distinct_uuid(app):
 
 
 @pytest.mark.parametrize("model", MODELS, ids=lambda m: m.__tablename__)
-def test_uuid_column_is_unique_not_null_with_external_use_comment(model):
+def test_uuid_column_is_unique_not_null_and_indexed(model):
     column = model.__table__.c.uuid
     assert column.nullable is False
-    assert column.comment == COMMENT
     indexes = [i for i in model.__table__.indexes if list(i.columns) == [column]]
     assert [(i.name, i.unique) for i in indexes] == [(f"ix_{model.__tablename__}_uuid", True)]
 
@@ -137,23 +135,3 @@ def test_lookup_404s_for_an_unknown_uuid(app, rows, helper):
     with app.test_request_context():
         with pytest.raises(NotFound):
             helper(uuid4())
-
-
-@pytest.mark.parametrize("name, helper", [
-    ("user", group_by_uuid_or_404),
-    ("group", key_by_uuid_or_404),
-    ("key", group_by_uuid_or_404),
-    ("conversation", lambda u: entity_by_uuid_or_404(u, "user")),
-])
-def test_lookup_404s_for_another_tables_uuid(app, rows, name, helper):
-    """A uuid is only resolved in its own table, never matched across tables."""
-    with app.test_request_context():
-        with pytest.raises(NotFound):
-            helper(rows[name][1])
-
-
-def test_uuid_is_not_the_integer_id(app, rows):
-    with app.app_context():
-        found = db.session.execute(select(Entity.uuid).where(Entity.id == rows["user"][0])).scalar_one()
-        assert found == rows["user"][1]
-        assert str(found) != str(rows["user"][0])

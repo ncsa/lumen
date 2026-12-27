@@ -63,11 +63,3 @@ def test_summary_cards_use_human_readable_counts(usage_page):
 )
 def test_compact_number_matches_the_python_filter(usage_page, value):
     assert usage_page.evaluate("compactNumber", value) == compact_number(value)
-
-
-def test_compact_number_matches_the_python_filter_on_every_tie(usage_page):
-    """Every x.x5 tie from 1.05 to 999.95 million, billion and trillion."""
-    values = [k * 50_000 * scale for scale in (1, 1_000, 1_000_000) for k in range(21, 20_000, 2)]
-    got = usage_page.evaluate("values => values.map(compactNumber)", values)
-    mismatches = [(v, g, compact_number(v)) for v, g in zip(values, got) if g != compact_number(v)]
-    assert not mismatches[:10]

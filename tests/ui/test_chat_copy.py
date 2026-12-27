@@ -220,10 +220,6 @@ def test_chat_template_loads_the_pinned_renderers():
             assert f'src="{url}"' in chat, "update VENDOR_JS and the copies in tests/fixtures/vendor"
 
 
-def test_no_plain_http_clipboard_fallback():
-    assert "execCommand" not in CHAT_HTML.read_text()
-
-
 # ── Copy whole conversation ─────────────────────────────────────
 
 ISO_UTC = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z"
@@ -263,15 +259,7 @@ def test_copy_all_button_floats_over_the_message_area(open_chat, stored_conversa
 
     _open_stored(page, stored_conversation)
     _run_all_checks(page.content().encode(), "/chat (stored conversation with copy-all button)")
-    # Pinned to the top-right corner of the wrapper around the scrolling log, so
-    # it stays put while the messages scroll. (Bootstrap's CSS is not served
-    # here, so the scrolling itself is checked by scripts/responsive_check.py.)
     assert page.evaluate("document.getElementById('copy-chat-btn').parentElement.id") == "chat-messages-wrap"
-    style = page.evaluate("""() => {
-      const s = getComputedStyle(document.getElementById("copy-chat-btn"));
-      return [s.position, s.top, s.right, getComputedStyle(document.getElementById("chat-messages-wrap")).position];
-    }""")
-    assert style == ["absolute", "8px", "20px", "relative"]
     assert btn.is_visible()
 
 

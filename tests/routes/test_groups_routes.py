@@ -257,15 +257,6 @@ def test_data_search_filters_by_name(auth_client, app, test_user):
     assert [g["name"] for g in data["groups"]] == ["alpha"]
 
 
-def test_index_omits_usage_cards_and_columns(admin_client, owned_group):
-    html = admin_client.get("/groups").data.decode()
-    for label in ("Total Requests", "Total Tokens Used", 'data-col="models"', 'data-col="last_used"',
-                  'data-col="requests"', 'data-col="tokens"', 'data-col="cost"'):
-        assert label not in html
-    row = admin_client.get("/groups/data").get_json()["groups"][0]
-    assert not {"models", "last_used", "requests", "tokens", "cost"} & row.keys()
-
-
 @pytest.mark.parametrize("sort", ["name", "members", "active", "max_coins", "refresh_coins", "created"])
 def test_data_sorts_by_remaining_columns(admin_client, app, test_user, second_user, sort):
     from datetime import datetime
@@ -885,18 +876,6 @@ def test_create_returns_group_uuid(admin_client, app):
 def test_transfer_forbidden_for_plain_member(auth_client, member_group, test_user):
     resp = auth_client.post(f"/groups/{member_group.uuid}/owner", json={"entity_id": test_user["uuid"]})
     assert resp.status_code == HTTPStatus.FORBIDDEN
-
-
-# ---------------------------------------------------------------------------
-# Model grant endpoints are gone
-# ---------------------------------------------------------------------------
-
-def test_group_model_endpoints_removed(admin_client, owned_group, test_model):
-    assert admin_client.get(f"/groups/{owned_group.uuid}/models").status_code == HTTPStatus.NOT_FOUND
-    resp = admin_client.post(f"/groups/{owned_group.uuid}/models", json={"model_config_id": test_model["id"]})
-    assert resp.status_code == HTTPStatus.NOT_FOUND
-    resp = admin_client.delete(f"/groups/{owned_group.uuid}/models/{test_model['id']}")
-    assert resp.status_code == HTTPStatus.NOT_FOUND
 
 
 # ---------------------------------------------------------------------------

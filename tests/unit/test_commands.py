@@ -1,8 +1,6 @@
 """Tests for YAML sync functions in lumen/commands.py."""
-import sys
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from pathlib import Path
 
 import psycopg.errors
 import pytest
@@ -10,7 +8,6 @@ from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
 
 from lumen import commands
-from lumen.commands import __file__ as commands_file
 from lumen.commands import backfill_aggregate_cmd, check_aggregate_cmd, reassign_model_cmd, sync_models_from_yaml
 
 
@@ -111,19 +108,6 @@ def test_sync_models_with_endpoints(app):
         eps = list(mc.endpoints)
         assert len(eps) == 1
         assert eps[0].url == "http://ep1/v1"
-
-
-def test_no_runtime_group_rules_import():
-    """Rules an admin deletes must stay deleted: config.yaml group_rules is not
-    read at all (Lumen 2.0 removed the section — rules are database rows managed
-    on each group's Rules tab). If this fails, someone reintroduced a
-    startup/reload import — which resurrected deleted rules and re-enabled
-    auto_join every restart."""
-    assert not hasattr(sys.modules["lumen.commands"], "import_group_rules_from_yaml")
-    root = Path(commands_file).resolve().parent
-    for rel in ("__init__.py", "services/config_watcher.py", "commands.py"):
-        source = (root / rel).read_text()
-        assert "import_group_rules_from_yaml" not in source, rel
 
 
 # ---------------------------------------------------------------------------

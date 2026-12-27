@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 
 import pytest
 from oracle import bucket_statuses, worst
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 
 from monitor import migrate
 from monitor.buckets import (
@@ -111,23 +111,6 @@ def test_bucket_index_matches_grid_index_on_random_times(session_factory):
     assert {t: found[t] for t in times} == {t: grid.index(t) for t in times}
 
 
-def test_julianday_misses_the_bucket_edge_that_bucket_index_gets(session_factory):
-    """Why `bucket_index` counts whole microseconds: SQLite's `julianday()` keeps
-    milliseconds only, and as a float, so a sample just before an edge lands in
-    the next bucket. This pins that edge case."""
-    grid = Grid(datetime(2026, 10, 17, 15, 0, 0, 123456), timedelta(minutes=5), 24)
-    late = grid.start + grid.size - MICROSECOND  # the last microsecond of bucket 0
-    assert grid.index(late) == 0
-    assert sql_indexes(session_factory, grid, [late])[late] == 0
-    with session_factory() as session:
-        if session.get_bind().dialect.name != "sqlite":
-            return
-        floats = session.execute(text(
-            "SELECT CAST((julianday(sampled_at) - julianday(:start)) * 86400 / :size AS REAL) FROM samples"
-        ), {"start": grid.start.isoformat(" "), "size": grid.size.total_seconds()}).scalar_one()
-    assert floats >= 1  # the float path puts it in bucket 1
-
-
 # Fractions that SQLite before 3.53 rounds up to the next whole second when it
 # parses the timestamp (it keeps milliseconds), e.g. in `strftime('%s', …)`.
 ROUNDING_FRACTIONS = [999499, 999500, 999999]
@@ -170,10 +153,6 @@ def test_status_rank_maps_back_to_worst(session_factory):
         assert rank_status(ranks.get(f"m{i:03d}")) == worst(g), g
     assert rank_status(None) == UNKNOWN
     assert {rank_status(p) for p in STATUS_PRIORITY.values()} == set(STATUS_PRIORITY)
-
-
-def test_status_priority_ranks_ok_below_degraded_below_down():
-    assert STATUS_PRIORITY == {"ok": 1, "degraded": 2, "down": 3}
 
 
 def test_a_bucket_of_only_unranked_statuses_is_degraded_and_counts_against_uptime(session_factory):

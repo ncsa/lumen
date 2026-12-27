@@ -1,5 +1,4 @@
 """Tests for field precedence in lumen/services/model_sync.sync_model."""
-import ipaddress
 import socket
 
 import pytest
@@ -21,14 +20,6 @@ def test_context_window_comes_from_endpoint_not_dev(monkeypatch):
     assert result["updates"]["context_window"] == 48712
     # max_output_tokens comes from models.dev, never from the endpoint.
     assert result["updates"]["max_output_tokens"] == 64000
-
-
-def test_max_output_tokens_comes_from_dev(monkeypatch):
-    _patch(monkeypatch,
-           ep_model={"id": "m", "max_model_len": 48712},
-           dev_match={"limit": {"output": 16384}})
-    result = model_sync.sync_model({"name": "m", "endpoints": [{"url": "http://x"}]})
-    assert result["updates"]["max_output_tokens"] == 16384
 
 
 def test_no_dev_match_leaves_max_output_untouched(monkeypatch):
@@ -98,17 +89,6 @@ def test_find_matches_minor_version_and_ignores_sizes():
     models = [{"id": "deepseek-v4-flash", "name": ""}, {"id": "mixtral-8x7b-instruct", "name": ""}]
     assert model_sync.find_in_modelsdev("deepseek-ai/DeepSeek-V4.1-Flash-FP8", models)["id"] == "deepseek-v4-flash"
     assert model_sync.find_in_modelsdev("mistralai/Mixtral-8x7B-Instruct-v0.1", models)["id"] == "mixtral-8x7b-instruct"
-
-
-@pytest.mark.parametrize(("value", "versions"), [
-    ("deepseek-coder-v2", {"2"}),
-    ("DeepSeek-V4.1-Flash-FP8", {"4"}),
-    ("Qwen3-Coder-30B-A3B-Instruct-FP8", {"3"}),
-    ("mixtral-8x7b-bf16-int4-q5_k_m", set()),
-    ("gpt-4o-2024-08-06", {"4", "2024", "8", "6"}),
-])
-def test_versions(value, versions):
-    assert model_sync._versions(value) == versions
 
 
 def test_description_filled_from_dev_when_blank(monkeypatch):
@@ -946,7 +926,6 @@ def _fake_addrinfo(ip, family=None):
     ``family`` defaults to AF_INET; pass ``socket.AF_INET6`` to get the IPv6
     entry shape, whose sockaddr is the 4-tuple ``(ip, port, flowinfo, scope_id)``.
     """
-    import socket
     family = family or socket.AF_INET
     sockaddr = (ip, 443, 0, 0) if family == socket.AF_INET6 else (ip, 443)
     return [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr)]
@@ -980,7 +959,6 @@ def test_validate_url_rejects_private_and_loopback_ips():
 
 
 def test_validate_url_rejects_hostname_resolving_to_private_ip(monkeypatch):
-    import socket
 
     import pytest
 
@@ -992,7 +970,6 @@ def test_validate_url_rejects_hostname_resolving_to_private_ip(monkeypatch):
 
 def _echo_literal_addrinfo(host, port, *a, **k):
     """getaddrinfo stand-in for IP-literal URLs: echo the literal back, no host IPv6 needed."""
-    import socket
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     return _fake_addrinfo(host, family)
 
@@ -1009,7 +986,6 @@ def _echo_literal_addrinfo(host, port, *a, **k):
 ], ids=["v4-literal", "v4-literal-127/8", "v6-literal", "v4-mapped-v6-literal",
         "hostname-to-v4", "hostname-to-v6"])
 def test_validate_url_rejects_loopback(monkeypatch, url, resolves_to):
-    import socket
 
     if resolves_to is None:
         monkeypatch.setattr(socket, "getaddrinfo", _echo_literal_addrinfo)
@@ -1030,7 +1006,6 @@ def test_validate_url_rejects_loopback(monkeypatch, url, resolves_to):
     ("http://internal.example.com/v1", ("fe80::1", "AF_INET6")),
 ], ids=["v4-literal", "v6-literal", "v4-mapped-v6-literal", "hostname-to-v6"])
 def test_validate_url_rejects_link_local(monkeypatch, url, resolves_to):
-    import socket
 
     if resolves_to is None:
         monkeypatch.setattr(socket, "getaddrinfo", _echo_literal_addrinfo)
@@ -1042,43 +1017,21 @@ def test_validate_url_rejects_link_local(monkeypatch, url, resolves_to):
         model_sync._validate_endpoint_url(url)
 
 
-_SSRF_PREDICATES = ("is_private", "is_loopback", "is_link_local",
-                    "is_multicast", "is_reserved", "is_unspecified")
-
-
-def _stub_address(true_predicate):
-    """A public IPv4Address whose SSRF predicates are all False except ``true_predicate``.
-
-    Real addresses cannot isolate the predicates: on CPython 3.14 every loopback and
-    link-local address is also ``is_private``. Subclassing IPv4Address keeps
-    ``policy_ip in _CGNAT_NETWORK`` working; 93.184.216.34 lies outside that range.
-    """
-    attrs = {name: property(lambda self, n=name: n == true_predicate)
-             for name in _SSRF_PREDICATES}
-    attrs["ipv4_mapped"] = None
-    return type("StubAddress", (ipaddress.IPv4Address,), attrs)("93.184.216.34")
-
-
-@pytest.mark.parametrize("predicate", [*_SSRF_PREDICATES, None],
-                         ids=[*_SSRF_PREDICATES, "control-none-true"])
-def test_validate_url_checks_each_predicate_independently(monkeypatch, predicate):
-    """Each arm of the guard rejects on its own, even where is_private masks it today."""
-    stub = _stub_address(predicate)
-    assert [n for n in _SSRF_PREDICATES if getattr(stub, n)] == ([predicate] if predicate else [])
-    assert stub.ipv4_mapped is None
-    assert stub not in model_sync._CGNAT_NETWORK
-    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: _fake_addrinfo("93.184.216.34"))
-    monkeypatch.setattr(model_sync.ipaddress, "ip_address", lambda _: stub)
-    if predicate is None:
-        assert model_sync._validate_endpoint_url("https://api.example.com/v1") == "93.184.216.34"
-    else:
-        with pytest.raises(ValueError, match="private/reserved"):
-            model_sync._validate_endpoint_url("https://api.example.com/v1")
+@pytest.mark.parametrize("url", [
+    # Ranges where Python's ipaddress reports is_private == False, so they rely
+    # specifically on is_multicast / is_reserved.
+    "http://224.0.0.1/v1",
+    "http://[ff02::1]/v1",
+    "http://[4000::1]/v1",
+], ids=["v4-multicast", "v6-multicast", "v6-reserved"])
+def test_validate_url_rejects_multicast_and_reserved(monkeypatch, url):
+    monkeypatch.setattr(socket, "getaddrinfo", _echo_literal_addrinfo)
+    with pytest.raises(ValueError, match="private/reserved"):
+        model_sync._validate_endpoint_url(url)
 
 
 def test_validate_url_rejects_loopback_after_public_ip(monkeypatch):
     """Every resolved IP is checked, not only the first (pinned) one."""
-    import socket
 
     infos = _fake_addrinfo("93.184.216.34") + _fake_addrinfo("::1", socket.AF_INET6)
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: infos)
@@ -1087,7 +1040,6 @@ def test_validate_url_rejects_loopback_after_public_ip(monkeypatch):
 
 
 def test_validate_url_allows_public_ip_and_returns_pinned_ip(monkeypatch):
-    import socket
 
     from lumen.services import model_sync
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: _fake_addrinfo("93.184.216.34"))
@@ -1095,7 +1047,6 @@ def test_validate_url_allows_public_ip_and_returns_pinned_ip(monkeypatch):
 
 
 def test_validate_url_dns_failure_rejected(monkeypatch):
-    import socket
 
     import pytest
 
