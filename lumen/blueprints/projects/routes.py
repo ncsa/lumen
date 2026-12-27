@@ -33,6 +33,7 @@ from lumen.models.entity_stat import EntityStat
 from lumen.models.lookups import entity_by_uuid_or_404, key_by_uuid_or_404
 from lumen.models.model_config import ModelConfig
 from lumen.services.audit import (
+    audit_action,
     project_ref,
     record_audit,
     record_changes,
@@ -407,29 +408,32 @@ def update_project(sid):
         if duplicate:
             return jsonify({"error": "A project with this name already exists"}), HTTPStatus.CONFLICT
 
-    error = apply_coin_pool_edit(sid, data)
+    # One save is one action: a single change (pool field or project field) is a
+    # plain row, several are one "updated" parent with a child for each.
+    with audit_action(project, "updated") as action:
+        error = apply_coin_pool_edit(sid, data, parent=action)
+        if not error:
+            # Each field is written only where the row does not hold the new value yet,
+            # and recorded only when that write happened: of two concurrent identical
+            # edits, the one that finds the row already changed records nothing.
+            changes = {}
+            if name is not None and db.session.execute(
+                update(Entity).where(Entity.id == sid, Entity.name != name)
+                .values(name=name, initials=name[:2].upper())
+            ).rowcount:
+                # The name is free text, recorded only as a change marker (see text_change);
+                # a project always has one, so a rename is always "(changed)".
+                changes["name"] = (None, "(changed)")
+            if "active" in data:
+                active = bool(data["active"])
+                if db.session.execute(
+                    update(Entity).where(Entity.id == sid, Entity.active != active).values(active=active)
+                ).rowcount:
+                    changes["active"] = (not active, active)
+            record_changes(project, changes, parent=action)
     if error:
+        db.session.rollback()
         return jsonify({"error": error}), HTTPStatus.BAD_REQUEST
-
-    # Each field is written only where the row does not hold the new value yet,
-    # and recorded only when that write happened: of two concurrent identical
-    # edits, the one that finds the row already changed records nothing.
-    changes = {}
-    if name is not None and db.session.execute(
-        update(Entity).where(Entity.id == sid, Entity.name != name)
-        .values(name=name, initials=name[:2].upper())
-    ).rowcount:
-        # The name is free text, recorded only as a change marker (see text_change);
-        # a project always has one, so a rename is always "(changed)".
-        changes["name"] = (None, "(changed)")
-    if "active" in data:
-        active = bool(data["active"])
-        if db.session.execute(
-            update(Entity).where(Entity.id == sid, Entity.active != active).values(active=active)
-        ).rowcount:
-            changes["active"] = (not active, active)
-    # One changed field is one row, both are an "updated" parent with two children.
-    record_changes(project, changes)
     db.session.commit()
     return jsonify({"ok": True, "name": project.name, "active": project.active})
 

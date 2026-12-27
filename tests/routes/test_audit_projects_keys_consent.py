@@ -21,6 +21,7 @@ from lumen.blueprints.profile import routes as profile_routes
 from lumen.commands import erase_entity_cmd
 from lumen.extensions import db, limiter
 from lumen.models.api_key import KEY_PREFIXES, APIKey
+from lumen.models.audit_log import AuditLog
 from lumen.models.auth_request import AuthRequest
 from lumen.models.entity import Entity
 from lumen.models.entity_limit import EntityLimit
@@ -185,6 +186,37 @@ def test_admin_pool_edit_with_the_update_records_the_pool_on_the_project(app, ad
     rows = _rows(app)
     assert rows
     assert {row[:3] for row in rows} == {(admin_user["id"], "project", project["uuid"])}
+
+
+def test_one_save_of_pool_and_project_fields_is_one_updated_action(app, admin_client, admin_user, project):
+    """The projects page sends the pool and the project fields in one PATCH: one action, not two."""
+    payload = {"name": "Alpha", "active": False, "max_coins": "100", "refresh_coins": "10"}
+    resp = admin_client.patch(f"/projects/{project['uuid']}", json=payload)
+    assert resp.status_code == HTTPStatus.OK
+    actor, ref = admin_user["id"], project["uuid"]
+    ((parent, children),) = _actions(app)
+    assert parent == (actor, "project", ref, "updated", None, None, None)
+    assert children == [
+        (actor, "project", ref, "max_coins", None, "100", None),
+        (actor, "project", ref, "refresh_coins", None, "10", None),
+        (actor, "project", ref, "starting_coins", None, "100", None),
+        (actor, "project", ref, "active", "on", "off", None),
+    ]
+    with app.app_context():
+        stamps = db.session.execute(select(AuditLog.actor_entity_id, AuditLog.created_at)).all()
+    assert len(stamps) == 5 and len(set(stamps)) == 1
+
+    repeat = admin_client.patch(f"/projects/{project['uuid']}", json=payload)
+    assert repeat.status_code == HTTPStatus.OK
+    assert len(_rows(app)) == 5
+
+
+def test_rejected_pool_edit_keeps_the_project_fields_and_writes_nothing(app, admin_client, project):
+    resp = admin_client.patch(f"/projects/{project['uuid']}", json={"name": "Alpha 2", "max_coins": "lots"})
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    assert _rows(app) == []
+    with app.app_context():
+        assert db.session.execute(select(Entity.name).where(Entity.uuid == uuid.UUID(project["uuid"]))).scalar_one() == "Alpha"
 
 
 @pytest.mark.parametrize("payload, status", [
