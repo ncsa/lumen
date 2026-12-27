@@ -377,12 +377,16 @@ def test_redact_emails(text, redacted):
 URL_SECRET = "demo-secret-Q4W7"
 
 
-@pytest.mark.parametrize("url", [
-    f"https://example.com/v1?api_key={URL_SECRET}",
-    f"https://example.com/v1#{URL_SECRET}",
-    f"https://user:{URL_SECRET}@example.com/v1",
+@pytest.mark.parametrize("url, clean", [
+    (f"https://example.com/v1?api_key={URL_SECRET}", "https://example.com/v1"),
+    (f"https://example.com/v1#{URL_SECRET}", "https://example.com/v1"),
+    (f"https://user:{URL_SECRET}@example.com/v1", "https://example.com/v1"),
+    (f"https://[::1]/v1?api_key={URL_SECRET}", "https://[::1]/v1"),
+    (f"https://example.com/v1;param?api_key={URL_SECRET}", "https://example.com/v1;param"),
+    (f"https://example.com/(v1),x'y?api_key={URL_SECRET}", "https://example.com/(v1),x'y"),
+    (f"https://user:{URL_SECRET}/x@example.com/v1", "https://example.com/v1"),  # ambiguous: cut at the last @
 ])
-def test_a_url_with_credentials_never_reaches_a_row(app, url):
+def test_a_url_with_credentials_never_reaches_a_row(app, url, clean):
     """User info, a query or a fragment can carry a credential: kept out of keys, values, ids and notes."""
     with app.app_context():
         record_changes(("model", "m1"), {"endpoint": (None, url)})
@@ -391,8 +395,9 @@ def test_a_url_with_credentials_never_reaches_a_row(app, url):
         db.session.commit()
         rows = audit_rows()
         assert [r[4:6] for r in rows[:2]] == [(None, "(set)"), (None, "(changed)")]
-        assert rows[2][2:] == (None, "endpoints[https://example.com/v1].weight", "1", "2",
-                               "via https://example.com/v1")
+        # A query or fragment runs to the next whitespace, so what follows it in the key goes too.
+        assert rows[2][2] is None and rows[2][3].startswith(f"endpoints[{clean}")
+        assert rows[2][4:] == ("1", "2", f"via {clean}")
         assert_audit_free_of(URL_SECRET)
 
 
@@ -403,22 +408,36 @@ def test_a_plain_url_is_shown(app):
         assert audit_rows()[0][4:6] == ("https://a.example/v1", "https://b.example/v1")
 
 
-def test_config_endpoint_urls_with_credentials_are_keyed_without_them(app):
-    """Rotating the key of an endpoint whose URL carries one, and editing that URL, leaks neither."""
-    url = f"https://example.com/v1?api_key={URL_SECRET}"
+@pytest.mark.parametrize("base", ["https://example.com/v1", "https://[::1]/v1", "https://example.com/v1;param"])
+def test_config_endpoint_urls_with_credentials_are_keyed_without_them(app, base):
+    """Rotating the key of an endpoint whose URL carries one, and changing that URL, leaks neither."""
+    url, moved = f"{base}?api_key={URL_SECRET}", f"{base}/next?api_key={URL_SECRET}x"
     old = {"models": [_model("m1", url=url, api_key=KEY_A)]}
     rotated = {"models": [_model("m1", url=url, api_key=KEY_B)]}
-    edited = {"models": [{**_model("m1"), "endpoints": [{"url": url, "api_key": KEY_B, "weight": 1}]}]}
+    changed = {"models": [_model("m1", url=moved, api_key=KEY_B)]}
     _config_rows(app, old, rotated)
-    _config_rows(app, rotated, edited)
-    plain = {"models": [{**_model("m1"), "url": "https://example.com/v1"}]}
+    _config_rows(app, rotated, changed)
+    plain = {"models": [{**_model("m1"), "url": base}]}
     _config_rows(app, plain, {"models": [{**_model("m1"), "url": url}]})
     with app.app_context():
-        assert [r[3:6] for r in audit_rows()] == [
-            ("endpoints[https://example.com/v1].api_key", None, "(changed)"),
-            ("endpoints[https://example.com/v1].weight", None, "1"),
+        assert sorted(r[3:6] for r in audit_rows() if r[3] != "config save") == sorted([
+            (f"endpoints[{base}].api_key", None, "(changed)"),  # the rotation
+            (f"endpoints[{base}].api_key", None, "(cleared)"),  # the URL change, from here on
+            (f"endpoints[{base}].url", None, "(cleared)"),
+            (f"endpoints[{base}/next].api_key", None, "(set)"),
+            (f"endpoints[{base}/next].url", None, "(set)"),
             ("url", None, "(changed)"),
-        ]
+        ])
+        assert_audit_free_of(URL_SECRET, KEY_A, KEY_B)
+
+
+@pytest.mark.parametrize("url", [f"https://[::1/v1?api_key={URL_SECRET}", f"https://example.com:99999/v1?k={URL_SECRET}",
+                                 f"https://u:{URL_SECRET}/x@example.com/v1", "example.com/v1"])
+def test_an_endpoint_url_that_does_not_parse_cleanly_is_keyed_by_position(app, url):
+    old = {"models": [_model("m1", url=url, api_key=KEY_A)]}
+    _config_rows(app, old, {"models": [_model("m1", url=url, api_key=KEY_B)]})
+    with app.app_context():
+        assert [r[3:6] for r in audit_rows()] == [("endpoints[0].api_key", None, "(changed)")]
         assert_audit_free_of(URL_SECRET, KEY_A, KEY_B)
 
 
@@ -680,7 +699,7 @@ def test_identities_and_email_keys_are_opaque(app):
     old = {"admins": ["ann@example.com"], "app": {"name": "A", "dev_user": "bob@example.com"}}
     new = {"ann@example.com": {"theme": "uic"}, "admins": ["cid@example.com"],
            "app": {"name": "B", "dev_user": {"email": "dee@example.com"}}}
-    count, ((_, children),) = _config_rows(app, old, new)
+    _, ((_, children),) = _config_rows(app, old, new)
     assert sorted(c[3:6] for c in children) == sorted([
         (EMAIL_KEYS_PATH, None, "(set)"),
         ("admins", None, "(changed)"),
@@ -695,7 +714,7 @@ def test_a_model_list_keyed_by_position_is_still_model_rows(app):
     """Models without unique names are keyed by position, like any other list."""
     old = {"models": [{"name": "same", "x": 1}, {"name": "same", "x": 2}]}
     new = {"models": [{"name": "same", "x": 1}, {"name": "same", "x": 3}]}
-    count, tree = _config_rows(app, old, new)
+    _, tree = _config_rows(app, old, new)
     assert tree == [((None, "model", "1", "x", "2", "3", None), [])]
 
 
@@ -713,7 +732,7 @@ def test_a_first_or_last_model_is_one_plain_model_row(app, empty):
 
 def test_a_first_endpoint_is_only_its_own_rows(app):
     old = {"models": [{**_model("m1"), "endpoints": []}]}
-    count, tree = _config_rows(app, old, {"models": [_model("m1", api_key=KEY_A)]})
+    _config_rows(app, old, {"models": [_model("m1", api_key=KEY_A)]})
     with app.app_context():
         assert sorted(r[3] for r in audit_rows()) == ["config save", "endpoints[http://a/v1].api_key",
                                                       "endpoints[http://a/v1].url"]
@@ -722,12 +741,12 @@ def test_a_first_endpoint_is_only_its_own_rows(app):
 
 def test_an_emptied_section_that_is_removed_is_still_a_change(app):
     """Only an empty value that gains or loses items is folded away; ``[]`` → absent is a change of its own."""
-    count, tree = _config_rows(app, {"app": {"x": []}}, {"app": {}})
+    _, tree = _config_rows(app, {"app": {"x": []}}, {"app": {}})
     assert tree == [((None, "config", "app", "app.x", "[]", None, None), [])]
 
 
 def test_a_models_section_that_is_not_a_list_is_a_config_row(app):
-    count, tree = _config_rows(app, {"models": None}, {"models": "x"})
+    _, tree = _config_rows(app, {"models": None}, {"models": "x"})
     assert tree == [((None, "config", "models", "models", "null", "x", None), [])]
 
 

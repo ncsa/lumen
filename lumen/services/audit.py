@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from urllib.parse import urlsplit
 
 from flask import g, has_request_context
 
@@ -161,11 +162,12 @@ def redact_emails(text):
     return "".join(parts) + text[last:]
 
 
-_URL_CHARS_STOP = frozenset(" \t\r\n[](),;'\"<>")
-
-
 def _urls(text):
-    """``(start, end)`` of every ``scheme://…`` URL in ``text``, in one linear pass."""
+    """``(start, end)`` of every ``scheme://…`` URL in ``text``, in one linear pass.
+
+    A URL runs to the next whitespace: brackets, ``;``, ``(``, ``)``, ``,`` and quotes
+    can all occur inside one, so stopping earlier could leave a query behind.
+    """
     spans = []
     sep = text.find("://")
     while sep != -1:
@@ -173,7 +175,7 @@ def _urls(text):
         while start > floor and (text[start - 1].isalnum() or text[start - 1] in "+.-"):
             start -= 1
         end = sep + 3
-        while end < len(text) and text[end] not in _URL_CHARS_STOP:
+        while end < len(text) and not text[end].isspace():
             end += 1
         if start < sep and text[start].isalpha():
             spans.append((start, end))
@@ -182,13 +184,28 @@ def _urls(text):
 
 
 def _url_parts(url):
-    """``(url without credentials, whether it had any)``: user info, query and fragment are credentials."""
+    """``(url without credentials, whether it had any)``: user info, query and fragment are credentials.
+
+    Anything up to the last ``@`` before the query is dropped as user info, even when
+    the ``@`` sits in the path: an ambiguous URL loses more than it needs to, never less.
+    """
     scheme, _, rest = url.partition("://")
-    cut = min((i for i in (rest.find("/"), rest.find("?"), rest.find("#")) if i != -1), default=len(rest))
-    authority, tail = rest[:cut], rest[cut:]
-    path = tail.split("?", 1)[0].split("#", 1)[0]
-    host = authority.rpartition("@")[2]
-    return f"{scheme}://{host}{path}", "@" in authority or len(path) != len(tail)
+    cut = min(i for i in (rest.find("?"), rest.find("#"), len(rest)) if i != -1)
+    head = rest[:cut]
+    return f"{scheme}://{head.rpartition('@')[2]}", "@" in head or cut != len(rest)
+
+
+def _endpoint_label(url):
+    """An endpoint ``url`` as ``scheme://host[:port]/path``, or None when it does not parse cleanly."""
+    try:
+        parts = urlsplit(url)
+        parts.port  # raises ValueError for a port that is not a number in range
+    except ValueError:
+        return None
+    label = f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}"
+    if not parts.scheme or not parts.hostname or has_url_secret(label) or any(c.isspace() for c in label):
+        return None
+    return label
 
 
 def has_url_secret(text):
@@ -451,16 +468,17 @@ def _list_key(items):
 
     A list of mappings that all carry a unique ``name`` (models) is keyed by it, one
     that all carry a unique ``url`` (endpoints) by that, so a reorder is no change and
-    a path names the model or endpoint. A URL is used without its user info, query
-    and fragment, which can carry a credential. Anything else, or a key holding an
-    email address, is keyed by position.
+    a path names the model or endpoint. A URL is parsed whole and used as scheme, host,
+    port and path only: user info, query and fragment can carry a credential. Anything
+    else, a URL that does not parse cleanly, or a key holding an email address, is
+    keyed by position.
     """
     for field in ("name", "url"):
         keys = [item.get(field) if isinstance(item, Mapping) else None for item in items]
         if not all(isinstance(k, str) for k in keys):
             continue
-        keys = [strip_url_secrets(k) for k in keys]
-        if not any(_names_someone(k) for k in keys) and len(set(keys)) == len(keys):
+        keys = [_endpoint_label(k) if field == "url" else strip_url_secrets(k) for k in keys]
+        if None not in keys and not any(_names_someone(k) for k in keys) and len(set(keys)) == len(keys):
             return keys
     return [str(i) for i in range(len(items))]
 
