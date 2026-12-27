@@ -435,23 +435,22 @@ def _model_changes(before, after):
     Fields are keyed by their config.yaml name, free text is masked (see text_change),
     an endpoint added or removed is an ``endpoint`` change to or from its URL, a
     changed endpoint key is ``endpoints[<url>].api_key`` (secret, so only "(changed)")
-    and an alias moved in or out is an ``alias`` change. Unchanged pairs are left
-    for record_changes to drop.
+    and an alias moved in or out is an ``alias`` change. Endpoints sharing a URL are
+    paired in order, and each changed pair is its own change, so the key repeats.
+    Unchanged pairs are left for record_changes to drop.
     """
     changes = [(f, (before["fields"][f], after["fields"][f])) for f in _SYNCED_FIELDS]
     changes += [(f, text_change(before["text"][f], after["text"][f])) for f in _SYNCED_TEXT]
     old_eps, new_eps = before["endpoints"], after["endpoints"]
-    endpoint_fields = {}
+    endpoint_fields = []
     for url in list(new_eps) + [u for u in old_eps if u not in new_eps]:
         old, new = old_eps.get(url, []), new_eps.get(url, [])
         changes += [("endpoint", (None, url))] * (len(new) - len(old))
         changes += [("endpoint", (url, None))] * (len(old) - len(new))
         for (old_key, old_model), (new_key, new_model) in zip(old, new):
-            for field, pair in ((f"endpoints[{url}].api_key", (old_key, new_key)),
-                                (f"endpoints[{url}].model", (old_model, new_model))):
-                if pair[0] != pair[1]:
-                    endpoint_fields.setdefault(field, pair)
-    changes += list(endpoint_fields.items())
+            endpoint_fields += [(f"endpoints[{url}].api_key", (old_key, new_key)),
+                                (f"endpoints[{url}].model", (old_model, new_model))]
+    changes += endpoint_fields
     old_aliases, new_aliases = before["aliases"], after["aliases"]
     changes += [("alias", (None, a)) for a in sorted(new_aliases - old_aliases)]
     changes += [("alias", (a, None)) for a in sorted(old_aliases - new_aliases)]

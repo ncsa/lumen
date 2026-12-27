@@ -127,6 +127,36 @@ def test_an_endpoint_key_change_shows_changed_never_the_key(app):
     )]
 
 
+def _shared_url(*endpoints):
+    """m1 with several endpoints on one URL, each ``(api_key, upstream model)``."""
+    return _model(endpoints=[{"url": "http://a/v1", "api_key": key, "model": name} for key, name in endpoints])
+
+
+def test_endpoints_sharing_a_url_each_record_their_model_change(app):
+    _sync(app, _shared_url((KEY_A, "one"), (KEY_A, "two")))
+    changed = _shared_url((KEY_A, "new-one"), (KEY_A, "new-two"))
+    assert _sync(app, changed) == [_sync_parent(
+        "reload",
+        _child("m1", "endpoints[http://a/v1].model", "one", "new-one"),
+        _child("m1", "endpoints[http://a/v1].model", "two", "new-two"),
+    )]
+    # The same config again changes nothing and writes nothing.
+    assert _sync(app, changed) == []
+
+
+def test_endpoints_sharing_a_url_each_record_their_key_rotation(app):
+    _sync(app, _shared_url((KEY_A, "one"), (KEY_A + "-2", "two")))
+    rotated = _shared_url((KEY_B, "one"), (KEY_B + "-2", "two"))
+    assert _sync(app, rotated) == [_sync_parent(
+        "reload",
+        _child("m1", "endpoints[http://a/v1].api_key", None, "(changed)"),
+        _child("m1", "endpoints[http://a/v1].api_key", None, "(changed)"),
+    )]
+    with app.app_context():
+        assert_audit_free_of(KEY_A + "-2", KEY_B + "-2")
+    assert _sync(app, rotated) == []
+
+
 def test_a_model_removed_from_the_config_is_recorded_as_disabled(app):
     _sync(app, _model("m1"), _model("m2", url="http://b/v1"))
     assert _sync(app, _model("m1")) == [_sync_parent(
