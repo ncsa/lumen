@@ -25,7 +25,7 @@ import os
 import sys
 from pathlib import Path
 
-from openai import APIConnectionError, APIStatusError, OpenAI
+from openai import APIConnectionError, APIError, APIStatusError, OpenAI
 
 CONFIG_DIR = Path(os.environ.get("LUMEN_CONFIG_DIR") or Path.home() / ".config" / "lumen")
 CONFIG_FILE = CONFIG_DIR / "config.ini"
@@ -90,6 +90,9 @@ def main(argv=None, http_client=None):
             sys.exit(f"Error: HTTP {e.status_code}: {e.message}")
         except APIConnectionError as e:
             sys.exit(f"Error: cannot reach {BASE_URL}: {e}")
+        except APIError as e:  # e.g. an error event in a stream that started with 200
+            print()
+            sys.exit(f"Error: stream failed: {e.message}")
 
 
 if __name__ == "__main__":

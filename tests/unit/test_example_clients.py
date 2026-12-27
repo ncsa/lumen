@@ -34,8 +34,17 @@ def _chunk(content):
             "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": None}]}
 
 
+# A stream that fails after the 200: one token, then Lumen's error event, then [DONE].
+SSE_ERROR_BODY = (
+    f"data: {json.dumps(_chunk('Hel'))}\n\n"
+    'data: {"error": {"message": "upstream went away", "type": "api_error"}}\n\n'
+    "data: [DONE]\n\n"
+).encode()
+
 SSE_BODY = (
-    "".join(f"data: {json.dumps(_chunk(t))}\n\n" for t in ("Hel", "lo", " there"))
+    'data: {"id": "c1", "object": "chat.completion.chunk", "created": 0, "model": "model-a", '
+    '"choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]}\n\n'
+    + "".join(f"data: {json.dumps(_chunk(t))}\n\n" for t in ("Hel", "lo", " there"))
     + 'data: {"id": "c1", "object": "chat.completion.chunk", "created": 0, '
       '"model": "model-a", "choices": []}\n\n'
     + "data: [DONE]\n\n"
@@ -171,6 +180,15 @@ def test_python_chat_stream(py_client, capsys):
     assert capsys.readouterr().out == "Hello there\n"
 
 
+def test_python_chat_stream_error_event_exits(py_client, capsys):
+    m, _, responses = py_client
+    responses[("POST", "http://lumen.test/v1/chat/completions")] = SSE_ERROR_BODY
+    with pytest.raises(SystemExit) as exc:
+        m.main(["chat", "hi", "--stream"])
+    assert exc.value.code == "Error: stream failed: upstream went away"
+    assert capsys.readouterr().out == "Hel\n"
+
+
 def test_python_http_error_exits(py_client, monkeypatch):
     m, _, _ = py_client
 
@@ -287,6 +305,16 @@ def test_openai_chat_stream(oa_client, capsys):
         "model": "qwen3.8-27b", "messages": [{"role": "user", "content": "hi"}],
         "stream": True})
     assert capsys.readouterr().out == "Hello there\n"
+
+
+def test_openai_chat_stream_error_event_exits(oa_client, capsys):
+    run, _, routes = oa_client
+    routes[("POST", "/v1/chat/completions")] = (
+        200, {"content-type": "text/event-stream"}, SSE_ERROR_BODY)
+    with pytest.raises(SystemExit) as exc:
+        run("chat", "hi", "--stream")
+    assert exc.value.code == "Error: stream failed: upstream went away"
+    assert capsys.readouterr().out == "Hel\n"
 
 
 def test_openai_http_error_exits(oa_client):

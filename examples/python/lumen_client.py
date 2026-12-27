@@ -80,8 +80,15 @@ def chat(prompt, model, stream):
             data = line[len("data:"):].strip()
             if data == "[DONE]":
                 break
-            for choice in json.loads(data).get("choices", []):
-                print(choice.get("delta", {}).get("content") or "", end="", flush=True)
+            chunk = json.loads(data)
+            # Lumen reports a failure after the 200 as an {"error": {...}} event.
+            if chunk.get("error"):
+                print()
+                error = chunk["error"]
+                message = error.get("message") if isinstance(error, dict) else error
+                sys.exit(f"Error: stream failed: {message or 'unknown error'}")
+            for choice in chunk.get("choices") or []:
+                print((choice.get("delta") or {}).get("content") or "", end="", flush=True)
         print()
 
 
