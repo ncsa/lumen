@@ -230,40 +230,6 @@ def test_watcher_skips_when_mtime_unchanged(app, tmp_path, restore_config):
         assert app.config.get("APP_NAME") == "Original"
 
 
-def test_watcher_handles_read_error_gracefully(app, tmp_path, restore_config):
-    from unittest.mock import patch
-
-    from lumen.services.config_watcher import _watcher
-
-    config_file = tmp_path / "config.yaml"
-    config_file.write_text("app:\n  name: Test\n")
-
-    sleep_count = 0
-
-    def fake_sleep(n):
-        nonlocal sleep_count
-        sleep_count += 1
-        if sleep_count >= 3:
-            raise SystemExit("stop")
-
-    mtime_values = [1.0, 2.0]
-    mtime_idx = 0
-
-    def fake_getmtime(path):
-        nonlocal mtime_idx
-        v = mtime_values[mtime_idx] if mtime_idx < len(mtime_values) else 2.0
-        mtime_idx += 1
-        return v
-
-    with patch("lumen.services.config_watcher.time.sleep", side_effect=fake_sleep):
-        with patch("lumen.services.config_watcher.os.path.getmtime", side_effect=fake_getmtime):
-            with patch("builtins.open", side_effect=OSError("disk error")):
-                try:
-                    _watcher(app, str(config_file))
-                except SystemExit:
-                    pass
-
-
 def test_dev_user_set_logs_warning(app, caplog, restore_config):
     """A configured dev_user emits a loud warning so an accidental prod setting is visible."""
     import logging

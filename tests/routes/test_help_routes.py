@@ -10,8 +10,11 @@ def test_help_index_loads(client):
 
 
 def test_help_index_no_trailing_slash(client):
-    resp = client.get("/help/", follow_redirects=True)
-    assert resp.status_code == HTTPStatus.OK
+    resp = client.get("/help", follow_redirects=False)
+    assert resp.status_code == HTTPStatus.PERMANENT_REDIRECT
+    assert resp.headers["Location"].endswith("/help/")
+    followed = client.get("/help", follow_redirects=True)
+    assert followed.status_code == HTTPStatus.OK
 
 
 def test_help_valid_slug(client):

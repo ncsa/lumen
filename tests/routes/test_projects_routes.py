@@ -178,16 +178,22 @@ def test_projects_list_shows_entity_stats(app, admin_client, service_project, te
         ))
         db.session.commit()
 
-    resp = admin_client.get("/projects")
+    resp = admin_client.get("/projects/data")
     assert resp.status_code == HTTPStatus.OK
-    # The page should render without error; spot-check the values appear
-    assert b"42" in resp.data
+    row = next(p for p in resp.get_json()["projects"] if p["id"] == service_project["uuid"])
+    assert row["requests"] == 42
+    assert row["tokens"] == 1500
+    assert row["cost"] == pytest.approx(0.05)
 
 
 def test_projects_list_zero_stats_without_entity_stat(admin_client, service_project):
     """Projects with no entity_stats row show zero usage, not an error."""
-    resp = admin_client.get("/projects")
+    resp = admin_client.get("/projects/data")
     assert resp.status_code == HTTPStatus.OK
+    row = next(p for p in resp.get_json()["projects"] if p["id"] == service_project["uuid"])
+    assert row["requests"] == 0
+    assert row["tokens"] == 0
+    assert row["cost"] == 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -1896,13 +1902,23 @@ def test_project_without_owner_rejected_by_db(app, owned_project):
         db.session.rollback()
 
 
-def test_project_transfer_to_manager_with_lower_row_id(app, owner_auth_client, owned_project, second_user):
+def test_project_transfer_to_manager_with_lower_row_id(
+    app, owner_auth_client, admin_client, owned_project, test_user, second_user
+):
     owner_auth_client.post(
         f"/projects/{owned_project['uuid']}/users", json={"email": second_user["email"], "role": "manager"},
     )
-    # second_user's row id is higher here; also cover the reverse by transferring twice
+    # second_user has the higher row id; transfer up to second_user, then back down to test_user.
+    assert test_user["id"] < second_user["id"]
     r1 = owner_auth_client.post(f"/projects/{owned_project['uuid']}/owner", json={"user_id": second_user["uuid"]})
     assert r1.status_code == HTTPStatus.OK
+
+    r2 = admin_client.post(f"/projects/{owned_project['uuid']}/owner", json={"user_id": test_user["uuid"]})
+    assert r2.status_code == HTTPStatus.OK
+    with app.app_context():
+        from lumen.extensions import db
+        from lumen.models.entity import Entity
+        assert db.session.get(Entity, owned_project["id"]).owner_entity_id == test_user["id"]
 
 
 def test_transfer_by_stale_owner_conflicts(app, owner_auth_client, owned_project, test_user, second_user):

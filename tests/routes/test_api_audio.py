@@ -384,17 +384,16 @@ def test_transcription_coin_budget_exhausted_429(
 ):
     token, _ = api_key
     with app.app_context():
-        from datetime import datetime, timezone
-
         from lumen.extensions import db
         from lumen.models.entity_balance import EntityBalance
         from lumen.models.entity_limit import EntityLimit
+        from lumen.timeutils import utcnow
         db.session.add(EntityLimit(
             entity_id=test_user["id"], max_coins=100, refresh_coins=0, starting_coins=100,
         ))
         db.session.add(EntityBalance(
             entity_id=test_user["id"], coins_left=0,
-            last_refill_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            last_refill_at=utcnow(),
         ))
         db.session.commit()
 
@@ -894,7 +893,7 @@ def test_api_non_stream_releases_when_upstream_fails(
     _capturing_openai(monkeypatch, routes, boom)
 
     resp = _chat_post(client, token, test_model["model_name"], False)
-    assert resp.status_code >= HTTPStatus.BAD_REQUEST
+    assert resp.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
     assert (state.admits, state.releases) == (1, 1)
     assert state.inflight == 0
 
@@ -980,7 +979,7 @@ def test_audio_releases_when_upstream_fails(
     _capturing_openai(monkeypatch, routes, boom)
 
     resp = _transcribe(client, token)
-    assert resp.status_code >= HTTPStatus.BAD_REQUEST
+    assert resp.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
     assert (state.admits, state.releases) == (1, 1)
     assert state.inflight == 0
 

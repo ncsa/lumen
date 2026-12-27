@@ -81,9 +81,12 @@ def _parse_coin_pool_edit(data):
         if _blank(raw):
             continue
         try:
-            values[key] = Decimal(str(raw))
+            parsed_val = Decimal(str(raw))
         except InvalidOperation:
             return None, f"{key} must be a number"
+        if not parsed_val.is_finite():
+            return None, f"{key} must be a number"
+        values[key] = parsed_val
     if not values:
         return None, None
     max_coins = values.get("max_coins")

@@ -84,16 +84,26 @@ def test_middleware_passes_through_response():
 
 
 def test_middleware_captures_4xx_status():
-    from lumen.blueprints.metrics.middleware import make_metrics_middleware
+    from lumen.blueprints.metrics import middleware as mw
 
     def fake_app(environ, start_response):
         start_response("404 Not Found", [])
         return [b""]
 
-    wrapped = make_metrics_middleware(fake_app)
+    counter = mw._http_requests.labels(method="GET", path_template="<unmatched>", status="404")
+    before = counter._value.get()
+
+    wrapped = mw.make_metrics_middleware(fake_app)
     status_seen = []
-    wrapped(_fake_environ("/missing"), lambda s, h, *_: status_seen.append(s))
+    body = wrapped(_fake_environ("/missing"), lambda s, h, *_: status_seen.append(s))
+    try:
+        list(body)
+    finally:
+        if hasattr(body, "close"):
+            body.close()
+
     assert status_seen == ["404 Not Found"]
+    assert counter._value.get() == before + 1
 
 
 # ---------------------------------------------------------------------------
@@ -350,14 +360,19 @@ def test_middleware_records_500_on_app_exception():
     """If the wrapped app raises, status defaults to '500' and the exception propagates."""
     import pytest
 
-    from lumen.blueprints.metrics.middleware import make_metrics_middleware
+    from lumen.blueprints.metrics import middleware as mw
 
     def exploding_app(environ, start_response):
         raise RuntimeError("boom")
 
-    wrapped = make_metrics_middleware(exploding_app)
+    counter = mw._http_requests.labels(method="GET", path_template="<unmatched>", status="500")
+    before = counter._value.get()
+
+    wrapped = mw.make_metrics_middleware(exploding_app)
     with pytest.raises(RuntimeError, match="boom"):
         wrapped(_fake_environ("/crash"), lambda *a: None)
+
+    assert counter._value.get() == before + 1
 
 
 # ---------------------------------------------------------------------------

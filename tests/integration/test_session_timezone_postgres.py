@@ -37,16 +37,21 @@ import os
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 
+import psycopg
 import pytest
 from sqlalchemy import create_engine, exc, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.pool import NullPool
 
 from tests.conftest import entity_uuid, no_snapshot_refresher
 
 from .conftest import TEST_CONFIG
 
+pytestmark = pytest.mark.postgres
+
 SOURCE = "tzq"  # request_logs.source is VARCHAR(8)
 VIEW = "request_counts_hourly_by_entity"
+NON_UTC_TZ = "America/Chicago"
 
 # Both instants are minutes from a UTC day boundary, in opposite directions, so a
 # westward session timezone moves them into the previous UTC day (changing DOW)
@@ -108,7 +113,28 @@ def _refresh(engine, deadline=90.0):
 # --------------------------------------------------------------------------
 
 @pytest.fixture(scope="module")
-def pg_app(pg_migrated_isolated):
+def non_utc_db(pg_migrated_isolated):
+    """Set the isolated database's default session TimeZone to America/Chicago.
+
+    Without this, the timescale/timescaledb Docker image defaults to UTC and
+    every assertion in this module would pass vacuously even if the
+    ``_force_utc_session`` listener were deleted.
+    """
+    url, engine = pg_migrated_isolated
+    db_name = make_url(url).database
+    with _autocommit(engine) as conn:
+        conn.execute(text(f"ALTER DATABASE \"{db_name}\" SET TimeZone = '{NON_UTC_TZ}'"))
+    # Verify a raw DBAPI connection (bypassing SQLAlchemy's connect listener)
+    # actually inherits the non-UTC timezone, so the test cannot pass vacuously.
+    with psycopg.connect(url.replace("postgresql+psycopg://", "postgresql://")) as raw:
+        with raw.cursor() as cur:
+            cur.execute("SHOW TimeZone")
+            assert cur.fetchone()[0] == NON_UTC_TZ
+    return url, engine
+
+
+@pytest.fixture(scope="module")
+def pg_app(non_utc_db):
     """A real Flask app bound to this module's migrated PostgreSQL database.
 
     Deliberately a copy of the fixture in ``test_usage_entity_aggregate_postgres``
@@ -119,7 +145,7 @@ def pg_app(pg_migrated_isolated):
     app quietly stays on SQLite, where every /usage endpoint returns an empty
     payload and nothing below would fail.
     """
-    url = pg_migrated_isolated[0]
+    url = non_utc_db[0]
     previous_env = os.environ.get("DATABASE_URL")
     os.environ["DATABASE_URL"] = url
     os.environ["CONFIG_YAML"] = TEST_CONFIG
@@ -180,7 +206,7 @@ def _heatmap(pg_app, eid, period):
 # --------------------------------------------------------------------------
 
 def test_heatmap_reports_the_utc_hour_and_day_not_the_servers_local_ones(
-    pg_app, pg_migrated_isolated
+    pg_app, non_utc_db
 ):
     """The defect this whole module exists for, through the real endpoint.
 
@@ -188,7 +214,7 @@ def test_heatmap_reports_the_utc_hour_and_day_not_the_servers_local_ones(
     7x24 grid. On a session left in the server's own timezone it lands in a
     different hour and a different day of the week, with no error.
     """
-    engine = pg_migrated_isolated[1]
+    engine = non_utc_db[1]
 
     recent_when = _instant(RECENT_DAYS_AGO, RECENT_HOUR)
     recent_eid = _seed(engine, "recent", recent_when)
@@ -204,7 +230,7 @@ def test_heatmap_reports_the_utc_hour_and_day_not_the_servers_local_ones(
     ]
 
 
-def test_every_connection_path_reports_a_utc_session(pg_app, pg_migrated_isolated):
+def test_every_connection_path_reports_a_utc_session(pg_app, non_utc_db):
     """The guarantee is per-connection, so check each way one gets opened.
 
     An engine-local ``connect_args`` would cover only the first of these; the
@@ -213,7 +239,7 @@ def test_every_connection_path_reports_a_utc_session(pg_app, pg_migrated_isolate
     ``db_pool``'s throwaway ``NullPool`` engine, anything a script creates — are
     covered by construction rather than by remembering.
     """
-    url = pg_migrated_isolated[0]
+    url = non_utc_db[0]
     show = text("SHOW TimeZone")
 
     with pg_app.app_context():

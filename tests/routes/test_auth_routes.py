@@ -1,4 +1,5 @@
 from http import HTTPStatus
+from urllib.parse import urlparse
 
 import pytest
 from sqlalchemy import select
@@ -10,7 +11,7 @@ from lumen.models.entity import Entity
 def test_landing_unauthenticated(client):
     resp = client.get("/")
     assert resp.status_code == HTTPStatus.OK
-    assert b"testuser" in resp.data or b"login" in resp.data.lower() or b"Login" in resp.data
+    assert b"testuser" in resp.data or b"login" in resp.data.lower()
 
 
 def test_landing_authenticated_redirects_to_chat(auth_client):
@@ -95,7 +96,7 @@ def test_logout_clears_session(auth_client):
 def test_logout_redirects_to_landing(auth_client):
     resp = auth_client.get("/logout", follow_redirects=False)
     assert resp.status_code == HTTPStatus.FOUND
-    assert "/" in resp.headers["Location"]
+    assert urlparse(resp.headers["Location"]).path == "/"
 
 
 def test_devlogin_returns_403_when_not_configured(app, client):

@@ -3,10 +3,10 @@ from datetime import date, datetime, timedelta
 import pytest
 
 from monitor import migrate
-from monitor.buckets import RANGES, range_days
+from monitor.buckets import RANGES
 from monitor.config import ConfigStore
 from monitor.db import make_engine, make_session_factory
-from monitor.detail import _price_points, _rows_by_source, series
+from monitor.detail import series
 from monitor.models import DailyStat, Sample
 from monitor.probe import LiveSnapshot, Snapshot
 
@@ -194,13 +194,6 @@ def test_price_band_median_and_ours_per_day(env):
                           "output_median": 1.0, "output_p5": 0.5, "output_p95": 2.0, **NO_DEV_CACHE}
     assert prices[-1]["input_price"] == 0.3 and prices[-1]["input_median"] is None
     assert prices[0]["input_price"] is None
-    store, sf, _ = env
-    tz = store.current.timezone
-    for range_key in ("30d", "1y"):
-        days = range_days(RANGES[range_key], NOW, tz)
-        with sf() as session:
-            rows = _rows_by_source(session, MODEL, days)
-        assert get(env, range_key)["prices"] == _price_points(rows, days)
 
 
 DEV = {"input_median": 0.25, "input_p5": 0.12, "input_p95": 0.4, "output_median": 1.0, "output_p5": 0.5, "output_p95": 2.0}

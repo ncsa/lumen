@@ -932,3 +932,36 @@ def test_editor_treats_a_bare_key_as_a_conflict(editor, rate_limiting, button, c
 
     page.click(button)
     _saved_twice(page, cfg, posted, chat)
+
+
+def test_editor_re_enables_legacy_disabled_model(editor):
+    """Saving a model with legacy `active: false` in the real editor strips `active`."""
+    page, cfg, posted = editor
+    cfg.write_text(
+        _CONFIG
+        + """\
+models:
+  - name: glm-5.3-flash
+    input_cost_per_million: 1
+    output_cost_per_million: 1
+    active: false
+    aliases:
+      - glm-5.2
+    endpoints:
+      - url: https://api.example.com/v1
+        api_key: sk-real
+"""
+    )
+    page.goto(f"{ORIGIN}/admin/config")
+    page.click("#nav-models")
+    page.wait_for_selector("#mdl-disabled")
+    if page.is_checked("#mdl-disabled"):
+        page.uncheck("#mdl-disabled")
+    page.fill("#mdl-in-cost", "2")
+    _save(page)
+
+    saved_model = yaml.safe_load(cfg.read_text())["models"][0]
+    assert "active" not in saved_model
+    assert "disabled" not in saved_model
+    assert saved_model["aliases"] == ["glm-5.2"]
+    assert saved_model["input_cost_per_million"] == 2

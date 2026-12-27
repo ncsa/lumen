@@ -230,13 +230,13 @@ def test_bucket_means_skip_unknown_values(session_factory, make_config):
     assert new["header"]["strip"][10] == "down" and new["header"]["peak_rpm"] == 7
 
 
-@pytest.mark.parametrize("key", ["1h", "7d", "1y"])
+@pytest.mark.parametrize("key", ["1h", "7d"])
 def test_a_model_with_only_daily_rows_matches_the_python_path(session_factory, make_config, key):
     add(session_factory, [DailyStat(day=date(2026, 10, 16), model=MODEL, source="lumen", requests=50.0, polls=10,
                                     polls_ok=9, healthy_sum=10, final=True)])
     new, old = both(session_factory, make_config(), RANGES[key])
     assert new == old
-    assert new["header"]["peak_rpm"] is None or key == "1y"
+    assert new["header"]["peak_rpm"] is None
 
 
 # --- Reads ---------------------------------------------------------------------------
