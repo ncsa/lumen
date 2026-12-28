@@ -31,8 +31,8 @@ def _accessible_models(entity_id):
             # Embedding models are left out of the generated OpenCode config:
             # OpenCode chats, and an embedding model cannot.
             "embedding": is_embedding_model(c),
-            # Decision models answer only /v1/systemone: left out of the
-            # client configs, and their examples use that route.
+            # Decision models answer only /v1/systemone and /v1/decisions: left
+            # out of the client configs, and their examples use /v1/systemone.
             "decision": is_decision_model(c),
             # Capability booleans so the generated OpenCode config can advertise
             # what each model can do (issue #79). None stays None — "unknown"

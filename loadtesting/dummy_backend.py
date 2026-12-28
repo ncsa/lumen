@@ -126,6 +126,26 @@ def systemone():
                     "usage": {"input_tokens": input_tokens, "output_tokens": 0}})
 
 
+@app.post("/v1/decisions")
+def decisions():
+    # OpenAI Decisions API stub: answers every question deterministically.
+    inp = request.json.get("input", "")
+    questions = request.json.get("questions") or []
+    answers = []
+    for q in questions:
+        kind = q.get("type", "predicate")
+        if kind == "choice":
+            options = q.get("options") or []
+            answers.append({"type": "choice", "answer": options[0] if options else None})
+        elif kind == "score":
+            answers.append({"type": "score", "answer": 0.5})
+        else:
+            answers.append({"type": kind, "answer": False})
+    input_tokens = len(json.dumps([inp, questions])) // 4 or 1
+    return jsonify({"model": "dummy", "answers": answers,
+                    "usage": {"input_tokens": input_tokens, "output_tokens": 0}})
+
+
 def main():
     app.run(host="0.0.0.0", port=9999)
 

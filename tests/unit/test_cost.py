@@ -138,6 +138,12 @@ def test_unset_read_rate_matches_the_plain_input_price_at_the_rounding_boundary(
     ({"prompt_tokens": 100, "completion_tokens": 7}, (100, None, 7, None)),
     # The audio upstream reports the same figures under these names.
     ({"type": "tokens", "input_tokens": "12", "output_tokens": "3"}, (12, None, 3, None)),
+    # OpenAI Responses / Decisions API style: input_tokens + input_tokens_details.
+    ({"input_tokens": 100, "output_tokens": 0, "input_tokens_details": {"cached_tokens": 80}},
+     (100, 80, 0, None)),
+    (SimpleNamespace(input_tokens=100, output_tokens=5,
+                     input_tokens_details=SimpleNamespace(cached_tokens=40, cache_write_tokens=10)),
+     (100, 40, 5, 10)),
 ])
 def test_usage_tokens_reads_openai_style_usage(usage, expected):
     assert usage_tokens(usage) == expected

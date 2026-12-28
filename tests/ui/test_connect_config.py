@@ -213,6 +213,10 @@ def _copilot_models(app, page):
                 input_modalities=["audio"], **common,
             ),
             ModelConfig(
+                model_name="cp-embedding", context_window=8192,
+                input_modalities=["text"], output_modalities=["embedding"], **common,
+            ),
+            ModelConfig(
                 model_name="cp-decision", context_window=16384,
                 input_modalities=["text", "image"], output_modalities=["decision"], **common,
             ),
@@ -277,6 +281,7 @@ def test_copilot_model_without_max_output_tokens(app, connect_page):
 def test_copilot_lists_canonical_text_models_only(app, connect_page, test_model):
     _, models = _copilot_models(app, connect_page)
     assert "cp-audio-only" not in models
+    assert "cp-embedding" not in models
     assert "cp-decision" not in models
     assert "cp-reasoning-old" not in models
     with app.app_context():
@@ -288,12 +293,13 @@ def test_copilot_lists_canonical_text_models_only(app, connect_page, test_model)
     assert all(m["provider"] == "lumen" for m in models.values())
 
 
-def test_copilot_with_only_decision_models_uses_the_placeholder(app, connect_page):
+@pytest.mark.parametrize("kind", ["embedding", "decision"])
+def test_copilot_with_only_input_only_models_uses_the_placeholder(app, connect_page, kind):
     _add_model(
         app,
-        model_name="judge-model",
+        model_name="non-chat-model",
         input_cost_per_million=0.1,
         output_cost_per_million=0,
-        output_modalities=["decision"],
+        output_modalities=[kind],
     )
     assert [m["id"] for m in _copilot(connect_page)["models"]] == ["MODEL"]

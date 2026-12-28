@@ -4,7 +4,7 @@ info:
   version: 2.5.1
   description: |
     The official Lumen API under `/v1/`: OpenAI-compatible endpoints, the
-    Anthropic Messages endpoints, the System One decisions endpoint and the
+    Anthropic Messages endpoints, the decisions endpoints and the
     read-only admin API.
 
     Every operation lists the credentials that may call it in `x-access`, and
@@ -334,7 +334,7 @@ paths:
           application/json:
             schema:
               type: object
-              required: [model, state, questions]
+              required: [model, questions]
               properties:
                 model:
                   type: string

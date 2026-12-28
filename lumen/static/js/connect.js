@@ -1,7 +1,7 @@
 // Builds OpenCode / Copilot CLI / curl / Python connection snippets for the /connect page.
 // Reads server data from #connect-data; the OpenCode and Copilot CLI configs cover every
-// accessible model (OpenCode leaves out embedding models, and both leave out decision
-// models), while the curl/Python examples follow the model selector and
+// accessible model (leaving out embedding and decision models), while the curl/Python
+// examples follow the model selector and
 // adapt to the selected model's modalities (image / audio).
 (function () {
   const dataEl = document.getElementById("connect-data");
@@ -116,7 +116,7 @@
   function openCodeConfig() {
     const models = {};
     // OpenCode chats, so embedding and decision models (callable only through
-    // /v1/embeddings and /v1/systemone) are left out.
+    // /v1/embeddings, /v1/systemone and /v1/decisions) are left out.
     const chatModels = data.models.filter((m) => !m.embedding && !m.decision);
     if (chatModels.length) {
       chatModels.forEach((m) => {
@@ -247,9 +247,9 @@
   }
 
   function copilotConfig() {
-    // Skip models without text input (audio-only speech models) and decision
-    // models, as lumen.sh does for OpenCode; unknown modalities are kept.
-    const usable = data.models.filter((m) => !m.decision &&
+    // Skip models without text input (audio-only speech models), embedding
+    // models and decision models, as lumen.sh does; unknown modalities are kept.
+    const usable = data.models.filter((m) => !m.embedding && !m.decision &&
       (!(m.input_modalities && m.input_modalities.length) || m.input_modalities.includes("text")));
     const models = usable.length
       ? usable.map(copilotModel)
@@ -465,7 +465,7 @@
     py.innerHTML = "";
     r.innerHTML = "";
 
-    // A decision model answers only /v1/systemone, which ellmer does not cover.
+    // A decision model answers only /v1/systemone and /v1/decisions, which ellmer does not cover.
     if (model && model.decision) {
       curl.appendChild(block("Decision", curlDecision(id)));
       py.appendChild(block("Decision", pyDecision(id)));

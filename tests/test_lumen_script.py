@@ -1611,10 +1611,13 @@ def test_copilot_creates_file_with_snippet_shape(home, lumen_server):
 
 
 def test_copilot_skips_decision_models(home, lumen_server, monkeypatch):
-    """Decision models cannot chat, so they stay out of providers.json too."""
+    """Embedding and decision models cannot chat, so they stay out of providers.json too."""
     port = lumen_server.server_address[1]
     store_test_key(home, port)
     monkeypatch.setitem(MODELS, "data", MODELS["data"] + [
+        {"id": "embed-demo", "max_model_len": 8192,
+         "input_cost_per_million": 0.1, "output_cost_per_million": 0.0,
+         "input_modalities": ["text"], "output_modalities": ["embedding"]},
         {"id": "judge-demo", "max_model_len": 16384,
          "input_cost_per_million": 0.1, "output_cost_per_million": 0.0,
          "input_modalities": ["text", "image"], "output_modalities": ["decision"]},

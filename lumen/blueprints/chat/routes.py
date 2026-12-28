@@ -120,7 +120,7 @@ def chat_page():
         if healthy_counts.get(m.id, 0) == 0:
             continue
         # Embedding and decision models cannot chat; they are called through
-        # /v1/embeddings and /v1/systemone.
+        # /v1/embeddings, /v1/systemone and /v1/decisions.
         if is_embedding_model(m) or is_decision_model(m):
             continue
         status = access_statuses.get(m.id, "allowed")

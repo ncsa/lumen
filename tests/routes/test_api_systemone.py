@@ -531,3 +531,30 @@ def test_decisions_refuses_embedding_model_and_maps_unsupported_backend(
         "type": "invalid_request_error",
         "code": "model_not_supported",
     }
+
+
+def test_decisions_bills_input_tokens_details_cache_rate(
+    app, client, monkeypatch, decision_model, api_key,
+):
+    """OpenAI Decisions API reports cached reads under input_tokens_details."""
+    token, _ = api_key
+    with app.app_context():
+        _set_model_flag(app, decision_model, input_cost_per_million=2.0,
+                        cached_input_cost_per_million=0.5, output_cost_per_million=0)
+    model_cache.refresh(app)
+    _upstream(monkeypatch, {
+        "model": "upstream-name",
+        "answers": [{"type": "predicate", "answer": True}],
+        "usage": {"input_tokens": 1_000_000, "output_tokens": 0,
+                  "input_tokens_details": {"cached_tokens": 600_000}},
+    })
+
+    resp = _post_decisions(client, token, DECISIONS_BODY)
+    assert resp.status_code == HTTPStatus.OK
+    # 400K ordinary at $2 + 600K cached at $0.50 = $1.10
+    with app.app_context():
+        balance = db.session.execute(select(EntityBalance)).scalar_one()
+        assert float(balance.coins_left) == pytest.approx(100 - 1.10)
+        log = db.session.execute(select(RequestLog)).scalar_one()
+        assert log.input_tokens == 1_000_000
+        assert log.cached_input_tokens == 600_000

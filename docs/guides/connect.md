@@ -76,7 +76,7 @@ An API key can only use a model after the key's user or project has acknowledged
 |---------|----------|
 | `GET /v1/models` | The model is not listed |
 | `GET /v1/models/<id>` | `404 Not Found` |
-| `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations` | `403 Forbidden` (`No access to this model`) |
+| `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations`, `POST /v1/messages`, `POST /v1/systemone`, `POST /v1/decisions` | `403 Forbidden` (`No access to this model`) |
 
 Acknowledgment is recorded through the Lumen web pages, not through the API:
 
@@ -217,7 +217,7 @@ Each model entry is filled in from the model's settings:
 - `maxContextWindowTokens` is the context window and `maxOutputTokens` the maximum output; `maxPromptTokens` is what is left for the prompt (context minus output). When a model has no maximum output, `maxPromptTokens` is the whole context window and `maxOutputTokens` is left out.
 - `vision` is `true` for models that accept images, and `toolCalls` for models that support function calling.
 - `thinking` and `reasoning_effort` appear only for reasoning models, which all offer `low`, `medium` and `high`.
-- Models without text input (for example audio-only speech models) and decision models are left out. Model aliases are not listed.
+- Models without text input (for example audio-only speech models), embedding models and decision models are left out. Model aliases are not listed.
 
 Instead of editing the file by hand, run `lumen.sh --copilot` (see [CLI login](#cli-login-lumensh)): it writes the same file with your real key, adds model aliases named `<id> via Lumen (alias of <model>)`, keeps your other providers and models, and keeps the Lumen list current on later runs, even without the flag. Add `--no-opencode` if you don't use OpenCode. The script lists the models your key can use now, so a model that is still [awaiting acknowledgment](#models-awaiting-acknowledgment) is on the Connect page's file but not in the script's until you acknowledge it.
 

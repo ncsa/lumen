@@ -90,8 +90,10 @@ def usage_tokens(usage) -> tuple:
 
     Two usage layouts are normalized to the same total:
 
-    * OpenAI style: 'prompt_tokens' is the whole prompt and already includes
-      'prompt_tokens_details.cached_tokens' and '.cache_write_tokens'.
+    * OpenAI style: 'prompt_tokens' (or 'input_tokens' on the Responses and
+      Decisions APIs) is the whole prompt and already includes
+      'prompt_tokens_details.cached_tokens' / 'input_tokens_details.cached_tokens'
+      and '.cache_write_tokens'.
     * Anthropic style: 'input_tokens' is only the ordinary part, so the prompt
       is 'input_tokens' + 'cache_read_input_tokens' +
       'cache_creation_input_tokens'.
@@ -120,11 +122,9 @@ def usage_tokens(usage) -> tuple:
         prompt = ordinary
     if not prompt:
         return prompt, None, completion, None
-    details = _field(usage, "prompt_tokens_details")
-    cached = _first_count((details, usage), _CACHE_READ_FIELDS, prompt)
-    written = _first_count(
-        (details, usage), _CACHE_WRITE_FIELDS, prompt - (cached or 0)
-    )
+    holders = (_field(usage, "prompt_tokens_details"), _field(usage, "input_tokens_details"), usage)
+    cached = _first_count(holders, _CACHE_READ_FIELDS, prompt)
+    written = _first_count(holders, _CACHE_WRITE_FIELDS, prompt - (cached or 0))
     return prompt, cached, completion, written
 
 

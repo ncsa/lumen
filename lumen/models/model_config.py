@@ -16,8 +16,8 @@ from .model_alias import ModelAlias
 EMBEDDING_MODALITY = "embedding"
 
 #: The output modality that marks a decision model: it answers typed questions
-#: on ``/v1/systemone`` and generates no text. config.yaml sets it:
-#: ``output_modalities: ["decision"]``.
+#: on ``/v1/systemone`` and ``/v1/decisions`` and generates no text.
+#: config.yaml sets it: ``output_modalities: ["decision"]``.
 DECISION_MODALITY = "decision"
 
 #: The input modality that marks a speech-to-text model. The audio routes
@@ -46,9 +46,9 @@ def is_decision_model(config) -> bool:
     """True when the model only answers decisions and generates no text.
 
     Takes the same objects as is_embedding_model. Every route but
-    ``/v1/systemone`` refuses a decision model with a 400; the web chat and
-    the client configs leave it out. Unmarked models may call
-    ``/v1/systemone`` too.
+    ``/v1/systemone`` and ``/v1/decisions`` refuses a decision model with a
+    400; the web chat and the client configs leave it out. Unmarked models may
+    call ``/v1/systemone`` and ``/v1/decisions`` too.
     """
     value = getattr(config, "output_modalities", None)
     return isinstance(value, (list, tuple)) and DECISION_MODALITY in value
