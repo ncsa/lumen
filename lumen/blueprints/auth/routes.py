@@ -13,7 +13,7 @@ from lumen.models.entity import Entity
 from lumen.models.entity_balance import EntityBalance
 from lumen.models.group import Group
 from lumen.models.group_member import GroupMember
-from lumen.services.audit import record_audit, record_changes
+from lumen.services.audit import format_coins, record_audit, record_changes, text_change
 from lumen.services.llm import get_pool_limit
 from lumen.timeutils import utcnow
 
@@ -151,6 +151,12 @@ def sync_auto_memberships(entity: Entity, userinfo=None, extra_groups=None, audi
                 coins_left=starting_coins,
                 last_refill_at=utcnow(),
             ))
+            if audit_parent is not None:
+                record_audit(entity, "coins_left", None, format_coins(starting_coins),
+                             note="initial balance", part_of=audit_parent)
+            else:
+                record_audit(entity, "coins_left", None, format_coins(starting_coins),
+                             note="initial balance", actor=entity)
 
 
 @auth_bp.route("/")
@@ -251,6 +257,8 @@ def callback():
     elif not entity.active:
         return "Account disabled.", HTTPStatus.FORBIDDEN
     else:
+        if entity.name != name:
+            record_changes(entity, {"name": text_change(entity.name, name)}, actor=entity)
         entity.name = name
         entity.initials = make_initials(name)
 

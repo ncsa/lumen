@@ -508,3 +508,215 @@ def test_reassign_model_writes_its_row(app, reassign_data):  # noqa: F811
     assert runner.invoke(reassign_model_cmd, ["old-model", "new-model"]).exit_code == 0
     with app.app_context():
         assert len(audit_rows()) == 1
+
+
+def test_reassign_model_records_partial_when_interrupted_after_moving_data(app, reassign_data, monkeypatch):  # noqa: F811
+    from lumen import commands
+
+    runner = app.test_cli_runner()
+
+    # Fail after Conversation commit, before model_stats / final audit commit.
+    def _boom():
+        raise RuntimeError("stats lock failed")
+
+    monkeypatch.setattr(commands, "lock_fold_state", _boom)
+    result = runner.invoke(reassign_model_cmd, ["old-model", "new-model"])
+    assert result.exit_code != 0
+    with app.app_context():
+        assert _tree() == [((None, "model", "old-model", "reassigned to", None, "new-model", "partial"), [])]
+        db.session.execute(db.delete(AuditLog))
+        db.session.commit()
+
+    # Simulate PostgreSQL chunk walk failing after moving some rows.
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(commands, "stats_walk_lock", lambda: nullcontext(True))
+    monkeypatch.setattr(commands, "_retention_job", lambda conn: None)
+    monkeypatch.setattr(commands, "_aggregates_with_column", lambda conn, col: [])
+    monkeypatch.setattr(commands, "_reassign_start", lambda conn, col, fid, b: None)
+
+    def _partial_walk(col, fid, tid, on_moved=None):
+        if on_moved is not None:
+            on_moved(5)
+        raise SystemExit(1)
+
+    monkeypatch.setattr(commands, "_move_request_logs", _partial_walk)
+    with app.app_context():
+        monkeypatch.setattr(db.engine.dialect, "name", "postgresql")
+        assert runner.invoke(reassign_model_cmd, ["old-model", "new-model"]).exit_code == 1
+        assert _tree() == [((None, "model", "old-model", "reassigned to", None, "new-model", "partial"), [])]
+        db.session.execute(db.delete(AuditLog))
+        db.session.commit()
+
+        # Failing before any rows moved writes nothing.
+        def _empty_fail(col, fid, tid, on_moved=None):
+            raise SystemExit(1)
+
+        monkeypatch.setattr(commands, "_move_request_logs", _empty_fail)
+        assert runner.invoke(reassign_model_cmd, ["old-model", "new-model"]).exit_code == 1
+        assert audit_rows() == []
+
+
+# ---------------------------------------------------------------------------
+# Maintenance commands: check-stats --fix, backfill-aggregate, upgrade
+# ---------------------------------------------------------------------------
+
+def test_check_stats_fix_records_repair_and_clean_run_writes_nothing(app, test_user, test_model):
+    from lumen.commands import check_stats_cmd
+    from lumen.models.request_log import RequestLog
+    from lumen.models.stats_fold_state import StatsFoldState
+    from lumen.timeutils import utcnow
+
+    now = utcnow()
+    with app.app_context():
+        db.session.add(StatsFoldState(id=1, cutover_at=now - timedelta(hours=2), folded_until=now))
+        db.session.add(RequestLog(
+            time=now - timedelta(hours=1), entity_id=test_user["id"], model_config_id=test_model["id"],
+            source="chat", input_tokens=10, output_tokens=5, cost=0.1, stats_deferred=True,
+        ))
+        db.session.commit()
+
+    runner = app.test_cli_runner()
+    # Read-only run writes nothing.
+    assert runner.invoke(check_stats_cmd, []).exit_code == 1
+    with app.app_context():
+        assert audit_rows() == []
+
+    # --fix repairs both model_stats and entity_stats and records one system row.
+    result = runner.invoke(check_stats_cmd, ["--fix"])
+    assert result.exit_code == 0, result.output
+    with app.app_context():
+        assert _tree() == [((None, "system", "stats", "check-stats --fix", None, "2 rows repaired", None), [])]
+
+    # Re-running --fix with no drift writes nothing more.
+    assert runner.invoke(check_stats_cmd, ["--fix"]).exit_code == 0
+    with app.app_context():
+        assert len(audit_rows()) == 1
+
+
+def test_backfill_aggregate_records_success_force_and_partial_failure(app, monkeypatch):
+    from contextlib import nullcontext
+    from datetime import datetime
+
+    from sqlalchemy.exc import DBAPIError
+
+    from lumen import commands
+    from lumen.commands import backfill_aggregate_cmd
+
+    class _FakeConn:
+        def execute(self, stmt, params=None):
+            return type("R", (), {"scalar": lambda self: None})()
+
+    monkeypatch.setattr(commands, "_autocommit_connection", lambda: nullcontext(_FakeConn()))
+    monkeypatch.setattr(commands, "_continuous_aggregates", lambda conn: ["request_counts_hourly_by_entity"])
+    monkeypatch.setattr(commands, "_bucket_column", lambda conn, name: "bucket")
+    monkeypatch.setattr(commands, "_retention_drop_after", lambda conn: None)
+
+    runner = app.test_cli_runner()
+    with app.app_context():
+        monkeypatch.setattr(db.engine.dialect, "name", "postgresql")
+        # Single month
+        monkeypatch.setattr(commands, "_refresh_months", lambda conn, name, start, now: ["2026-01"])
+        assert runner.invoke(backfill_aggregate_cmd, ["--from", "2026-01"]).exit_code == 0
+        # Multi-month with --force
+        monkeypatch.setattr(commands, "_refresh_months", lambda conn, name, start, now: ["2026-01", "2026-02"])
+        assert runner.invoke(backfill_aggregate_cmd, ["--from", "2026-01", "--force"]).exit_code == 0
+        # Partial failure still records months already refreshed
+        def _fail(conn, name, start, now):
+            err = DBAPIError("CALL ...", {}, Exception("boom"))
+            raise commands._RefreshFailed(datetime(2026, 3, 1), ["2026-01", "2026-02"], err)
+
+        monkeypatch.setattr(commands, "_refresh_months", _fail)
+        assert runner.invoke(backfill_aggregate_cmd, ["--from", "2026-01"]).exit_code == 1
+        # Empty refresh writes nothing
+        monkeypatch.setattr(commands, "_refresh_months", lambda conn, name, start, now: [])
+        assert runner.invoke(backfill_aggregate_cmd, ["--from", "2026-01"]).exit_code == 0
+
+        assert _tree() == [
+            ((None, "system", "request_counts_hourly_by_entity", "backfill-aggregate", None, "2026-01", None), []),
+            ((None, "system", "request_counts_hourly_by_entity", "backfill-aggregate",
+              None, "2026-01 .. 2026-02 (2 months)", "force"), []),
+            ((None, "system", "request_counts_hourly_by_entity", "backfill-aggregate",
+              None, "2026-01 .. 2026-02 (2 months)", "partial"), []),
+        ]
+
+
+def test_upgrade_records_schema_and_backfill_and_noop_writes_nothing(app, monkeypatch):
+    from lumen import commands
+    from lumen.commands import upgrade_cmd
+
+    runner = app.test_cli_runner()
+    monkeypatch.setattr(commands, "_warn_if_timescaledb_behind", lambda: None)
+
+    # No-op upgrade (revisions equal, no backfill) writes nothing.
+    monkeypatch.setattr(commands, "_current_revisions", lambda: ("rev2",))
+    monkeypatch.setattr(commands, "migrate_upgrade", lambda: None)
+    monkeypatch.setattr(commands, "POST_MIGRATION_STEPS", ())
+    assert runner.invoke(upgrade_cmd, []).exit_code == 0
+    with app.app_context():
+        assert audit_rows() == []
+
+    # Schema-only upgrade writes one plain row.
+    revs = iter([("rev1",), ("rev2",)])
+    monkeypatch.setattr(commands, "_current_revisions", lambda: next(revs))
+    assert runner.invoke(upgrade_cmd, []).exit_code == 0
+    with app.app_context():
+        assert _tree() == [((None, "system", "database", "schema", "rev1", "rev2", "upgrade"), [])]
+        db.session.execute(db.delete(AuditLog))
+        db.session.commit()
+
+    # Schema upgrade + aggregate backfill writes one "upgrade" action with children.
+    revs = iter([("rev1",), ("rev2",)])
+    monkeypatch.setattr(commands, "_current_revisions", lambda: next(revs))
+    orig_backfill = commands._backfill_missing_months
+
+    def _fake_backfill(refreshed=None):
+        if refreshed is not None:
+            refreshed.append(("request_counts_hourly_by_entity", ["2026-01", "2026-02"], False))
+
+    monkeypatch.setattr(commands, "_backfill_missing_months", _fake_backfill)
+    monkeypatch.setattr(commands, "POST_MIGRATION_STEPS", (_fake_backfill,))
+    assert runner.invoke(upgrade_cmd, []).exit_code == 0
+    monkeypatch.setattr(commands, "_backfill_missing_months", orig_backfill)
+    with app.app_context():
+        assert _tree() == [
+            ((None, "system", "database", "upgrade", None, None, "upgrade"), [
+                (None, "system", "database", "schema", "rev1", "rev2", None),
+                (None, "system", "request_counts_hourly_by_entity", "backfill-aggregate",
+                 None, "2026-01 .. 2026-02 (2 months)", "upgrade"),
+            ]),
+        ]
+        db.session.execute(db.delete(AuditLog))
+        db.session.commit()
+
+    # Partial backfill failure during upgrade still records what already ran.
+    revs = iter([("rev2",), ("rev2",)])
+    monkeypatch.setattr(commands, "_current_revisions", lambda: next(revs))
+
+    def _failing_backfill(refreshed=None):
+        if refreshed is not None:
+            refreshed.append(("request_counts_hourly_by_entity", ["2026-01"], True))
+        raise SystemExit(1)
+
+    monkeypatch.setattr(commands, "_backfill_missing_months", _failing_backfill)
+    monkeypatch.setattr(commands, "POST_MIGRATION_STEPS", (_failing_backfill,))
+    assert runner.invoke(upgrade_cmd, []).exit_code == 1
+    monkeypatch.setattr(commands, "_backfill_missing_months", orig_backfill)
+    with app.app_context():
+        assert _tree() == [
+            ((None, "system", "request_counts_hourly_by_entity", "backfill-aggregate",
+              None, "2026-01", "upgrade, partial"), []),
+        ]
+
+
+def test_system_actor_sentinel_ignores_active_request_context(app, test_user):
+    from flask import g
+
+    from lumen.services.audit import SYSTEM, record_audit
+
+    with app.test_request_context("/"):
+        g.entity = db.session.get(Entity, test_user["id"])
+        record_audit(("system", "stats"), "check-stats --fix", None, "1 row repaired", actor=SYSTEM)
+        db.session.commit()
+    with app.app_context():
+        assert _tree() == [((None, "system", "stats", "check-stats --fix", None, "1 row repaired", None), [])]

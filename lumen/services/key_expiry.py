@@ -35,7 +35,7 @@ from sqlalchemy import func, or_, select, text, update
 
 from lumen.extensions import db
 from lumen.models.api_key import KEY_TYPE_ADMIN, KEY_TYPE_MONITORING, KEY_TYPE_NORMAL, APIKey
-from lumen.services.audit import audit_action, record_audit
+from lumen.services.audit import SYSTEM, audit_action, record_audit
 from lumen.timeutils import utcnow
 
 logger = logging.getLogger(__name__)
@@ -222,7 +222,7 @@ def clamp_key_expiry() -> dict[str, int]:
     shortened = {}
     # One action per run: a parent with one expires_at child per shortened key, a
     # plain row for a single key, nothing when no key changed.
-    with audit_action("key", "max TTL clamp") as parent:
+    with audit_action("key", "max TTL clamp", actor=SYSTEM) as parent:
         for key_type, cap in key_type_caps().items():
             if not cap:
                 continue

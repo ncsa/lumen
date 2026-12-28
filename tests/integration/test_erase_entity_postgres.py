@@ -492,7 +492,7 @@ def test_no_dependent_row_remains_and_keys_are_anonymised(pg_app, engine):
                  "entity_balances deleted: 1", "entity_limits deleted: 1",
                  "entity_model_consents deleted: 1", "group_members deleted: 2",
                  "entity_managers deleted: 1", "api_keys revoked, anonymised and moved to the ghost: 2",
-                 "audit_logs deleted: 6, moved to the ghost: 1, scrubbed: 1",
+                 "audit_logs deleted: 7, moved to the ghost: 1, scrubbed: 1",
                  f"group left without an owner: erin-owned-{world['tag']}", f"user {world['user_uuid']} deleted"):
         assert line in result.output
 

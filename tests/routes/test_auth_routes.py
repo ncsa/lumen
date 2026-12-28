@@ -289,3 +289,78 @@ def test_callback_refused_login_writes_nothing(app, client):
     assert resp.status_code == HTTPStatus.FORBIDDEN
     with app.app_context():
         assert audit_rows() == []
+
+
+def test_callback_display_name_change_is_audited_and_erased_with_user(app, client):
+    from lumen.commands import erase_entity_cmd
+    from tests.conftest import assert_audit_free_of, audit_tree
+
+    userinfo = {"email": "rename.me@example.com", "name": "Old Name"}
+    assert _callback_with_userinfo(client, userinfo).status_code == HTTPStatus.FOUND
+    client.get("/logout")
+
+    # Returning login with a different IdP display name records "(changed)", never the name itself.
+    assert _callback_with_userinfo(client, {"email": "rename.me@example.com", "name": "New Name"}).status_code == HTTPStatus.FOUND
+    with app.app_context():
+        user, signup = _signup_row("rename.me@example.com")
+        ref, uid = str(user.uuid), user.id
+        assert audit_tree() == [
+            (signup, []),
+            ((uid, "user", ref, "name", None, "(changed)", None), []),
+        ]
+        assert_audit_free_of(user, "Old Name", "New Name")
+
+    # Another login with the same name writes nothing more.
+    client.get("/logout")
+    assert _callback_with_userinfo(client, {"email": "rename.me@example.com", "name": "New Name"}).status_code == HTTPStatus.FOUND
+    with app.app_context():
+        assert len(audit_tree()) == 2
+
+    # Erasing the user deletes both the signup row and the name-change row.
+    result = app.test_cli_runner().invoke(erase_entity_cmd, [ref, "--yes"])
+    assert result.exit_code == 0, result.output
+    with app.app_context():
+        assert audit_tree() == [((None, "user", None, "erased", None, None, None), [])]
+        assert_audit_free_of("rename.me@example.com", "Old Name", "New Name", ref)
+
+
+def test_first_login_records_initial_balance_under_signup_and_returning_standalone(app, client):
+    from lumen.models.group import Group
+    from lumen.models.group_limit import GroupLimit
+    from lumen.models.group_member import GroupMember
+    from tests.conftest import assert_no_childless_parents, audit_tree
+
+    original = app.config.get("TOKEN_DEFAULTS")
+    app.config["TOKEN_DEFAULTS"] = {"max": 50, "refresh": 5, "starting": 25}
+    try:
+        assert _callback_with_userinfo(client, {"email": "funded@example.com", "name": "Funded"}).status_code == HTTPStatus.FOUND
+    finally:
+        app.config["TOKEN_DEFAULTS"] = original
+    with app.app_context():
+        user, signup = _signup_row("funded@example.com")
+        ref = str(user.uuid)
+        assert audit_tree() == [(signup, [
+            (user.id, "user", ref, "coins_left", None, "25", "initial balance"),
+        ])]
+        assert_no_childless_parents()
+
+    # A user who signed up without a pool and later gains one gets a standalone row on next login.
+    client.get("/logout")
+    assert _callback_with_userinfo(client, {"email": "later@example.com", "name": "Later"}).status_code == HTTPStatus.FOUND
+    with app.app_context():
+        later, later_signup = _signup_row("later@example.com")
+        later_id, later_ref = later.id, str(later.uuid)
+        grp = Group(name="pool-group", active=True)
+        db.session.add(grp)
+        db.session.flush()
+        db.session.add(GroupLimit(group_id=grp.id, max_coins=100, refresh_coins=10, starting_coins=40))
+        db.session.add(GroupMember(group_id=grp.id, entity_id=later_id))
+        db.session.commit()
+    client.get("/logout")
+    assert _callback_with_userinfo(client, {"email": "later@example.com", "name": "Later"}).status_code == HTTPStatus.FOUND
+    with app.app_context():
+        later_actions = [a for a in audit_tree() if a[0][2] == later_ref]
+        assert later_actions == [
+            (later_signup, []),
+            ((later_id, "user", later_ref, "coins_left", None, "40", "initial balance"), []),
+        ]

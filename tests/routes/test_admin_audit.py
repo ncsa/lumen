@@ -573,6 +573,7 @@ def test_api_audit_includes_human_readable_summaries(admin_client, log):
     ({"target": "user", "key": "group", "old_value": None, "new_value": "[group:g]", "note": "auto-join", "children": []}, "User login"),
     ({"target": "user", "key": "active", "old_value": "off", "new_value": "on", "note": None, "children": []}, "User activated"),
     ({"target": "user", "key": "active", "old_value": "on", "new_value": "off", "note": None, "children": []}, "User deactivated"),
+    ({"target": "user", "key": "name", "old_value": None, "new_value": "(changed)", "note": None, "children": []}, "User name updated"),
     ({"target": "user", "key": "groups", "old_value": None, "new_value": None, "note": None, "children": []}, "User groups updated"),
     ({"target": "user", "key": "group", "old_value": None, "new_value": "[group:g]", "note": None, "children": []}, "Group member added"),
     ({"target": "user", "key": "group", "old_value": "[group:g]", "new_value": None, "note": None, "children": []}, "Group member removed"),
@@ -580,8 +581,11 @@ def test_api_audit_includes_human_readable_summaries(admin_client, log):
     ({"target": "user", "key": "role", "old_value": "manager", "new_value": None, "note": None, "children": []}, "Project member removed"),
     ({"target": "user", "key": "role", "old_value": "user", "new_value": "manager", "note": None, "children": []}, "Project member role changed"),
     ({"target": "user", "key": "coins_left", "old_value": "5", "new_value": "100", "note": None, "children": []}, "User coins reset"),
+    ({"target": "user", "key": "coins_left", "old_value": None, "new_value": "25", "note": "initial balance", "children": []}, "Initial coin balance set"),
     ({"target": "user", "key": "max_coins", "old_value": "10", "new_value": "20", "note": None, "children": []}, "User coin pool updated"),
     ({"target": "user", "key": "consented_at", "old_value": None, "new_value": "2026", "note": None, "children": []}, "Model acknowledged"),
+    ({"target": "user", "key": "oauth_consent", "old_value": None, "new_value": "approved", "note": "device, cli", "children": []}, "OAuth request approved"),
+    ({"target": "user", "key": "oauth_consent", "old_value": None, "new_value": "denied", "note": "device, cli", "children": []}, "OAuth request denied"),
     ({"target": "user", "key": "conversation", "old_value": None, "new_value": "(deleted)", "note": None, "children": []}, "Conversation deleted"),
     ({"target": "user", "key": "conversations", "old_value": "3", "new_value": "0", "note": None, "children": []}, "All conversations deleted"),
     ({"target": "user", "key": "store_conversations", "old_value": "off", "new_value": "on", "note": None, "children": []}, "Conversation storage enabled"),
@@ -605,12 +609,15 @@ def test_api_audit_includes_human_readable_summaries(admin_client, log):
     ({"target": "project", "key": "coins_left", "old_value": "5", "new_value": "100", "note": None, "children": []}, "Project coins reset"),
     ({"target": "project", "key": "max_coins", "old_value": "10", "new_value": "20", "note": None, "children": []}, "Project coin pool updated"),
     ({"target": "project", "key": "consent", "old_value": None, "new_value": None, "note": None, "children": []}, "Model acknowledged"),
+    ({"target": "project", "key": "oauth_consent", "old_value": None, "new_value": "approved", "note": "device, cli", "children": []}, "OAuth request approved"),
+    ({"target": "project", "key": "oauth_consent", "old_value": None, "new_value": "denied", "note": "device, cli", "children": []}, "OAuth request denied"),
     ({"target": "project", "key": "updated", "old_value": None, "new_value": None, "note": None, "children": []}, "Project updated"),
     ({"target": "key", "key": "created", "old_value": None, "new_value": None, "note": None, "children": []}, "API key created"),
     ({"target": "key", "key": "created", "old_value": None, "new_value": None, "note": "via OAuth", "children": []}, "API key created via OAuth"),
     ({"target": "key", "key": "rotated", "old_value": None, "new_value": None, "note": None, "children": []}, "API key rotated"),
     ({"target": "key", "key": "rotated", "old_value": None, "new_value": None, "note": "via OAuth", "children": []}, "API key rotated via OAuth"),
     ({"target": "key", "key": "revoked_at", "old_value": None, "new_value": "2026", "note": None, "children": []}, "API key revoked"),
+    ({"target": "key", "key": "revoked_at", "old_value": None, "new_value": "2026", "note": "OAuth code replay", "children": []}, "API key revoked (OAuth code replay)"),
     ({"target": "key", "key": "expires_at", "old_value": None, "new_value": "2026", "note": None, "children": []}, "API key expiry changed"),
     ({"target": "key", "key": "max TTL clamp", "old_value": None, "new_value": None, "note": None, "children": []}, "API key expiry clamped"),
     ({"target": "key", "key": "other", "old_value": None, "new_value": None, "note": None, "children": []}, "API key updated"),
@@ -619,8 +626,26 @@ def test_api_audit_includes_human_readable_summaries(admin_client, log):
     ({"target": "model", "key": "reassigned to", "old_value": None, "new_value": "m2", "note": None, "children": []}, "Model history reassigned"),
     ({"target": "model", "key": "updated", "old_value": None, "new_value": None, "note": None,
       "children": [{"key": "owner"}, {"key": "access"}]}, "Model access changed"),
+    ({"target": "model", "key": "updated", "old_value": None, "new_value": None, "note": "user erased",
+      "children": [{"key": "owner"}, {"key": "disabled"}]}, "Model access changed"),
     ({"target": "model", "key": "input_cost_per_million", "old_value": "1", "new_value": "2", "note": None, "children": []}, "Model updated"),
+    ({"target": "system", "key": "upgrade", "old_value": None, "new_value": None, "note": "upgrade", "children": []}, "Database upgraded"),
+    ({"target": "system", "key": "schema", "old_value": "rev1", "new_value": "rev2", "note": "upgrade", "children": []}, "Database upgraded"),
+    ({"target": "system", "key": "backfill-aggregate", "old_value": None, "new_value": "2026-01", "note": None, "children": []}, "Aggregate backfilled"),
+    ({"target": "system", "key": "check-stats --fix", "old_value": None, "new_value": "1 row repaired", "note": None, "children": []}, "Stats drift repaired"),
+    ({"target": "system", "key": "other", "old_value": None, "new_value": None, "note": None, "children": []}, "System updated"),
     ({"target": "other", "key": "x", "old_value": None, "new_value": None, "note": None, "children": []}, "Other updated"),
 ])
 def test_describe_action_covers_every_event_shape(action, expected):
     assert audit_view._describe_action(action) == expected
+
+
+def test_system_target_resolves_and_filters_by_prefix(app, admin_client):
+    with app.app_context():
+        record_audit(("system", "database"), "schema", "rev1", "rev2", note="upgrade", actor=None)
+        record_audit(("system", "stats"), "check-stats --fix", None, "2 rows repaired", actor=None)
+        db.session.commit()
+    data = _get(admin_client, target="system", id="data")
+    assert len(data["actions"]) == 1
+    assert data["actions"][0]["summary"] == "Database upgraded"
+    assert data["refs"]["system:database"] == {"type": "system", "name": "database", "url": None}

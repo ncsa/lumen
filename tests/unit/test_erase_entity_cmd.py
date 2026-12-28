@@ -557,14 +557,15 @@ def test_erasure_leaves_no_trace_of_the_user_in_the_audit_log(app, world):
     with app.app_context():
         erin = db.session.get(Entity, world["user"])
         other = db.session.get(Entity, world["other"])
-        erin_traces = (erin.name, erin.email, str(erin.uuid))
+        owned_group_uuid = str(db.session.get(Group, world["owned_group"]).uuid)
+        erin_name, erin_email, erin_uuid = erin.name, erin.email, str(erin.uuid)
         before = audit_tree()
         other_token = user_ref(other)
 
     result = _erase(app, world["user"], "--yes")
 
     assert result.exit_code == 0, result.output
-    assert "audit_logs deleted: 8, moved to the ghost: 3, scrubbed: 2" in result.output
+    assert "audit_logs deleted: 9, moved to the ghost: 3, scrubbed: 2" in result.output
     with app.app_context():
         ghost_id = _ghost_id()
         c, d, e, g, h = before[2], before[3], before[4], before[6], before[7]
@@ -576,10 +577,34 @@ def test_erasure_leaves_no_trace_of_the_user_in_the_audit_log(app, world):
             g,
             ((*h[0][:6], f"for {ERASED_USER_TOKEN}"), []),
             ((None, "user", None, "erased", None, None, None), []),
+            ((None, "model", "erin-private", "updated", None, None, "user erased"), [
+                (None, "model", "erin-private", "owner", ERASED_USER_TOKEN, ERASED_USER_TOKEN, None),
+                (None, "model", "erin-private", "disabled", "off", "on", None),
+            ]),
+            ((None, "group", owned_group_uuid, "owner", ERASED_USER_TOKEN, None, "user erased"), []),
         ]
-        assert_audit_free_of(*erin_traces)
+        assert_audit_free_of(erin_email, erin_uuid)
+        # The model itself is named "erin-private" in the fixture; no other column may mention Erin's name.
+        for row in audit_rows():
+            fields = row[3:] if row[1] == "model" and row[2] == "erin-private" else row[2:]
+            assert erin_name.lower() not in " ".join(str(v) for v in fields if v is not None).lower()
         assert_no_childless_parents()
         assert db.session.get(Entity, world["user"]) is None
+
+
+def test_erasure_of_already_disabled_owned_model_records_one_owner_row(app, world):
+    with app.app_context():
+        private = db.session.execute(select(ModelConfig).filter_by(model_name="erin-private")).scalar_one()
+        private.disabled = True
+        db.session.commit()
+
+    result = _erase(app, world["user"], "--yes")
+    assert result.exit_code == 0, result.output
+    with app.app_context():
+        model_actions = [action for action in audit_tree() if action[0][1] == "model" and action[0][2] == "erin-private"]
+        assert model_actions == [
+            ((None, "model", "erin-private", "owner", ERASED_USER_TOKEN, ERASED_USER_TOKEN, "user erased"), []),
+        ]
 
 
 def test_the_user_token_in_a_key_is_scrubbed(app, world):
@@ -594,7 +619,7 @@ def test_the_user_token_in_a_key_is_scrubbed(app, world):
     assert _erase(app, world["user"], "--yes").exit_code == 0
 
     with app.app_context():
-        keys = [row[3] for row in audit_rows() if row[1] == "model"]
+        keys = [row[3] for row in audit_rows() if row[1] == "model" and row[2] == "erase-model"]
         assert keys == [f"owner of {ERASED_USER_TOKEN}"]
         assert_audit_free_of(token)
 
@@ -614,7 +639,7 @@ def test_two_erased_users_leave_indistinguishable_rows(app, world):
     assert _erase(app, second_id, "--yes").exit_code == 0
 
     with app.app_context():
-        rows = [row for row in audit_rows() if row[1] == "model"]
+        rows = [row for row in audit_rows() if row[1] == "model" and row[2] == "erase-model"]
         assert len(rows) == 2 and rows[0] == rows[1]
         assert rows[0][0] == _ghost_id()
         assert rows[0][5] == ERASED_USER_TOKEN
@@ -650,7 +675,14 @@ def test_refuses_to_delete_while_audit_rows_still_reference_the_user(app, world,
     assert "'audit_logs': 1" in result.output
     with app.app_context():
         assert db.session.get(Entity, world["user"]) is not None
-        assert audit_rows() == seeded
+        assert db.session.get(Entity, world["user"]).active is False
+        deactivated = (None, "user", str(world["user_uuid"]), "active", "on", "off", "user erased")
+        assert audit_rows() == [*seeded, deactivated]
+
+    # A second failed run on the already-inactive user does not write a duplicate deactivation row.
+    assert _erase(app, world["user"], "--yes").exit_code == 1
+    with app.app_context():
+        assert audit_rows() == [*seeded, deactivated]
 
 
 def test_model_still_in_config_yaml_gets_a_warning(app, world, monkeypatch):

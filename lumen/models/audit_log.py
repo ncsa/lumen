@@ -7,7 +7,7 @@ from lumen.timeutils import utcnow
 
 from ..extensions import db
 
-AUDIT_TARGETS = ("user", "project", "group", "key", "model", "config")
+AUDIT_TARGETS = ("user", "project", "group", "key", "model", "config", "system")
 
 
 class AuditLog(db.Model):
@@ -27,8 +27,8 @@ class AuditLog(db.Model):
     created_at: Mapped[datetime] = mapped_column(db.DateTime, default=utcnow, nullable=False, comment="UTC timestamp when the change was made; the same for every row of one action")
     actor_entity_id: Mapped[Optional[int]] = mapped_column(db.Integer, db.ForeignKey("entities.id", ondelete="RESTRICT"), comment="Entity that made the change; null when the system made it (startup, config watcher, background jobs, CLI). RESTRICT: erase-entity moves an erased user's rows to the ghost first")
     part_of: Mapped[Optional[int]] = mapped_column(db.Integer, db.ForeignKey("audit_logs.id", ondelete="RESTRICT"), comment="Parent row of the action this row belongs to; null for a parent row or a single-row action. One level only: a parent is never itself a child")
-    target: Mapped[str] = mapped_column(db.String(16), nullable=False, comment="Kind of object the change affected: user, project, group, key, model or config")
-    target_ref: Mapped[Optional[str]] = mapped_column(db.String(128), comment="Public id of the affected object: a uuid, a model_name or a top-level config section; null when there is none. Never a name or email, and not a foreign key")
+    target: Mapped[str] = mapped_column(db.String(16), nullable=False, comment="Kind of object the change affected: user, project, group, key, model, config or system")
+    target_ref: Mapped[Optional[str]] = mapped_column(db.String(128), comment="Public id of the affected object: a uuid, a model_name, a top-level config section or a system component; null when there is none. Never a name or email, and not a foreign key")
     key: Mapped[Optional[str]] = mapped_column(db.String(255), comment="Field that changed (a column or a dotted config path); for a parent row the action (signup, created, deleted, config save, ...)")
     old_value: Mapped[Optional[str]] = mapped_column(db.Text, comment="Value before the change, as short text; null when there was none. Users appear only as [user:<uuid>] tokens; secrets and free text are never stored")
     new_value: Mapped[Optional[str]] = mapped_column(db.Text, comment="Value after the change, as short text; (set), (changed) or (cleared) for secrets and free text; null when there is none")
