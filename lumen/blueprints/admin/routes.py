@@ -1,3 +1,4 @@
+import json
 import os
 from decimal import Decimal, InvalidOperation
 from http import HTTPStatus
@@ -855,8 +856,11 @@ def config_api_post():
     if structure_errors:
         return jsonify({"error": "Invalid config: " + "; ".join(structure_errors)}), HTTPStatus.BAD_REQUEST
     # Written only once the file is: a failed write returns before the commit.
+    # Compared with the config as config_api_get sent it: an unquoted YAML date goes
+    # to the editor, and comes back, as text, which is no change.
+    sent = json.loads(current_app.json.dumps(on_disk))
     with audit_action("config", "config save") as parent:
-        record_config_change(on_disk, data, parent, models=True)
+        record_config_change(sent, data, parent, models=True)
     try:
         write_config_yaml(config_path, data)
     except OSError as e:

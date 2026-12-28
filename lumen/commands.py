@@ -720,7 +720,7 @@ def _reassign_model(from_name, to_name):
     click.echo(f"  model_stats moved: {stats_moved}, merged: {stats_merged}")
     click.echo(f"  request_logs updated: {log_count}")
     if conv_count or log_count or stats_moved or stats_merged:
-        record_audit(db.session.get(ModelConfig, from_id), "reassigned to", new=to_name)
+        record_audit(("model", from_name), "reassigned to", new=to_name)
 
     db.session.commit()
 

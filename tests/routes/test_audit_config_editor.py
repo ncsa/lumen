@@ -78,7 +78,7 @@ def test_a_save_is_one_action_by_the_admin(app, admin_client, admin_user, config
     assert _tree(app) == [(
         (admin, "config", None, "config save", None, None, None),
         [
-            # In the order of the file.
+            # Sorted by key: the config editor's JSON has its keys sorted.
             (admin, "config", "app", "app.name", "Before", "After", None),
             (admin, "model", "m1", "input_cost_per_million", "1", "0.056721", None),
             (admin, "config", "oauth2", "oauth2.client_secret", None, "(changed)", None),
@@ -96,6 +96,18 @@ def test_a_save_with_one_change_is_a_plain_row(app, admin_client, admin_user, co
 
 def test_a_save_that_changes_nothing_writes_nothing(app, admin_client, config_file):
     resp = admin_client.post("/admin/api/config", json=_masked(_config()))
+    assert resp.status_code == HTTPStatus.OK
+    assert _tree(app) == []
+
+
+def test_saving_an_unquoted_date_back_unchanged_writes_nothing(app, admin_client, config_file):
+    """An unquoted end_date loads as a date; the editor gets it, and sends it back, as text."""
+    config_file.write_text(config_file.read_text().replace(
+        "  input_cost_per_million: 1\n", "  input_cost_per_million: 1\n  end_date: 2026-12-31\n"))
+    with admin_client.get("/admin/api/config") as resp:
+        sent = resp.get_json()
+    assert sent["models"][0]["end_date"] != "2026-12-31"  # not a YAML date any more
+    resp = admin_client.post("/admin/api/config", json=sent)
     assert resp.status_code == HTTPStatus.OK
     assert _tree(app) == []
 
