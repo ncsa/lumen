@@ -92,12 +92,22 @@ def _project_changes(app, project_uuid):
     return _changes(app, "project", project_uuid)
 
 
-def _run_together(requests):
-    """Run each zero-argument callable on its own thread; returns their results in order."""
+def _run_together(requests, barrier=None):
+    """Run each zero-argument callable on its own thread; returns their results in order.
+
+    An exception on a thread is re-raised here with its own traceback, after
+    aborting ``barrier`` so the other threads stop waiting for the failed one.
+    """
     results = [None] * len(requests)
+    errors = []
 
     def run(i):
-        results[i] = requests[i]()
+        try:
+            results[i] = requests[i]()
+        except BaseException as exc:  # re-raised on the test's thread below
+            errors.append(exc)
+            if barrier is not None:
+                barrier.abort()
 
     threads = [threading.Thread(target=run, args=(i,)) for i in range(len(requests))]
     for thread in threads:
@@ -105,11 +115,13 @@ def _run_together(requests):
     for thread in threads:
         thread.join(timeout=60)
     assert not any(thread.is_alive() for thread in threads), "a request never finished"
+    if errors:
+        raise errors[0]
     return results
 
 
 def _wait_after_loading_the_project(monkeypatch):
-    """Make both requests load the project before either of them writes."""
+    """Make both requests load the project before either of them writes; returns the barrier."""
     barrier = threading.Barrier(2, timeout=30)
     real_lookup = projects_routes._project_or_404
 
@@ -119,6 +131,7 @@ def _wait_after_loading_the_project(monkeypatch):
         return project
 
     monkeypatch.setattr(projects_routes, "_project_or_404", lookup_then_wait)
+    return barrier
 
 
 def test_two_concurrent_toggles_record_opposite_transitions(pg_app, monkeypatch):
@@ -139,17 +152,8 @@ def test_two_concurrent_toggles_record_opposite_transitions(pg_app, monkeypatch)
 
     monkeypatch.setattr(projects_routes, "_require_project_admin", check_then_wait)
     clients = [_client_as(pg_app, owner_id) for _ in range(2)]
-    responses = [None, None]
-
-    def toggle(i):
-        responses[i] = clients[i].post(f"/projects/{project_uuid}/toggle")
-
-    threads = [threading.Thread(target=toggle, args=(i,)) for i in range(2)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=60)
-    assert not any(thread.is_alive() for thread in threads), "a toggle never finished"
+    responses = _run_together([lambda c=c: c.post(f"/projects/{project_uuid}/toggle") for c in clients],
+                              barrier)
 
     assert sorted(r.status_code for r in responses) == [HTTPStatus.OK, HTTPStatus.OK]
     assert sorted(r.get_json()["active"] for r in responses) == [False, True]
@@ -161,12 +165,12 @@ def test_two_concurrent_toggles_record_opposite_transitions(pg_app, monkeypatch)
 def test_two_concurrent_deactivations_record_one_transition(pg_app, monkeypatch):
     """Both PATCHes read the project as active; only the one that switches it off records it."""
     owner_id, project_id, project_uuid = _owned_project(pg_app)
-    _wait_after_loading_the_project(monkeypatch)
+    barrier = _wait_after_loading_the_project(monkeypatch)
     clients = [_client_as(pg_app, owner_id) for _ in range(2)]
 
     responses = _run_together([
         lambda c=c: c.patch(f"/projects/{project_uuid}", json={"active": False}) for c in clients
-    ])
+    ], barrier)
 
     assert [r.status_code for r in responses] == [HTTPStatus.OK, HTTPStatus.OK]
     assert [r.get_json()["active"] for r in responses] == [False, False]
@@ -177,13 +181,13 @@ def test_two_concurrent_deactivations_record_one_transition(pg_app, monkeypatch)
 
 def test_two_concurrent_renames_to_the_same_name_record_one_change(pg_app, monkeypatch):
     owner_id, project_id, project_uuid = _owned_project(pg_app)
-    _wait_after_loading_the_project(monkeypatch)
+    barrier = _wait_after_loading_the_project(monkeypatch)
     clients = [_client_as(pg_app, owner_id) for _ in range(2)]
     new_name = f"renamed-{uuid.uuid4().hex[:10]}"
 
     responses = _run_together([
         lambda c=c: c.patch(f"/projects/{project_uuid}", json={"name": new_name}) for c in clients
-    ])
+    ], barrier)
 
     assert [r.status_code for r in responses] == [HTTPStatus.OK, HTTPStatus.OK]
     assert _project_changes(pg_app, project_uuid) == [("name", None, "(changed)")]
@@ -222,7 +226,7 @@ def test_two_concurrent_identical_pool_saves_record_one_action(pg_app, monkeypat
 
     responses = _run_together([
         lambda c=c: c.patch(f"/projects/{project_uuid}", json=payload) for c in clients
-    ])
+    ], barrier)
 
     assert [r.status_code for r in responses] == [HTTPStatus.OK, HTTPStatus.OK]
     assert _project_changes(pg_app, project_uuid) == [
@@ -241,10 +245,10 @@ def test_two_concurrent_identical_pool_saves_record_one_action(pg_app, monkeypat
 def test_two_concurrent_deletes_record_one_deletion(pg_app, monkeypatch):
     owner_id, project_id, project_uuid = _owned_project(pg_app)
     admin_id = _admin(pg_app)
-    _wait_after_loading_the_project(monkeypatch)
+    barrier = _wait_after_loading_the_project(monkeypatch)
     clients = [_client_as(pg_app, admin_id, admin=True) for _ in range(2)]
 
-    responses = _run_together([lambda c=c: c.delete(f"/projects/{project_uuid}") for c in clients])
+    responses = _run_together([lambda c=c: c.delete(f"/projects/{project_uuid}") for c in clients], barrier)
 
     assert [r.status_code for r in responses] == [HTTPStatus.NO_CONTENT, HTTPStatus.NO_CONTENT]
     assert _project_changes(pg_app, project_uuid) == [

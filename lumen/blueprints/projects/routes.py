@@ -6,7 +6,7 @@ from flask import Blueprint, abort, g, jsonify, render_template, request, url_fo
 from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import IntegrityError
 
-from lumen.blueprints.admin.routes import apply_coin_pool_edit
+from lumen.blueprints.admin.routes import apply_coin_pool_edit, pool_values, record_pool_change
 from lumen.blueprints.profile.routes import (
     _created_key_response,
     _get_profile_data,
@@ -395,12 +395,6 @@ def update_project(sid):
     edits_pool = "max_coins" in data or "refresh_coins" in data
     if edits_pool and not is_admin(caller):
         return jsonify({"error": "Only administrators can change coin limits"}), HTTPStatus.FORBIDDEN
-    if edits_pool:
-        # The pool edit reads the pool and records what it changes from that read.
-        # Lock the project row first (it exists even when the pool does not yet), so
-        # a concurrent save of the same pool waits for this one to commit and then
-        # reads the pool as this one left it, instead of recording the same change.
-        db.session.execute(select(Entity.id).where(Entity.id == sid).with_for_update())
 
     name = None
     if "name" in data:
@@ -415,6 +409,14 @@ def update_project(sid):
         if duplicate:
             return jsonify({"error": "A project with this name already exists"}), HTTPStatus.CONFLICT
 
+    if edits_pool:
+        # The pool edit reads the pool and records what it changes from that read.
+        # Lock the project row first (it exists even when the pool does not yet), so
+        # a concurrent save of the same pool waits for this one to commit and then
+        # reads the pool as this one left it, instead of recording the same change.
+        # FOR NO KEY UPDATE: the key is untouched, so foreign-key checks on the
+        # project (billing, key creation) are not held off by this lock.
+        db.session.execute(select(Entity.id).where(Entity.id == sid).with_for_update(key_share=True))
     # One save is one action: a single change (pool field or project field) is a
     # plain row, several are one "updated" parent with a child for each.
     with audit_action(project, "updated") as action:
@@ -527,11 +529,17 @@ def delete_project(sid):
         .returning(Entity.owner_entity_id)
     ).scalar_one_or_none()
     if owner_id is not None:
-        # A "deleted" parent with the last values as children.
-        record_changes(project, {
-            "active": (True, None),
-            "owner": (db.session.get(Entity, owner_id), None),
-        }, action="deleted")
+        # A "deleted" parent with the last values as children, the coin pool included
+        # (as delete_group records it).
+        limit = db.session.execute(
+            select(EntityLimit).where(EntityLimit.entity_id == project.id)
+        ).scalar_one_or_none()
+        with audit_action(project, "deleted") as deleted:
+            record_changes(project, {
+                "active": (True, None),
+                "owner": (db.session.get(Entity, owner_id), None),
+            }, parent=deleted)
+            record_pool_change(pool_values(limit), None, project, parent=deleted)
     db.session.commit()
     return "", HTTPStatus.NO_CONTENT
 

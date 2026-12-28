@@ -29,7 +29,8 @@ from lumen.models.entity_manager import EntityManager
 from lumen.models.entity_model_consent import EntityModelConsent
 from lumen.models.model_config import ModelConfig
 from lumen.services import consent as consent_service
-from lumen.services import model_cache
+from lumen.services import key_expiry, model_cache
+from lumen.services.audit import record_consent
 from lumen.services.crypto import hash_api_key
 from lumen.timeutils import utcnow
 from tests.conftest import assert_audit_free_of, assert_no_childless_parents, audit_rows, audit_tree, make_project
@@ -261,6 +262,23 @@ def test_delete_lists_the_last_values_and_a_repeat_writes_nothing(app, admin_cli
     ])]
 
 
+def test_delete_lists_the_coin_pool_among_the_last_values(app, admin_client, admin_user, test_user, project):
+    with app.app_context():
+        db.session.add(EntityLimit(entity_id=project["id"], max_coins=100, refresh_coins=10, starting_coins=100,
+                                   config_managed=False))
+        db.session.commit()
+    resp = admin_client.delete(f"/projects/{project['uuid']}")
+    assert resp.status_code == HTTPStatus.NO_CONTENT
+    row = (admin_user["id"], "project", project["uuid"])
+    assert _actions(app) == [((*row, "deleted", None, None, None), [
+        (*row, "active", "on", None, None),
+        (*row, "owner", f"[user:{test_user['uuid']}]", None, None),
+        (*row, "max_coins", "100", None, None),
+        (*row, "refresh_coins", "10", None, None),
+        (*row, "starting_coins", "100", None, None),
+    ])]
+
+
 def test_project_free_text_never_reaches_the_log(app, admin_client, test_user):
     resp = admin_client.post("/projects", json={"name": f"Contact Test User {SECRET}",
                                                 "owner_email": "testuser@example.com"})
@@ -390,6 +408,22 @@ def test_profile_key_create_revoke_rotate_and_ttl(app, auth_client, test_user):
         ((me, "key", kid, "expires_at", _ts(created), None, None), []),
         ((me, "key", kid, "revoked_at", None, _ts(revoked), None), []),
     ]
+
+
+def test_two_ttl_resets_in_the_same_second_record_one_change(app, auth_client, test_user, monkeypatch):
+    """Expiries are whole seconds, so the second reset finds the expiry it would set and records nothing."""
+    resp = auth_client.post("/profile/keys", json={"name": "x", "key": _raw_key(), "ttl": 0})
+    assert resp.status_code == HTTPStatus.CREATED
+    kid = resp.get_json()["id"]
+    start = utcnow().replace(microsecond=100_000)
+    clock = {"now": start}
+    monkeypatch.setattr(key_expiry, "utcnow", lambda: clock["now"])
+    for clock["now"] in (start, start.replace(microsecond=900_000)):
+        resp = auth_client.post(f"/profile/keys/{kid}/ttl", json={"ttl": 86400})
+        assert resp.status_code == HTTPStatus.OK
+    expiry = _key(app, kid).expires_at
+    assert expiry == start.replace(microsecond=0) + timedelta(days=1)
+    assert _actions(app)[1:] == [((test_user["id"], "key", kid, "expires_at", None, _ts(expiry), None), [])]
 
 
 def test_a_key_that_never_expires_says_never(app, auth_client, test_user):
@@ -670,6 +704,19 @@ def test_a_new_requirement_on_an_old_consent_records_only_the_new_timestamp(app,
 # ---------------------------------------------------------------------------
 # Consent: API
 # ---------------------------------------------------------------------------
+
+def test_consent_with_one_changed_timestamp_is_one_row_even_beside_an_unchanged_one(app, test_user):
+    consented = utcnow().replace(microsecond=0)
+    early = consented + timedelta(seconds=1)
+    with app.app_context():
+        user = db.session.get(Entity, test_user["id"])
+        record_consent(user, "m1", {"consented_at": (consented, consented), "early_access_at": (None, early)},
+                       "web", actor=user)
+        db.session.commit()
+    assert _actions(app) == [
+        ((test_user["id"], "user", test_user["uuid"], "early_access_at", None, _ts(early), "m1, web"), []),
+    ]
+
 
 def _api_key(app, entity_id, creator_id=None):
     token = _raw_key()

@@ -524,7 +524,8 @@ def record_consent(target, model_name, changes, via, actor=None):
     both as children. The note names the model and the path: ``m1, web`` or ``m1, api``.
     Never commits.
     """
-    return record_changes(target, changes, action="consent" if len(changes) > 1 else None,
+    changed = sum(1 for old, new in changes.values() if old != new)
+    return record_changes(target, changes, action="consent" if changed > 1 else None,
                           note=f"{model_name}, {via}", actor=actor)
 
 

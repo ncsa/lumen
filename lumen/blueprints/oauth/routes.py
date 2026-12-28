@@ -658,11 +658,13 @@ def _token_code():
         # RFC 6749 §4.1.2: a redeemed authorization code presented twice means
         # the code leaked; revoke the key minted from it. Keys are soft deleted
         # so their usage history is kept.
+        # Guarded on revoked_at, so a key revoked concurrently keeps its revoker and time.
         if req.api_key_id is not None:
-            key = db.session.get(APIKey, req.api_key_id)
-            if key is not None and key.revoked_at is None:
-                key.revoked_at = now
-                db.session.commit()
+            db.session.execute(
+                update(APIKey).where(APIKey.id == req.api_key_id, APIKey.revoked_at.is_(None))
+                .values(revoked_at=now)
+            )
+            db.session.commit()
         return _oauth_error("invalid_grant", "authorization code replay detected; key revoked")
     if req.status != "approved":
         return _oauth_error("invalid_grant")
@@ -727,7 +729,7 @@ def _mint(req: AuthRequest, polled_at=None):
     # the old value, so the key's audit rows chain. The lock holds a later edit off
     # until this commit.
     old_expires_at = db.session.scalar(
-        select(APIKey.expires_at).where(APIKey.id == target.id).with_for_update()
+        select(APIKey.expires_at).where(APIKey.id == target.id).with_for_update(key_share=True)
     ) if target is not None else None
     if target is not None and set_key_secret(target.id, key, expires_at=expires_at, **provenance):
         req.api_key_id = target.id

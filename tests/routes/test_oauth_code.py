@@ -7,10 +7,11 @@ from http import HTTPStatus
 from urllib.parse import parse_qs, parse_qsl, quote, urlsplit
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from lumen.extensions import db
 from lumen.models.api_key import APIKey
+from lumen.models.audit_log import AuditLog
 from lumen.models.auth_request import AuthRequest
 from lumen.models.entity import Entity
 from lumen.timeutils import utcnow
@@ -211,6 +212,21 @@ def test_replay_revokes_minted_key(client, auth_client, app):
         assert abs(utcnow() - key.revoked_at) < timedelta(minutes=1)
         # A system revocation: no user revoked the key.
         assert key.revoked_by_entity_id is None
+
+
+def test_replay_keeps_an_earlier_revocation_and_writes_no_audit_row(client, auth_client, app, test_user):
+    code, verifier = _approve_code_flow(app, auth_client)
+    assert _redeem(client, code, verifier).status_code == HTTPStatus.OK
+    revoked_at = utcnow().replace(microsecond=0) - timedelta(minutes=5)
+    with app.app_context():
+        db.session.execute(update(APIKey).values(revoked_at=revoked_at, revoked_by_entity_id=test_user["id"]))
+        db.session.commit()
+    assert _redeem(client, code, verifier).get_json()["error"] == "invalid_grant"
+    with app.app_context():
+        [key] = db.session.execute(select(APIKey)).scalars().all()
+        assert (key.revoked_at, key.revoked_by_entity_id) == (revoked_at, test_user["id"])
+        # The replay revocation is a security cleanup, not a config change: never audited.
+        assert db.session.execute(select(AuditLog).where(AuditLog.key == "revoked_at")).first() is None
 
 
 def test_overwrite_refreshes_key_then_replay_revokes_it(client, auth_client, app, test_user):
