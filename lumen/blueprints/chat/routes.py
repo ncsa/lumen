@@ -561,10 +561,14 @@ def delete_conversation(cid):
     if not conv:
         return jsonify({"error": "Not found"}), HTTPStatus.NOT_FOUND
 
+    # Messages first, then the conversation: the same lock order as the purge in
+    # profile/routes.py and erasure, so a delete racing a clear-all cannot deadlock.
     # Deleted by id in SQL so that, of two concurrent deletes, only the one whose
     # DELETE removed the row records it; the other answers as if it never existed.
+    db.session.execute(delete(Message).where(Message.conversation_id == conv.id))
     if not db.session.execute(delete(Conversation).where(Conversation.id == conv.id)).rowcount:
+        db.session.rollback()
         return jsonify({"error": "Not found"}), HTTPStatus.NOT_FOUND
-    record_audit(g.entity, "conversation", "(deleted)", None)
+    record_audit(g.entity, "conversation", None, "(deleted)")
     db.session.commit()
     return jsonify({"ok": True})

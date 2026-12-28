@@ -6,6 +6,7 @@ A no-op and a rejected request write nothing.
 """
 import uuid
 from http import HTTPStatus
+from urllib.parse import urlsplit
 
 import pytest
 from sqlalchemy import func, select
@@ -55,6 +56,12 @@ def _conversations(app, entity_id, n=1):
         return uuids
 
 
+def _assert_sent_to_login(resp):
+    """A logged-out request is redirected to the landing page before it touches anything."""
+    assert resp.status_code == HTTPStatus.FOUND
+    assert urlsplit(resp.headers["Location"]).path == "/"
+
+
 def _count(app, entity_id):
     with app.app_context():
         return db.session.execute(
@@ -83,7 +90,7 @@ def _row(user, key, old=None, new=None, note=None):
     return (user["id"], "user", user["uuid"], key, old, new, note)
 
 
-DELETED = ("conversation", "(deleted)")
+DELETED = ("conversation", None, "(deleted)")
 
 
 # ---------------------------------------------------------------------------
@@ -95,6 +102,9 @@ def test_delete_writes_one_row_without_the_title_or_text(app, auth_client, test_
     resp = auth_client.delete(f"/chat/conversations/{cid}")
     assert resp.status_code == HTTPStatus.OK
     assert _count(app, test_user["id"]) == 1
+    with app.app_context():
+        # Its messages go too, also on SQLite, where no foreign key cascades them.
+        assert db.session.execute(select(func.count()).select_from(Message)).scalar_one() == 1
     assert _rows(app) == [_row(test_user, *DELETED)]
 
 
@@ -107,7 +117,7 @@ def test_rejected_deletes_write_nothing(app, client, auth_client, test_user, sec
     with client.session_transaction() as sess:
         sess.clear()
     resp = client.delete(f"/chat/conversations/{theirs}")
-    assert resp.status_code != HTTPStatus.OK
+    _assert_sent_to_login(resp)
     assert _count(app, second_user["id"]) == 1
     assert _rows(app) == []
 
@@ -145,7 +155,7 @@ def test_clear_all_with_nothing_to_delete_writes_nothing(app, auth_client):
 def test_clear_all_when_logged_out_writes_nothing(app, client, test_user):
     _conversations(app, test_user["id"], 2)
     resp = client.delete("/profile/conversations")
-    assert resp.status_code != HTTPStatus.OK
+    _assert_sent_to_login(resp)
     assert _count(app, test_user["id"]) == 2
     assert _rows(app) == []
 
@@ -198,7 +208,7 @@ def test_rejected_toggles_write_nothing(app, auth_client, test_user, payload):
 def test_toggle_when_logged_out_writes_nothing(app, client, test_user):
     _conversations(app, test_user["id"], 2)
     resp = _set_store(client, False)
-    assert resp.status_code != HTTPStatus.OK
+    _assert_sent_to_login(resp)
     assert _count(app, test_user["id"]) == 2
     assert _rows(app) == []
 
@@ -236,6 +246,7 @@ def test_a_repeat_disable_that_purges_a_late_saved_chat_records_the_purge(
         assert b'"chunk"' in first
         # The stream is paused after its first chunk while storing is turned off.
         resp = _set_store(auth_client, False)
+        assert resp.status_code == HTTPStatus.OK
         assert resp.get_json() == {"store_conversations": False, "deleted": 0}
         rest = b"".join(body)
         assert b'"conversation_id"' in rest
@@ -245,6 +256,7 @@ def test_a_repeat_disable_that_purges_a_late_saved_chat_records_the_purge(
 
     resp = _set_store(auth_client, False)
 
+    assert resp.status_code == HTTPStatus.OK
     assert resp.get_json() == {"store_conversations": False, "deleted": 1}
     assert _count(app, test_user["id"]) == 0
     assert _rows(app) == [
