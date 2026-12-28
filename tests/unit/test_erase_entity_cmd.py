@@ -582,6 +582,23 @@ def test_erasure_leaves_no_trace_of_the_user_in_the_audit_log(app, world):
         assert db.session.get(Entity, world["user"]) is None
 
 
+def test_the_user_token_in_a_key_is_scrubbed(app, world):
+    """A key that names the user (a membership row keyed by them) keeps its row, with the token replaced."""
+    with app.app_context():
+        erin = db.session.get(Entity, world["user"])
+        other = db.session.get(Entity, world["other"])
+        record_audit(("model", "erase-model"), f"owner of {user_ref(erin)}", None, 1, actor=other, created_at=CREATED)
+        db.session.commit()
+        token = user_ref(erin)
+
+    assert _erase(app, world["user"], "--yes").exit_code == 0
+
+    with app.app_context():
+        keys = [row[3] for row in audit_rows() if row[1] == "model"]
+        assert keys == [f"owner of {ERASED_USER_TOKEN}"]
+        assert_audit_free_of(token)
+
+
 def test_two_erased_users_leave_indistinguishable_rows(app, world):
     """Both users' rows end up with the same ghost actor and the same token."""
     with app.app_context():
@@ -604,7 +621,7 @@ def test_two_erased_users_leave_indistinguishable_rows(app, world):
         assert [row[3] for row in audit_rows()].count("erased") == 2
 
 
-@pytest.mark.parametrize("planted", ["actor", "target", "old_value", "new_value", "note"])
+@pytest.mark.parametrize("planted", ["actor", "target", "key", "old_value", "new_value", "note"])
 def test_refuses_to_delete_while_audit_rows_still_reference_the_user(app, world, monkeypatch, planted):
     """A row the scrub missed (as actor, as id or in a value) stops the erase and rolls it all back."""
     from lumen import commands
@@ -615,6 +632,7 @@ def test_refuses_to_delete_while_audit_rows_still_reference_the_user(app, world,
         counts = real(user, ghost_id, key_refs)
         fields = {"actor": {"actor_entity_id": user.id},
                   "target": {"target": "key", "target_ref": key_refs[0]},
+                  "key": {"key": f"{user_ref(user)} again"},
                   "old_value": {"old_value": f"{user_ref(user)} again"},
                   "new_value": {"new_value": f"{user_ref(user)} again"},
                   "note": {"note": f"{user_ref(user)} again"}}[planted]

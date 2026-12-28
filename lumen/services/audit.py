@@ -54,6 +54,9 @@ SECRET_PATHS = frozenset({
 })
 # Field names that are secret wherever they appear (an endpoint's api_key, for one).
 SECRET_NAMES = frozenset({"api_key", "client_secret"})
+# config.yaml field names holding free text an admin types (a model's description or notice, an
+# announcement): a name, an email or a secret could be in it, so it shows only as "(changed)".
+FREE_TEXT_NAMES = frozenset({"description", "notice", "ack_message", "announcement", "graylist_default_notice"})
 # config.yaml paths whose values name users by email: their changes show only as "(changed)",
 # so no row holds an address that erasure could not scrub.
 IDENTITY_PATHS = frozenset({"admins", "app.dev_user", "app.email_themes"})
@@ -84,8 +87,8 @@ _UNSET = _Literal("")
 
 
 def user_ref(entity):
-    """The token that names a user in an audit value: ``[user:<uuid>]``."""
-    return f"[user:{entity.uuid}]"
+    """The token that names a user in an audit value: ``[user:<uuid>]``, or ``[user:erased]`` for the ghost."""
+    return ERASED_USER_TOKEN if entity.entity_type == "ghost" else f"[user:{entity.uuid}]"
 
 
 def project_ref(project):
@@ -106,7 +109,7 @@ def _target(target):
     holding an email address (a model named after someone) or a URL with credentials is dropped.
     """
     kind, ref = _kind_and_ref(target)
-    return kind, None if ref is None or _email_spans(ref) or has_url_secret(ref) else ref[:128]
+    return kind, None if not ref or _email_spans(ref) or has_url_secret(ref) else ref[:128]
 
 
 def _kind_and_ref(target):
@@ -174,11 +177,15 @@ def _urls(text):
         start, floor = sep, spans[-1][1] if spans else 0
         while start > floor and (text[start - 1].isalnum() or text[start - 1] in "+.-"):
             start -= 1
+        while start < sep and not text[start].isalpha():  # a scheme starts with a letter: -https:// is https://
+            start += 1
+        if start == sep:  # no scheme: look for the next ://, which may still be in this run
+            sep = text.find("://", sep + 3)
+            continue
         end = sep + 3
         while end < len(text) and not text[end].isspace():
             end += 1
-        if start < sep and text[start].isalpha():
-            spans.append((start, end))
+        spans.append((start, end))
         sep = text.find("://", end)
     return spans
 
@@ -195,15 +202,21 @@ def _url_parts(url):
     return f"{scheme}://{head.rpartition('@')[2]}", "@" in head or cut != len(rest)
 
 
-def _endpoint_label(url):
-    """An endpoint ``url`` as ``scheme://host[:port]/path``, or None when it does not parse cleanly."""
+def endpoint_label(url):
+    """An endpoint ``url`` as ``scheme://host[:port]/path``, or None when it does not parse cleanly.
+
+    Whitespace anywhere makes it unparsable: urlsplit drops tabs and newlines, and the
+    URL scan stops at whitespace, so either could otherwise miss a query behind one.
+    """
+    if any(c.isspace() for c in url):
+        return None
     try:
         parts = urlsplit(url)
         parts.port  # raises ValueError for a port that is not a number in range
     except ValueError:
         return None
     label = f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}{parts.path}"
-    if not parts.scheme or not parts.hostname or has_url_secret(label) or any(c.isspace() for c in label):
+    if not parts.scheme or not parts.hostname or has_url_secret(label):
         return None
     return label
 
@@ -238,6 +251,10 @@ def _is_secret(field):
     return field.rsplit(".", 1)[-1] in SECRET_NAMES or _under(field, SECRET_PATHS)
 
 
+def _is_free_text(field):
+    return field.rsplit(".", 1)[-1] in FREE_TEXT_NAMES
+
+
 def _render(value):
     """One value as short text, or None (blank).
 
@@ -257,7 +274,7 @@ def _render(value):
     if isinstance(value, date):
         return value.isoformat()
     if isinstance(value, Entity):
-        return project_ref(value) if value.entity_type == "project" else user_ref(value)
+        return project_ref(value) if value.entity_type == "project" else user_ref(value)  # the ghost: [user:erased]
     if isinstance(value, Group):
         return group_ref(value)
     if isinstance(value, Mapping):
@@ -268,17 +285,22 @@ def _render(value):
     return str(value) or None
 
 
+_TOKEN_PREFIXES = ("[user:", "[project:", "[group:")
+
+
 def _bounded(text):
     """``text`` cut to MAX_VALUE_LENGTH characters with …, never through a ``[kind:uuid]`` token.
 
     A token cut in half could no longer be found and scrubbed by erasure, so the cut
-    moves back to the start of a token it would split.
+    moves back to the start of a token it would split; any other ``[`` (an endpoint
+    key's) is cut through.
     """
     if len(text) <= MAX_VALUE_LENGTH:
         return text
     cut = text[:MAX_VALUE_LENGTH - 1]
     open_at = cut.rfind("[")
-    if open_at > cut.rfind("]"):
+    tail = cut[open_at:]
+    if open_at > cut.rfind("]") and any(p.startswith(tail) or tail.startswith(p) for p in _TOKEN_PREFIXES):
         cut = cut[:open_at]
     return cut + "…"
 
@@ -294,20 +316,23 @@ def _blank(value):
 
 
 def _masked(old, new):
-    """``(None, "(set)" / "(cleared)" / "(changed)")`` for a value that is never shown."""
+    """``(None, "(set)" / "(cleared)" / "(changed)")`` for a value that is never shown; ``(None, None)`` if both are blank."""
+    if _blank(old) and _blank(new):
+        return None, None
     if _blank(old):
         return None, "(set)"
     return None, "(cleared)" if _blank(new) else "(changed)"
 
 
 def _is_url_key(key):
-    """Whether ``key`` names a URL setting: its last dotted part ends in ``url`` (``url``, ``app.github_url``)."""
-    return isinstance(key, str) and key.rsplit(".", 1)[-1].lower().endswith("url")
+    """Whether ``key`` names a URL setting: its last dotted part ends in ``url`` (``url``, ``app.github_url``) or is ``endpoint``."""
+    name = key.rsplit(".", 1)[-1].lower() if isinstance(key, str) else ""
+    return name.endswith("url") or name == "endpoint"
 
 
 def _unparsed_url(value):
     """Whether ``value`` is a URL setting that does not parse cleanly (no scheme, a space in it, …)."""
-    return isinstance(value, str) and value != "" and _endpoint_label(value) is None
+    return isinstance(value, str) and value != "" and endpoint_label(value) is None
 
 
 def _over_stripped(url):
@@ -333,8 +358,8 @@ def _values(key, old, new):
                        new.value if isinstance(new, _Hidden) else new)
     if _is_url_key(key) and (_unparsed_url(old) or _unparsed_url(new)):
         old_cut, new_cut = (_over_stripped(v) if _unparsed_url(v) else v for v in (old, new))
-        if old_cut == new_cut or (old_cut is None and old is not None) or (new_cut is None and new is not None):
-            # The change is all in the part cut off, or user info could not be told apart.
+        if old_cut == new_cut or any(not cut and not _blank(v) for cut, v in ((old_cut, old), (new_cut, new))):
+            # The change is all in the part cut off, or nothing of a URL is left to show.
             return _masked(old, new)
         return _text(old_cut), _text(new_cut)
     old_text, new_text = _render(old), _render(new)
@@ -342,6 +367,19 @@ def _values(key, old, new):
         # A URL carrying a credential in its user info or query is shown only as changed.
         return _masked(old_text, new_text)
     return _text(old), _text(new)
+
+
+def _unchanged(old, new):
+    """Whether ``old`` → ``new`` is no change: equal, both blank (None, empty, unset) or both NaN.
+
+    ``True == 1`` in Python, so a bool against a number is a change all the same.
+    """
+    old, new = (v.value if isinstance(v, _Hidden) else v for v in (old, new))
+    if _blank(old) and _blank(new):
+        return True
+    if isinstance(old, float) and isinstance(new, float) and old != old and new != new:
+        return True
+    return isinstance(old, bool) == isinstance(new, bool) and old == new
 
 
 def text_change(old, new):
@@ -445,7 +483,7 @@ def record_changes(target, changes, action=None, note=None, actor=None, parent=N
     """
     _check_parent(parent)
     pairs = changes.items() if isinstance(changes, Mapping) else changes
-    changed = [(key, pair) for key, pair in pairs if pair[0] != pair[1]]
+    changed = [(key, pair) for key, pair in pairs if not _unchanged(*pair)]
     if not changed:
         return []
     if parent is None and action is None and len(changed) == 1:
@@ -509,7 +547,7 @@ def _list_key(items):
         keys = [item.get(field) if isinstance(item, Mapping) else None for item in items]
         if not all(isinstance(k, str) for k in keys):
             continue
-        keys = [_endpoint_label(k) if field == "url" else strip_url_secrets(k) for k in keys]
+        keys = [endpoint_label(k) if field == "url" else strip_url_secrets(k) for k in keys]
         if None not in keys and not any(_names_someone(k) for k in keys) and len(set(keys)) == len(keys):
             return keys
     return [str(i) for i in range(len(items))]
@@ -517,7 +555,7 @@ def _list_key(items):
 
 def _flatten(value, path, out):
     """``{dotted path: leaf}`` of a config.yaml value; see config_changes."""
-    if path and (_is_secret(path) or _is_identity(path)):
+    if path and (_is_secret(path) or _is_identity(path) or _is_free_text(path)):
         # Opaque: its keys and values are never looked at, however it is shaped.
         out[path] = _Hidden(value)
     elif isinstance(value, Mapping) and value:
@@ -562,7 +600,7 @@ def config_changes(old, new):
     paths = list(after) + [p for p in before if p not in after]
     changes = {p: (before.get(p, _UNSET), after.get(p, _UNSET)) for p in paths}
     return {p: pair for p, pair in changes.items()
-            if pair[0] != pair[1] and not _placeholder_for(p, pair, before, after)}
+            if not _unchanged(*pair) and not _placeholder_for(p, pair, before, after)}
 
 
 _PLACEHOLDERS = (_Literal("[]"), _Literal("{}"), _Literal("null"))
@@ -612,7 +650,9 @@ def record_config_change(old, new, parent, models=True):
         if section == "models" and not models:
             continue
         if path.startswith("models["):
-            name, _, field = path[len("models["):].partition("]")
+            names = [n for n in before | after if path.startswith(f"models[{n}]")]
+            name = max(names, key=len) if names else path[len("models["):].partition("]")[0]
+            field = path[len(f"models[{name}]"):]
             if (name in after) != (name in before):
                 if name in seen:
                     continue

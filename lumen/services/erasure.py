@@ -171,7 +171,7 @@ def erase_audit_trail(user, ghost_id, key_refs):
     4. Move the remaining rows the user made (on someone else's project, group, model
        or config) to the ghost, so that object's history survives with "Erased user" as
        actor. The ghost is shared, so its rows cannot be grouped back to one person.
-    5. Replace the user's token in old_value, new_value and note with
+    5. Replace the user's token in key, old_value, new_value and note with
        ERASED_USER_TOKEN, the same for every erased user.
     6. Append one row ``user / erased``, with no actor and no id.
 
@@ -202,7 +202,7 @@ def erase_audit_trail(user, ghost_id, key_refs):
         update(AuditLog).where(AuditLog.actor_entity_id == user.id).values(actor_entity_id=ghost_id)
         .execution_options(synchronize_session=False)).rowcount
     token = user_ref(user)
-    columns = (AuditLog.old_value, AuditLog.new_value, AuditLog.note)
+    columns = (AuditLog.key, AuditLog.old_value, AuditLog.new_value, AuditLog.note)
     scrubbed = db.session.execute(
         update(AuditLog).where(or_(*(c.contains(token, autoescape=True) for c in columns)))
         .values({c: func.replace(c, token, ERASED_USER_TOKEN) for c in columns})
@@ -213,12 +213,12 @@ def erase_audit_trail(user, ghost_id, key_refs):
 
 
 def audit_leftovers(user_id, user_uuid, key_refs):
-    """Audit rows that still point at the erased user: as actor, as id, or in a value or note.
+    """Audit rows that still point at the erased user: as actor, as id, or in a key, value or note.
 
     ``key_refs`` are the uuids of the user's own keys, collected before erasure.
     """
     refs = [str(user_uuid), *key_refs]
-    columns = (AuditLog.old_value, AuditLog.new_value, AuditLog.note)
+    columns = (AuditLog.key, AuditLog.old_value, AuditLog.new_value, AuditLog.note)
     return db.session.scalar(select(func.count()).select_from(AuditLog).where(
         (AuditLog.actor_entity_id == user_id)
         | AuditLog.target_ref.in_(refs)

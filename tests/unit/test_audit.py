@@ -28,6 +28,7 @@ from lumen.services.audit import (
     SECRET_PATHS,
     audit_action,
     config_changes,
+    endpoint_label,
     group_ref,
     has_url_secret,
     project_ref,
@@ -394,7 +395,10 @@ def test_a_url_with_credentials_never_reaches_a_row(app, url, clean):
         record_audit(("model", url), f"endpoints[{url}].weight", 1, 2, note=f"via {url}")
         db.session.commit()
         rows = audit_rows()
-        assert [r[4:6] for r in rows[:2]] == [(None, "(set)"), (None, "(changed)")]
+        if endpoint_label(url) is None:  # "endpoint" is a URL setting: an unparsable one is cut short
+            assert [r[4:6] for r in rows[:2]] == [(None, "example.com/v1"), ("example.com/v1", "example.com/v1x")]
+        else:
+            assert [r[4:6] for r in rows[:2]] == [(None, "(set)"), (None, "(changed)")]
         # A query or fragment runs to the next whitespace, so what follows it in the key goes too.
         assert rows[2][2] is None and rows[2][3].startswith(f"endpoints[{clean}")
         assert rows[2][4:] == ("1", "2", f"via {clean}")
@@ -512,6 +516,33 @@ def test_a_secret_url_setting_stays_masked(app, path):
     with app.app_context():
         assert [r[3:6] for r in audit_rows() if r[3] == path] == [(path, None, "(changed)")]
         assert_audit_free_of(URL_SECRET, "example.com")
+
+
+@pytest.mark.parametrize("url", [
+    f"https://example.com/v1\n?api_key={URL_SECRET}",
+    f"https://example.com/v1\t?api_key={URL_SECRET}",
+    f"http://user:{URL_SECRET} @example.com/v1",
+])
+def test_an_endpoint_url_with_whitespace_is_cut_short(app, url):
+    """urlsplit drops tabs and newlines and the scan stops at whitespace: such a URL never parses."""
+    assert endpoint_label(url) is None
+    plain = {"models": [_model("m1", url="https://example.com/v1")]}
+    secret = {"models": [_model("m1", url=url)]}
+    _config_rows(app, plain, secret)
+    _config_rows(app, secret, plain)
+    with app.app_context():
+        assert [r for r in audit_rows() if r[3] == "endpoints[0].url"]
+        assert_audit_free_of(URL_SECRET)
+
+
+@pytest.mark.parametrize("text, clean", [
+    (f"-https://host/v1?api_key={URL_SECRET}", "-https://host/v1"),
+    (f"1.https://host/v1?token={URL_SECRET}", "1.https://host/v1"),
+    (f"://foo,https://host/v1?api_key={URL_SECRET}", "://foo,https://host/v1"),
+])
+def test_a_url_after_digits_or_a_bare_separator_is_still_found(text, clean):
+    assert has_url_secret(text)
+    assert strip_url_secrets(text) == clean
 
 
 def test_the_url_scan_is_linear():
@@ -866,3 +897,86 @@ def test_no_childless_parents_helper_catches_malformed_actions(app, rows, messag
         db.session.commit()
         with pytest.raises(AssertionError, match=message):
             assert_no_childless_parents()
+
+
+@pytest.mark.parametrize("old, new", [(UNSET, ""), ("", UNSET), (None, ""), ("", None)])
+def test_blank_to_blank_is_no_change(app, old, new):
+    """An endpoint added with ``api_key: ""``, or ``oauth2.client_secret: ""`` removed, records nothing."""
+    with app.app_context():
+        assert record_changes(("config", "oauth2"), {"oauth2.client_secret": (old, new)}) == []
+        assert record_changes(("config", "app"), {"app.name": (old, new)}) == []
+    _, tree = _config_rows(app, {"models": [_model("m1")]},
+                           {"models": [{**_model("m1"), "endpoints": [{"url": "http://a/v1", "api_key": ""}]}]})
+    assert [p[3] for p, _ in tree] == ["endpoints[http://a/v1].api_key"]
+
+
+def test_a_bool_against_a_number_or_nan_against_nan(app):
+    """True == 1 in Python, yet on → 1 is a change; an unchanged .nan is none."""
+    assert config_changes({"x": True}, {"x": 1}) == {"x": (True, 1)}
+    assert config_changes({"x": 0}, {"x": False}) == {"x": (0, False)}
+    assert config_changes({"x": float("nan")}, {"x": float("nan")}) == {}
+    with app.app_context():
+        assert len(record_changes(("config", "app"), {"app.x": (True, 1)})) == 1
+
+
+def test_a_model_name_with_a_bracket_is_one_model(app):
+    old = {"models": [_model("m]1", input_cost=1)]}
+    new = {"models": [_model("m]1", input_cost=2)]}
+    _, tree = _config_rows(app, old, new)
+    assert [p[1:4] for p, _ in tree] == [("model", "m]1", "input_cost_per_million")]
+
+
+def test_an_unparsed_url_with_nothing_left_is_masked(app):
+    with app.app_context():
+        record_changes(("model", "m1"), {"url": (None, f"//u:{URL_SECRET}@")})
+        record_changes(("model", "m1"), {"url": (f"//u:{URL_SECRET}@", None)})
+        db.session.commit()
+        assert [r[4:6] for r in audit_rows()] == [(None, "(set)"), (None, "(cleared)")]
+        assert_audit_free_of(URL_SECRET)
+
+
+def test_an_empty_config_section_has_no_id(app):
+    with app.app_context():
+        record_audit(("config", ""), "x", 1, 2)
+        db.session.commit()
+        assert audit_rows()[0][2] is None
+
+
+def test_a_long_endpoint_key_is_cut_at_the_limit_not_at_its_bracket(app):
+    key = "endpoints[https://example.com/" + "p" * 300 + "].api_key"
+    with app.app_context():
+        record_audit(("model", "m1"), key, 1, 2)
+        db.session.commit()
+        stored = audit_rows()[0][3]
+    assert stored.startswith("endpoints[https://example.com/ppp") and stored.endswith("…")
+    assert len(stored) == MAX_VALUE_LENGTH
+
+
+@pytest.mark.parametrize("path", ["models[m1].description", "models[m1].notice", "models[m1].ack_message",
+                                  "app.announcement", "app.graylist_default_notice", "defaults.models.ack_message"])
+def test_free_text_config_fields_are_masked(app, path):
+    """Typed text could hold a name, an email or a secret: config saves and reloads show it only as changed."""
+    def config(text):
+        if path.startswith("models["):
+            return {"models": [{**_model("m1"), path.rsplit(".", 1)[1]: text}]}
+        out = text
+        for part in reversed(path.split(".")):
+            out = {part: out}
+        return out
+    _, tree = _config_rows(app, config("Ask Jane Roe first"), config("Ask jroe@example.com"))
+    assert [(p[4], p[5]) for p, _ in tree] == [(None, "(changed)")]
+    with app.app_context():
+        assert_audit_free_of("Jane Roe", "jroe")
+
+
+def test_the_ghost_is_rendered_as_the_erased_token(app):
+    """A model the ghost owns, reassigned: the shared ghost's uuid is never written."""
+    with app.app_context():
+        ghost = Entity(entity_type="ghost", email=None, name="Erased user", initials="", active=False)
+        db.session.add(ghost)
+        db.session.commit()
+        assert user_ref(ghost) == ERASED_USER_TOKEN
+        record_audit(("model", "m1"), "owner", ghost, None)
+        db.session.commit()
+        assert audit_rows()[0][4] == ERASED_USER_TOKEN
+        assert_audit_free_of(str(ghost.uuid))
