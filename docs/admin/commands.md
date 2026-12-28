@@ -294,8 +294,9 @@ fails before writing anything.
 flask init-db
 ```
 
-You rarely need it: the app syncs the models on every start, and the config watcher syncs them
-whenever `config.yaml` changes (see [Hot Reload](config.md#hot-reload)). Use it to push a model
+You rarely need it: the app syncs the models every time it starts to serve, and the config watcher
+syncs them whenever `config.yaml` changes (see [Hot Reload](config.md#hot-reload)). Other `flask`
+commands load the app without syncing. Use it to push a model
 change to the database without waiting for the watcher or restarting. It does not update in-memory
 settings like `APP_NAME` or `CHAT_CONVERSATION_REMOVE_MODE`; those only update when the watcher
 picks up the change or the app restarts.

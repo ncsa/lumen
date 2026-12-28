@@ -22,6 +22,7 @@ from flask.cli import with_appcontext
 from flask_migrate import upgrade as migrate_upgrade
 from sqlalchemy import create_engine, delete, func, select, text, update
 from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.orm import selectinload
 from sqlalchemy.pool import NullPool
 
 from lumen.models.api_key import APIKey
@@ -32,6 +33,7 @@ from lumen.models.model_config import ModelConfig, is_embedding_model
 from lumen.models.model_endpoint import ModelEndpoint
 from lumen.models.model_stat import ModelStat
 from lumen.models.request_log import RequestLog
+from lumen.services.audit import _list_key, audit_action, record_audit, record_changes, text_change
 from lumen.services.erasure import (
     _erase_dependents,
     _ghost_keys,
@@ -248,8 +250,10 @@ def _apply_model_access(config, model_def):
 
 
 def _reconcile_endpoints(config, model_def):
+    """Make config's active endpoints those of model_def; returns them in model_def's order."""
     # Keep every row, including duplicate URLs. Prefer a currently active row
     # before reusing a retired one, preserving IDs and historical references.
+    in_order = []
     existing_by_url = {}
     for ep in sorted(config.endpoints, key=lambda ep: (not ep.active, ep.id)):
         existing_by_url.setdefault(ep.url, []).append(ep)
@@ -257,14 +261,16 @@ def _reconcile_endpoints(config, model_def):
     for ep_def in model_def.get("endpoints", []):
         candidates = existing_by_url.get(ep_def["url"], [])
         if not candidates:
-            db.session.add(ModelEndpoint(
+            new_ep = ModelEndpoint(
                 model_config_id=config.id,
                 url=ep_def["url"],
                 api_key=ep_def["api_key"],
                 model_name=ep_def.get("model") or None,
                 active=True,
                 healthy=False,
-            ))
+            )
+            db.session.add(new_ep)
+            in_order.append(new_ep)
         else:
             existing_ep = candidates.pop(0)
             if not existing_ep.active:
@@ -272,11 +278,13 @@ def _reconcile_endpoints(config, model_def):
             existing_ep.active = True
             existing_ep.api_key = ep_def["api_key"]
             existing_ep.model_name = ep_def.get("model") or None
+            in_order.append(existing_ep)
 
     for remaining in existing_by_url.values():
         for ep in remaining:
             ep.active = False
             ep.healthy = False  # retired rows are never probed again; drop stale health
+    return in_order
 
 
 def _deactivate_removed_models(yaml_model_names):
@@ -387,9 +395,129 @@ def _reconcile_aliases(config, model_def):
             row.model_config_id = config.id
 
 
-def sync_models_from_yaml(yaml_data):
-    """Upsert ModelConfig and ModelEndpoint rows from yaml_data. Must run inside an app context."""
+#: What started a model sync; the note of its audit rows.
+SYNC_SOURCES = ("startup", "reload", "init-db")
+
+#: PostgreSQL advisory lock key held by a model sync until its transaction ends, so
+#: replicas starting or reloading at once sync one after another, and each later one
+#: finds the models already changed and records nothing. Any fixed bigint no other
+#: code in the database uses (see STATS_WALK_LOCK_KEY).
+MODEL_SYNC_LOCK_KEY = 7_172_093_405_174
+
+# The model_configs columns a sync sets, named as in config.yaml, and the free-text
+# ones among them, which are audited only as (set) / (changed) / (cleared) (see text_change).
+_SYNCED_FIELDS = (
+    "input_cost_per_million", "cached_input_cost_per_million", "cache_write_cost_per_million",
+    "output_cost_per_million", "audio_cost_per_hour", "needs_ack", "early_access", "disabled",
+    "end_date", "url", "supports_function_calling", "input_modalities", "output_modalities",
+    "context_window", "max_output_tokens", "supports_reasoning", "knowledge_cutoff",
+)
+_SYNCED_TEXT = ("description", "notice", "ack_message")
+
+
+def _plain(value):
+    """A Numeric column's Decimal as plain text without trailing zeros ("2", not "2.000000")."""
+    return format(value.normalize(), "f") if isinstance(value, Decimal) else value
+
+
+def _model_snapshot(config, order=None):
+    """What a sync can change on a model, as loaded from the database, for _model_changes.
+
+    Its active endpoints are ``[(url, api_key, model)]`` in the order of ``order``
+    (endpoint ids in config.yaml order, as the sync wrote them), or else of their ids,
+    the order the earlier syncs added them in.
+    """
+    rank = {ep_id: n for n, ep_id in enumerate(order or [])}
+    active = sorted((ep for ep in config.endpoints if ep.active), key=lambda ep: (rank.get(ep.id, len(rank)), ep.id))
+    endpoints = [(ep.url, ep.api_key, ep.model_name) for ep in active]
+    return {
+        "fields": {f: _plain(getattr(config, f)) for f in _SYNCED_FIELDS},
+        "text": {f: getattr(config, f) for f in _SYNCED_TEXT},
+        "endpoints": endpoints,
+        "aliases": {a.alias for a in config.aliases},
+    }
+
+
+def _model_snapshots(orders=None):
+    """``{model_name: (ModelConfig, _model_snapshot)}`` for every model in the database.
+
+    ``orders`` maps a model name to its endpoint ids in config.yaml order.
+    """
+    orders = orders or {}
+    configs = db.session.execute(
+        select(ModelConfig).options(selectinload(ModelConfig.endpoints), selectinload(ModelConfig.aliases))
+    ).scalars().all()
+    return {config.model_name: (config, _model_snapshot(config, orders.get(config.model_name))) for config in configs}
+
+
+def _numbered(endpoints):
+    """``{(url, n): (position, api_key, model)}`` for a snapshot's endpoints, the nth on each URL.
+
+    The position is named as config_changes names list items (see audit._list_key):
+    the URL as scheme, host, port and path, or the position itself when any URL does
+    not parse cleanly, holds an email address or is shared. User info, query and
+    fragment can carry a credential, and a ``?`` or ``#`` in a key would cut it short.
+    """
+    names = _list_key([{"url": url} for url, _, _ in endpoints])
+    seen, numbered = {}, {}
+    for name, (url, api_key, model) in zip(names, endpoints):
+        n = seen[url] = seen.get(url, -1) + 1
+        numbered[url, n] = (name, api_key, model)
+    return numbered
+
+
+def _model_changes(before, after):
+    """``[(key, (old, new))]`` for one model's sync, for record_changes.
+
+    Fields are keyed by their config.yaml name, free text is masked (see text_change),
+    an endpoint added or removed is an ``endpoints[<name>].url`` change to or from its
+    URL, a changed endpoint key or upstream model is ``endpoints[<name>].api_key``
+    (secret, so only "(changed)") or ``endpoints[<name>].model`` (see _numbered), and
+    an alias moved in or out is an ``alias`` change. The nth endpoint on a URL is
+    paired with the nth one before, as the sync reuses them. A kept or added endpoint
+    is named by its place in config.yaml, a removed one by its place before. Unchanged
+    pairs are left for record_changes to drop.
+    """
+    changes = [(f, (before["fields"][f], after["fields"][f])) for f in _SYNCED_FIELDS]
+    changes += [(f, text_change(before["text"][f], after["text"][f])) for f in _SYNCED_TEXT]
+    old_eps, new_eps = _numbered(before["endpoints"]), _numbered(after["endpoints"])
+    endpoint_fields = []
+    for (url, n), (name, new_key, new_model) in new_eps.items():
+        if (url, n) not in old_eps:
+            changes.append((f"endpoints[{name}].url", (None, url)))
+            continue
+        _, old_key, old_model = old_eps[url, n]
+        endpoint_fields += [(f"endpoints[{name}].api_key", (old_key, new_key)),
+                            (f"endpoints[{name}].model", (old_model, new_model))]
+    changes += [(f"endpoints[{name}].url", (url, None))
+                for (url, n), (name, _, _) in old_eps.items() if (url, n) not in new_eps]
+    changes += endpoint_fields
+    old_aliases, new_aliases = before["aliases"], after["aliases"]
+    changes += [("alias", (None, a)) for a in sorted(new_aliases - old_aliases)]
+    changes += [("alias", (a, None)) for a in sorted(old_aliases - new_aliases)]
+    return changes
+
+
+def apply_models_from_yaml(yaml_data, parent):
+    """Upsert ModelConfig and ModelEndpoint rows from yaml_data and audit them under ``parent``.
+
+    ``parent`` is an audit_action collector. On PostgreSQL the sync holds
+    MODEL_SYNC_LOCK_KEY until the caller's transaction ends. Every changed
+    model field, endpoint and alias becomes one ``model`` child of it; a model the
+    sync creates is a single ``created`` child, since its fields are in config.yaml.
+    Only flushes, never commits: the caller commits once, after its audit_action
+    block. Must run inside an app context.
+    """
     validate_model_aliases(yaml_data)
+    if db.engine.dialect.name == "postgresql":
+        db.session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": MODEL_SYNC_LOCK_KEY})
+    # Every model as it was before anything changed: reconciling one model can take an
+    # alias from another, so a snapshot taken when a model's turn comes could miss it.
+    before = _model_snapshots()
+    # Drop the loaded endpoints and aliases: reconciliation must read them as they are
+    # when each model's turn comes, after an earlier model may have moved an alias.
+    db.session.expire_all()
+    in_order = {}
     for model_def in yaml_data.get("models", []):
         config = db.session.execute(select(ModelConfig).filter_by(model_name=model_def["name"])).scalar_one_or_none()
         if not config:
@@ -397,10 +525,37 @@ def sync_models_from_yaml(yaml_data):
             db.session.add(config)
         _apply_model_fields(config, model_def)
         db.session.flush()  # ensure config.id exists before reconciling endpoints
-        _reconcile_endpoints(config, model_def)
+        in_order[config.model_name] = _reconcile_endpoints(config, model_def)
         _reconcile_aliases(config, model_def)
 
-    _deactivate_removed_models({m["name"] for m in yaml_data.get("models", [])})
+    yaml_names = list(dict.fromkeys(m["name"] for m in yaml_data.get("models", [])))
+    _deactivate_removed_models(set(yaml_names))
+    # Reload what was written, so values compare in their stored form (a YAML float
+    # against a Numeric column) and new endpoints and moved aliases show up.
+    db.session.flush()
+    orders = {name: [ep.id for ep in eps] for name, eps in in_order.items()}
+    db.session.expire_all()
+    after = _model_snapshots(orders)
+    for name in yaml_names + sorted(n for n in after if n not in yaml_names):
+        config, snapshot = after[name]
+        if name not in before:
+            record_audit(config, "created", part_of=parent)
+        else:
+            record_changes(config, _model_changes(before[name][1], snapshot), parent=parent)
+
+
+def sync_models_from_yaml(yaml_data, source):
+    """Upsert ModelConfig and ModelEndpoint rows from yaml_data and commit. Must run inside an app context.
+
+    ``source`` is what started the sync, one of SYNC_SOURCES, and becomes the note
+    of its audit rows: a ``config.yaml sync`` parent with one ``model`` child per
+    change (see apply_models_from_yaml), a single plain row for one change, nothing
+    for none. Commits once, after the audit action.
+    """
+    if source not in SYNC_SOURCES:
+        raise ValueError(f"unknown sync source {source!r}")
+    with audit_action("config", "config.yaml sync", note=source) as parent:
+        apply_models_from_yaml(yaml_data, parent)
     db.session.commit()
 
 
@@ -409,13 +564,14 @@ def sync_models_from_yaml(yaml_data):
 def init_db_cmd():
     """Sync ModelConfig and ModelEndpoint from config.yaml."""
     yaml_data = current_app.config["YAML_DATA"]
-    sync_models_from_yaml(yaml_data)
+    sync_models_from_yaml(yaml_data, "init-db")
     click.echo("Database synced from config.yaml.")
 
 
 #: PostgreSQL advisory lock key shared by reassign-model, erase-entity and
 #: check-stats, so none of them runs while another one does. Any fixed bigint no
-#: other code in the database uses (token_refill uses 7_172_093_405_172).
+#: other code in the database uses (token_refill uses 7_172_093_405_172, the model
+#: sync MODEL_SYNC_LOCK_KEY and the key clamp 7_172_093_405_175).
 STATS_WALK_LOCK_KEY = 7_172_093_405_173
 
 #: What reassign-model and erase-entity print when the lock is taken.
@@ -586,6 +742,8 @@ def _reassign_model(from_name, to_name):
             stats_moved += 1
     click.echo(f"  model_stats moved: {stats_moved}, merged: {stats_merged}")
     click.echo(f"  request_logs updated: {log_count}")
+    if conv_count or log_count or stats_moved or stats_merged:
+        record_audit(("model", from_name), "reassigned to", new=to_name)
 
     db.session.commit()
 

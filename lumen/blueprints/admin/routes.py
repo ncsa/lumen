@@ -1,3 +1,4 @@
+import json
 import os
 from decimal import Decimal, InvalidOperation
 from http import HTTPStatus
@@ -30,7 +31,7 @@ from lumen.models.group_member import GroupMember
 from lumen.models.lookups import entity_by_uuid_or_404
 from lumen.models.model_config import ModelConfig
 from lumen.services import model_cache
-from lumen.services.audit import audit_action, record_audit, record_changes
+from lumen.services.audit import audit_action, record_audit, record_changes, record_config_change
 from lumen.services.audit_view import audit_keys, audit_page
 from lumen.services.config_watcher import (
     RESTART_REQUIRED,
@@ -854,10 +855,18 @@ def config_api_post():
     structure_errors = validate_config_structure(data)
     if structure_errors:
         return jsonify({"error": "Invalid config: " + "; ".join(structure_errors)}), HTTPStatus.BAD_REQUEST
+    # Written only once the file is: a failed write returns before the commit.
+    # Compared with the config as config_api_get sent it: an unquoted YAML date goes
+    # to the editor, and comes back, as text, which is no change.
+    sent = json.loads(current_app.json.dumps(on_disk))
+    with audit_action("config", "config save") as parent:
+        record_config_change(sent, data, parent, models=True)
     try:
         write_config_yaml(config_path, data)
     except OSError as e:
+        db.session.rollback()
         return jsonify({"error": str(e)}), HTTPStatus.INTERNAL_SERVER_ERROR
+    db.session.commit()
     return jsonify({"ok": True})
 
 

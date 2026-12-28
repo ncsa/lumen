@@ -8,9 +8,10 @@ import bleach
 import yaml
 from markupsafe import Markup
 
-from lumen.commands import model_alias_config_errors, sync_models_from_yaml
-from lumen.extensions import is_valid_rate_limit
+from lumen.commands import apply_models_from_yaml, model_alias_config_errors
+from lumen.extensions import db, is_valid_rate_limit
 from lumen.services import model_cache
+from lumen.services.audit import audit_action, record_config_change
 from lumen.services.key_expiry import ADMIN_KEY_MAX_TTL, parse_key_ttl
 from lumen.services.stats_fold import DEFAULT_FOLD_INTERVAL, DEFAULT_FOLD_LAG
 
@@ -720,7 +721,16 @@ def _watcher(app, config_path):
                 continue
             try:
                 with app.app_context():
-                    sync_models_from_yaml(pending_data)
+                    # One action and one transaction: the config paths outside models,
+                    # then the model sync's own rows. A failed sync writes neither.
+                    try:
+                        with audit_action("config", "config.yaml reload", note="reload") as parent:
+                            record_config_change(app.config.get("YAML_DATA"), pending_data, parent, models=False)
+                            apply_models_from_yaml(pending_data, parent)
+                        db.session.commit()
+                    except Exception:
+                        db.session.rollback()
+                        raise
             except Exception as e:
                 first_failure = retry_wait == 0
                 retry_wait = 1 if first_failure else min(retry_wait * 2, _MAX_RETRY_POLLS)
