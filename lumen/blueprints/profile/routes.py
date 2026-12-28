@@ -731,6 +731,9 @@ def _purge_conversations(entity_id: int) -> int:
 @login_required
 def purge_conversations():
     deleted = _purge_conversations(g.entity_id)
+    # The count is what this DELETE removed, so a concurrent purge records only its own share.
+    if deleted:
+        record_audit(g.entity, "conversations", deleted, 0)
     db.session.commit()
     return jsonify({"deleted": deleted})
 
@@ -743,9 +746,20 @@ def set_store_conversations():
     if not isinstance(enabled, bool):
         return jsonify({"error": "'enabled' must be a boolean"}), HTTPStatus.BAD_REQUEST
 
-    entity = db.session.get(Entity, g.entity_id)
-    entity.store_conversations = enabled
-    deleted = 0 if enabled else _purge_conversations(entity.id)
+    # Set in SQL only where the flag differs, so of two concurrent identical toggles only
+    # the one that changed it records the change.
+    changed = db.session.execute(
+        update(Entity).where(Entity.id == g.entity_id, Entity.store_conversations.is_not(enabled))
+        .values(store_conversations=enabled)
+    ).rowcount
+    deleted = 0 if enabled else _purge_conversations(g.entity_id)
+    if changed:
+        note = f"{deleted} conversation{'' if deleted == 1 else 's'} deleted" if deleted else None
+        record_audit(g.entity, "store_conversations", not enabled, enabled, note=note)
+    elif deleted:
+        # Storing was already off, but a chat stream that started while it was on
+        # saved a conversation after the switch; this repeat disable deleted it.
+        record_audit(g.entity, "conversations", deleted, 0)
     db.session.commit()
     return jsonify({"store_conversations": enabled, "deleted": deleted})
 
