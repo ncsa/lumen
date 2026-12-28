@@ -49,6 +49,33 @@ def _admin_client(app, admin_id):
     return client
 
 
+def _run_together(barrier, *calls):
+    """Run each call in its own thread and return their results, in order.
+
+    A call that raises aborts the barrier, so the other one stops waiting at once,
+    and the first error is raised here instead of being lost in its thread.
+    """
+    results = [None] * len(calls)
+    errors = []
+
+    def run(i):
+        try:
+            results[i] = calls[i]()
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the test thread below
+            errors.append(exc)
+            barrier.abort()
+
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(len(calls))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert not any(thread.is_alive() for thread in threads), "a request never finished"
+    if errors:
+        raise errors[0]
+    return results
+
+
 def test_two_concurrent_toggles_record_opposite_transitions(pg_app, monkeypatch):
     """Both requests have loaded the user (active) before either writes.
 
@@ -69,17 +96,8 @@ def test_two_concurrent_toggles_record_opposite_transitions(pg_app, monkeypatch)
 
     monkeypatch.setattr(admin_routes, "entity_by_uuid_or_404", lookup_then_wait)
     clients = [_admin_client(pg_app, admin_id) for _ in range(2)]
-    responses = [None, None]
-
-    def toggle(i):
-        responses[i] = clients[i].post(f"/admin/users/{user_uuid}/toggle")
-
-    threads = [threading.Thread(target=toggle, args=(i,)) for i in range(2)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=60)
-    assert not any(thread.is_alive() for thread in threads), "a toggle never finished"
+    responses = _run_together(barrier, *(
+        lambda c=c: c.post(f"/admin/users/{user_uuid}/toggle") for c in clients))
 
     assert sorted(r.status_code for r in responses) == [HTTPStatus.OK, HTTPStatus.OK]
     assert sorted(r.get_json()["active"] for r in responses) == [False, True]

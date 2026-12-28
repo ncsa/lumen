@@ -184,7 +184,7 @@ def apply_coin_pool_edit(entity_id, data, parent=None):
     if limit is None:
         if max_coins is None:
             return "max_coins is required when no coin pool exists yet"
-        limit = EntityLimit(entity_id=entity_id, starting_coins=0)
+        limit = EntityLimit(entity_id=entity_id, starting_coins=0, refresh_coins=0)
         db.session.add(limit)
     if max_coins is not None:
         limit.max_coins = max_coins
@@ -296,7 +296,7 @@ def apply_group_coin_pool_edit(group_id, data, parent=None):
     if limit is None:
         if max_coins is None:
             return "max_coins is required when no coin pool exists yet"
-        limit = GroupLimit(group_id=group_id, starting_coins=0)
+        limit = GroupLimit(group_id=group_id, starting_coins=0, refresh_coins=0)
         db.session.add(limit)
     if max_coins is not None:
         limit.max_coins = max_coins
@@ -422,9 +422,11 @@ def apply_group_membership_edit(entity_id, data):
                     HTTPStatus.CONFLICT)
     if not added and not removed:
         return None, None
-    for gid in added:
+    # In group order, so two edits of the same memberships take their locks in the
+    # same order and cannot deadlock.
+    for gid in sorted(added):
         db.session.add(GroupMember(group_id=gid, entity_id=entity_id))
-    for gid in removed:
+    for gid in sorted(removed):
         db.session.delete(current[gid])
     # One "group" row per membership added or removed, under a "groups" action when several.
     entity = db.session.get(Entity, entity_id)
@@ -440,28 +442,36 @@ def update_user(eid):
     """Edit a user's active flag, coin pool and groups from the Edit User dialog."""
     entity = entity_by_uuid_or_404(eid, "user")
     data = request.get_json() or {}
-    # The pool fields and the active flag are one action: a plain row for one change,
-    # an "updated" action for several. Group memberships are their own action.
-    with audit_action(entity, "updated") as action:
-        error = apply_coin_pool_edit(entity.id, data, parent=action)
-        if not error and "active" in data:
-            record_changes(entity, {"active": (entity.active, bool(data["active"]))}, parent=action)
-            entity.active = bool(data["active"])
-    if error:
-        db.session.rollback()
-        return jsonify({"error": error}), HTTPStatus.BAD_REQUEST
+    # Lock the user row (FOR NO KEY UPDATE, so membership inserts still go through)
+    # and reload it, so two saves run one after the other and each records the
+    # active flag and the pool from what the other committed.
+    entity = db.session.execute(
+        select(Entity).where(Entity.id == entity.id).with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
+    ).scalar_one()
     try:
-        # The "groups" audit action flushes the new memberships when it records
-        # several, so the edit itself is inside the handler as well as the commit.
+        # The pool fields and the active flag are one action: a plain row for one change,
+        # an "updated" action for several. Group memberships are their own action.
+        # Both actions flush when they record several rows, so the whole edit is inside
+        # the handler as well as the commit.
+        with audit_action(entity, "updated") as action:
+            error = apply_coin_pool_edit(entity.id, data, parent=action)
+            if not error and "active" in data:
+                record_changes(entity, {"active": (entity.active, bool(data["active"]))}, parent=action)
+                entity.active = bool(data["active"])
+        if error:
+            db.session.rollback()
+            return jsonify({"error": error}), HTTPStatus.BAD_REQUEST
         error, status = apply_group_membership_edit(entity.id, data)
         if error:
             db.session.rollback()
             return jsonify({"error": error}), status
         db.session.commit()
     except IntegrityError:
-        # A concurrent add of the same membership trips UNIQUE(group_id, entity_id).
+        # A concurrent add of the same membership trips UNIQUE(group_id, entity_id),
+        # and two first saves of a pool can both insert it.
         db.session.rollback()
-        return jsonify({"error": "Group membership changed concurrently; reload and retry"}), HTTPStatus.CONFLICT
+        return jsonify({"error": "The user changed concurrently; reload and retry"}), HTTPStatus.CONFLICT
     return jsonify({"ok": True, "active": entity.active})
 
 

@@ -1,15 +1,16 @@
-"""Two real Edit User saves adding the same groups at once: one wins, one gets 409 (#862).
+"""Edit User saves racing other membership writes record each membership once (#862).
 
-SQLite serialises whole transactions, so the race between two saves that have both
-read the user's memberships only happens on PostgreSQL: there the second save's
-membership INSERT waits on the first one's and then trips UNIQUE(group_id, entity_id).
+SQLite serialises whole transactions, so these races only happen on PostgreSQL:
+two saves of one user run one after the other on the user row lock, and a
+membership added by another route between the read and the insert trips
+UNIQUE(group_id, entity_id).
 """
 import threading
 import uuid
 from http import HTTPStatus
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, insert, select
 
 from lumen.blueprints.admin import routes as admin_routes
 from lumen.extensions import db
@@ -42,6 +43,16 @@ def _user(app, email):
         return user.id, str(user.uuid)
 
 
+def _admin(app):
+    """The configured admin, created on first use (the app is shared by the module)."""
+    email = app.config["YAML_DATA"]["admins"][0]
+    with app.app_context():
+        admin = db.session.execute(select(Entity).filter_by(email=email)).scalar_one_or_none()
+        if admin is not None:
+            return admin.id
+    return _user(app, email)[0]
+
+
 def _group(app):
     with app.app_context():
         group = Group(name=f"g-{uuid.uuid4().hex[:10]}", active=True, auto_join=False)
@@ -58,51 +69,103 @@ def _admin_client(app, admin_id):
     return client
 
 
-def test_two_concurrent_group_edits_give_one_save_and_one_conflict(pg_app, monkeypatch):
-    """Both saves have read the user's memberships (none) before either inserts.
+def _run_together(barrier, *calls):
+    """Run each call in its own thread and return their results, in order.
 
-    The barrier sits where the "groups" audit action opens, after the memberships
-    were read and added to the session and before anything is flushed. Both saves
-    then insert the same two memberships: the loser must get the 409, with nothing
-    of its own written, rather than an uncaught IntegrityError.
+    A call that raises aborts the barrier, so the other one stops waiting at once,
+    and the first error is raised here instead of being lost in its thread.
     """
-    admin_id, _ = _user(pg_app, pg_app.config["YAML_DATA"]["admins"][0])
-    user_id, user_uuid = _user(pg_app, f"{uuid.uuid4().hex[:10]}@example.invalid")
-    groups = [_group(pg_app), _group(pg_app)]
-    barrier = threading.Barrier(2, timeout=30)
-    real_action = admin_routes.audit_action
+    results = [None] * len(calls)
+    errors = []
 
-    def wait_before_groups(target, action, *args, **kwargs):
-        if action == "groups":
-            barrier.wait()
-        return real_action(target, action, *args, **kwargs)
+    def run(i):
+        try:
+            results[i] = calls[i]()
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the test thread below
+            errors.append(exc)
+            barrier.abort()
 
-    monkeypatch.setattr(admin_routes, "audit_action", wait_before_groups)
-    clients = [_admin_client(pg_app, admin_id) for _ in range(2)]
-    responses = [None, None]
-
-    def save(i):
-        responses[i] = clients[i].patch(f"/admin/users/{user_uuid}", json={"add_group_ids": groups})
-
-    threads = [threading.Thread(target=save, args=(i,)) for i in range(2)]
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(len(calls))]
     for thread in threads:
         thread.start()
     for thread in threads:
         thread.join(timeout=60)
-    assert not any(thread.is_alive() for thread in threads), "a save never finished"
+    assert not any(thread.is_alive() for thread in threads), "a request never finished"
+    if errors:
+        raise errors[0]
+    return results
 
-    assert sorted(r.status_code for r in responses) == [HTTPStatus.OK, HTTPStatus.CONFLICT]
-    with pg_app.app_context():
-        members = db.session.execute(
-            select(func.count()).select_from(GroupMember).where(GroupMember.entity_id == user_id)
-        ).scalar_one()
-        assert members == 2
-        rows = db.session.execute(
+
+def _user_rows(app, user_uuid):
+    with app.app_context():
+        return db.session.execute(
             select(AuditLog.id, AuditLog.key, AuditLog.old_value, AuditLog.new_value, AuditLog.part_of)
             .where(AuditLog.target == "user", AuditLog.target_ref == user_uuid)
             .order_by(AuditLog.id)
         ).all()
-        parent = rows[0]
-        assert (parent.key, parent.part_of) == ("groups", None)
-        assert sorted((r.key, r.old_value, r.new_value, r.part_of) for r in rows[1:]) == sorted(
-            ("group", None, f"[group:{g}]", parent.id) for g in groups)
+
+
+def _memberships(app, user_id):
+    with app.app_context():
+        return db.session.execute(
+            select(func.count()).select_from(GroupMember).where(GroupMember.entity_id == user_id)
+        ).scalar_one()
+
+
+def test_two_concurrent_group_edits_record_the_memberships_once(pg_app, monkeypatch):
+    """Both saves have loaded the user before either reads its memberships.
+
+    The barrier sits in the user lookup, before the user row lock. The second save
+    waits on the lock, then reads the memberships the first one committed and adds
+    and records nothing, rather than inserting them again.
+    """
+    admin_id = _admin(pg_app)
+    user_id, user_uuid = _user(pg_app, f"{uuid.uuid4().hex[:10]}@example.invalid")
+    groups = [_group(pg_app), _group(pg_app)]
+    barrier = threading.Barrier(2, timeout=30)
+    real_lookup = admin_routes.entity_by_uuid_or_404
+
+    def lookup_then_wait(*args):
+        entity = real_lookup(*args)
+        barrier.wait()
+        return entity
+
+    monkeypatch.setattr(admin_routes, "entity_by_uuid_or_404", lookup_then_wait)
+    clients = [_admin_client(pg_app, admin_id) for _ in range(2)]
+    responses = _run_together(barrier, *(
+        lambda c=c: c.patch(f"/admin/users/{user_uuid}", json={"add_group_ids": groups}) for c in clients))
+
+    assert [r.status_code for r in responses] == [HTTPStatus.OK, HTTPStatus.OK]
+    assert _memberships(pg_app, user_id) == 2
+    rows = _user_rows(pg_app, user_uuid)
+    parent = rows[0]
+    assert (parent.key, parent.part_of) == ("groups", None)
+    assert sorted((r.key, r.old_value, r.new_value, r.part_of) for r in rows[1:]) == sorted(
+        ("group", None, f"[group:{g}]", parent.id) for g in groups)
+
+
+def test_membership_added_elsewhere_after_the_read_is_a_conflict(pg_app, monkeypatch):
+    """The group page adds the user to one of the groups after the save read the memberships.
+
+    The save's INSERT then trips UNIQUE(group_id, entity_id) when the "groups" action
+    flushes: it must answer 409 and write nothing of its own, not raise.
+    """
+    admin_id = _admin(pg_app)
+    user_id, user_uuid = _user(pg_app, f"{uuid.uuid4().hex[:10]}@example.invalid")
+    groups = [_group(pg_app), _group(pg_app)]
+    with pg_app.app_context():
+        first_group_id = db.session.execute(select(Group.id).where(Group.uuid == uuid.UUID(groups[0]))).scalar_one()
+    real_action = admin_routes.audit_action
+
+    def add_elsewhere_then_record(target, action, *args, **kwargs):
+        if action == "groups":
+            with db.engine.begin() as conn:
+                conn.execute(insert(GroupMember).values(group_id=first_group_id, entity_id=user_id))
+        return real_action(target, action, *args, **kwargs)
+
+    monkeypatch.setattr(admin_routes, "audit_action", add_elsewhere_then_record)
+    resp = _admin_client(pg_app, admin_id).patch(f"/admin/users/{user_uuid}", json={"add_group_ids": groups})
+
+    assert resp.status_code == HTTPStatus.CONFLICT
+    assert _memberships(pg_app, user_id) == 1
+    assert _user_rows(pg_app, user_uuid) == []

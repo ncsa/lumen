@@ -10,7 +10,7 @@ from decimal import Decimal
 from http import HTTPStatus
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from lumen.commands import erase_entity_cmd
 from lumen.extensions import db
@@ -112,16 +112,16 @@ def test_create_with_owner_rules_and_pool(app, admin_client, admin_user, test_us
     ]
 
 
-@pytest.mark.parametrize("payload", [
-    {"name": ""},
-    {"name": "x", "rules": "nope"},
-    {"name": "x", "auto_join": True},
-    {"name": "x", "owner_email": "nobody@example.com"},
-    {"name": "x", "max_coins": "lots"},
+@pytest.mark.parametrize("payload, status", [
+    ({"name": ""}, HTTPStatus.BAD_REQUEST),
+    ({"name": "x", "rules": "nope"}, HTTPStatus.BAD_REQUEST),
+    ({"name": "x", "auto_join": True}, HTTPStatus.BAD_REQUEST),
+    ({"name": "x", "owner_email": "nobody@example.com"}, HTTPStatus.NOT_FOUND),
+    ({"name": "x", "max_coins": "lots"}, HTTPStatus.BAD_REQUEST),
 ])
-def test_rejected_create_writes_nothing(app, admin_client, payload):
+def test_rejected_create_writes_nothing(app, admin_client, payload, status):
     resp = admin_client.post("/groups", json=payload)
-    assert resp.status_code >= HTTPStatus.BAD_REQUEST
+    assert resp.status_code == status
     assert _tree(app) == []
 
 
@@ -155,9 +155,21 @@ def test_group_fields_and_pool_saved_together_are_one_action(app, admin_client, 
     resp = admin_client.patch(f"/groups/{guuid}", json={"active": False, "max_coins": 100})
     assert resp.status_code == HTTPStatus.OK
     assert _tree(app) == [
-        _action(admin_user["id"], "group", guuid, "updated", ("active", "on", "off"),
-                ("max_coins", None, "100"), ("starting_coins", None, "100")),
+        _action(admin_user["id"], "group", guuid, "updated", ("max_coins", None, "100"),
+                ("refresh_coins", None, "0"), ("starting_coins", None, "100"), ("active", "on", "off")),
     ]
+
+
+@pytest.mark.parametrize("pool", [{"max_coins": "lots"}, {"refresh_coins": 5}])
+def test_group_fields_with_a_rejected_pool_are_rolled_back(app, admin_client, pool):
+    """Valid group fields saved with a pool the edit rejects: nothing is saved or recorded."""
+    gid, guuid = _group(app, "staff")
+    resp = admin_client.patch(f"/groups/{guuid}", json={"name": "staff-2", "active": False, **pool})
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    assert _tree(app) == []
+    with app.app_context():
+        group = db.session.get(Group, gid)
+        assert (group.name, group.active) == ("staff", True)
 
 
 def test_noop_update_writes_nothing(app, owner_client, test_user):
@@ -423,8 +435,8 @@ def test_rejected_member_changes_write_nothing(app, owner_client, test_user, sec
     assert resp.status_code == HTTPStatus.NOT_FOUND
     with app.app_context():
         db.session.get(Entity, second_user["id"]).active = False
-        db.session.execute(GroupMember.__table__.delete().where(GroupMember.group_id == gid,
-                                                               GroupMember.entity_id == second_user["id"]))
+        db.session.execute(delete(GroupMember).where(GroupMember.group_id == gid,
+                                                     GroupMember.entity_id == second_user["id"]))
         db.session.commit()
     resp = owner_client.post(url, json={"entity_id": second_user["uuid"]})
     assert resp.status_code == HTTPStatus.BAD_REQUEST
@@ -645,7 +657,7 @@ def test_project_pool_edit_targets_the_project(app, admin_client, admin_user):
     assert resp.status_code == HTTPStatus.OK
     assert _tree(app) == [
         _action(admin_user["id"], "project", project_uuid, "updated", ("max_coins", None, "50"),
-                ("starting_coins", None, "50")),
+                ("refresh_coins", None, "0"), ("starting_coins", None, "50")),
     ]
 
 

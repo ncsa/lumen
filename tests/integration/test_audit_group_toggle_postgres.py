@@ -1,16 +1,16 @@
-"""Two real group toggles at once record opposite transitions (#862).
+"""Two real group writes at once record each change once (#862).
 
-SQLite serialises whole transactions, so the race between two toggles that have
-both read the group's flag only happens on PostgreSQL: there the second toggle's
-UPDATE waits on the first one's row lock and then runs against the row as the
-first one left it.
+SQLite serialises whole transactions, so the race between two requests that have
+both read the group only happens on PostgreSQL: there the second one's UPDATE (or
+its group row lock) waits on the first one and then sees the row as the first one
+left it.
 """
 import threading
 import uuid
 from http import HTTPStatus
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import insert, select
 
 from lumen.blueprints.groups import routes as groups_routes
 from lumen.extensions import db
@@ -55,6 +55,65 @@ def _client_as(app, user_id):
     return client
 
 
+def _run_together(barrier, *calls):
+    """Run each call in its own thread and return their results, in order.
+
+    A call that raises aborts the barrier, so the other one stops waiting at once,
+    and the first error is raised here instead of being lost in its thread.
+    """
+    results = [None] * len(calls)
+    errors = []
+
+    def run(i):
+        try:
+            results[i] = calls[i]()
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the test thread below
+            errors.append(exc)
+            barrier.abort()
+
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(len(calls))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    assert not any(thread.is_alive() for thread in threads), "a request never finished"
+    if errors:
+        raise errors[0]
+    return results
+
+
+def _wait_after_authorization(monkeypatch, barrier):
+    """Hold each request after its authorization check, once the group is loaded."""
+    real_check = groups_routes._require_group_admin
+
+    def check_then_wait(*args):
+        real_check(*args)
+        barrier.wait()
+
+    monkeypatch.setattr(groups_routes, "_require_group_admin", check_then_wait)
+
+
+def _member(app, group_id):
+    """A user member of the group; returns ``(user id, user uuid string)``."""
+    with app.app_context():
+        user = Entity(entity_type="user", email=f"{uuid.uuid4().hex[:10]}@example.invalid", name="Member",
+                      initials="ME", active=True)
+        db.session.add(user)
+        db.session.flush()
+        db.session.add(GroupMember(group_id=group_id, entity_id=user.id))
+        db.session.commit()
+        return user.id, str(user.uuid)
+
+
+def _rows(app, target, ref):
+    with app.app_context():
+        return [tuple(r) for r in db.session.execute(
+            select(AuditLog.id, AuditLog.key, AuditLog.old_value, AuditLog.new_value, AuditLog.part_of)
+            .where(AuditLog.target == target, AuditLog.target_ref == ref)
+            .order_by(AuditLog.id)
+        ).all()]
+
+
 def test_two_concurrent_toggles_record_opposite_transitions(pg_app, monkeypatch):
     """Both requests have loaded the group (active) before either writes.
 
@@ -65,25 +124,9 @@ def test_two_concurrent_toggles_record_opposite_transitions(pg_app, monkeypatch)
     """
     owner_id, group_id, group_uuid = _owned_group(pg_app)
     barrier = threading.Barrier(2, timeout=30)
-    real_check = groups_routes._require_group_admin
-
-    def check_then_wait(*args):
-        real_check(*args)
-        barrier.wait()
-
-    monkeypatch.setattr(groups_routes, "_require_group_admin", check_then_wait)
+    _wait_after_authorization(monkeypatch, barrier)
     clients = [_client_as(pg_app, owner_id) for _ in range(2)]
-    responses = [None, None]
-
-    def toggle(i):
-        responses[i] = clients[i].post(f"/groups/{group_uuid}/toggle")
-
-    threads = [threading.Thread(target=toggle, args=(i,)) for i in range(2)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=60)
-    assert not any(thread.is_alive() for thread in threads), "a toggle never finished"
+    responses = _run_together(barrier, *(lambda c=c: c.post(f"/groups/{group_uuid}/toggle") for c in clients))
 
     assert sorted(r.status_code for r in responses) == [HTTPStatus.OK, HTTPStatus.OK]
     assert sorted(r.get_json()["active"] for r in responses) == [False, True]
@@ -95,3 +138,100 @@ def test_two_concurrent_toggles_record_opposite_transitions(pg_app, monkeypatch)
         ).all()
         assert [tuple(c) for c in changes] == [("active", "on", "off", None), ("active", "off", "on", None)]
         assert db.session.get(Group, group_id).active is True
+
+
+def test_two_concurrent_deletes_record_one_deleted_action(pg_app, monkeypatch):
+    """Both requests have loaded the group (active) before either writes.
+
+    Only the delete whose UPDATE deactivated the group records the "deleted" action;
+    the other finds it inactive already and records nothing.
+    """
+    owner_id, group_id, group_uuid = _owned_group(pg_app)
+    barrier = threading.Barrier(2, timeout=30)
+    _wait_after_authorization(monkeypatch, barrier)
+    clients = [_client_as(pg_app, owner_id) for _ in range(2)]
+    responses = _run_together(barrier, *(lambda c=c: c.delete(f"/groups/{group_uuid}") for c in clients))
+
+    assert [r.status_code for r in responses] == [HTTPStatus.NO_CONTENT, HTTPStatus.NO_CONTENT]
+    rows = _rows(pg_app, "group", group_uuid)
+    parent = rows[0]
+    assert parent[1:] == ("deleted", None, None, None)
+    assert sorted(r[1:] for r in rows[1:]) == [
+        ("active", "on", None, parent[0]),
+        ("owner", f"[user:{entity_uuid(pg_app, owner_id)}]", None, parent[0]),
+    ]
+    with pg_app.app_context():
+        assert db.session.get(Group, group_id).active is False
+
+
+def test_two_concurrent_transfers_to_one_member_record_one_owner_change(pg_app, monkeypatch):
+    """Both transfers have passed the owner check before either writes.
+
+    The group row lock makes the second one read the owner the first one set, so it
+    gets the "already the owner" 409 instead of recording the same transfer again.
+    """
+    owner_id, group_id, group_uuid = _owned_group(pg_app)
+    member_id, member_uuid = _member(pg_app, group_id)
+    barrier = threading.Barrier(2, timeout=30)
+    _wait_after_authorization(monkeypatch, barrier)
+    clients = [_client_as(pg_app, owner_id) for _ in range(2)]
+    responses = _run_together(barrier, *(
+        lambda c=c: c.post(f"/groups/{group_uuid}/owner", json={"entity_id": member_uuid}) for c in clients))
+
+    assert sorted(r.status_code for r in responses) == [HTTPStatus.OK, HTTPStatus.CONFLICT]
+    assert [r[1:] for r in _rows(pg_app, "group", group_uuid)] == [
+        ("owner", f"[user:{entity_uuid(pg_app, owner_id)}]", f"[user:{member_uuid}]", None)]
+    with pg_app.app_context():
+        owners = db.session.execute(
+            select(GroupMember.entity_id).where(GroupMember.group_id == group_id, GroupMember.is_owner.is_(True))
+        ).scalars().all()
+        assert owners == [member_id]
+
+
+def test_two_concurrent_removals_of_one_member_record_one_removal(pg_app, monkeypatch):
+    """Both removals have passed the owner check before either deletes.
+
+    The second one reads the memberships after the first one committed, finds the
+    member gone and answers 404, instead of failing on the row the first one deleted.
+    """
+    owner_id, group_id, group_uuid = _owned_group(pg_app)
+    member_id, member_uuid = _member(pg_app, group_id)
+    barrier = threading.Barrier(2, timeout=30)
+    _wait_after_authorization(monkeypatch, barrier)
+    clients = [_client_as(pg_app, owner_id) for _ in range(2)]
+    responses = _run_together(barrier, *(
+        lambda c=c: c.delete(f"/groups/{group_uuid}/members/{member_uuid}") for c in clients))
+
+    assert sorted(r.status_code for r in responses) == [HTTPStatus.NO_CONTENT, HTTPStatus.NOT_FOUND]
+    assert [r[1:] for r in _rows(pg_app, "user", member_uuid)] == [
+        ("group", f"[group:{group_uuid}]", None, None)]
+    with pg_app.app_context():
+        assert db.session.execute(
+            select(GroupMember).filter_by(group_id=group_id, entity_id=member_id)
+        ).scalar_one_or_none() is None
+
+
+def test_rename_to_a_name_taken_after_the_check_is_a_conflict(pg_app, monkeypatch):
+    """Another group takes the name after the duplicate check, before the save commits.
+
+    The unique constraint on the name fires at the commit: the save answers 409 and
+    leaves the group and the audit log as they were.
+    """
+    owner_id, group_id, group_uuid = _owned_group(pg_app)
+    with pg_app.app_context():
+        old_name = db.session.get(Group, group_id).name
+    taken = f"taken-{uuid.uuid4().hex[:10]}"
+    real_edit = groups_routes.apply_group_coin_pool_edit
+
+    def take_name_then_edit(*args, **kwargs):
+        with db.engine.begin() as conn:
+            conn.execute(insert(Group).values(name=taken, active=True, auto_join=False, uuid=uuid.uuid4()))
+        return real_edit(*args, **kwargs)
+
+    monkeypatch.setattr(groups_routes, "apply_group_coin_pool_edit", take_name_then_edit)
+    resp = _client_as(pg_app, owner_id).patch(f"/groups/{group_uuid}", json={"name": taken})
+
+    assert resp.status_code == HTTPStatus.CONFLICT
+    assert _rows(pg_app, "group", group_uuid) == []
+    with pg_app.app_context():
+        assert db.session.get(Group, group_id).name == old_name
