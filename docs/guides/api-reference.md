@@ -223,6 +223,8 @@ curl https://lumen.example.com/v1/chat/completions \
 
 Install the library once: `pip install openai`
 
+For runnable clients (plain Python and the OpenAI SDK, with streaming), see the [examples folder](https://github.com/ncsa/lumen/tree/main/examples) in the repository.
+
 ```python
 from openai import OpenAI
 
