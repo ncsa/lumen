@@ -565,7 +565,7 @@ def test_erasure_leaves_no_trace_of_the_user_in_the_audit_log(app, world):
     result = _erase(app, world["user"], "--yes")
 
     assert result.exit_code == 0, result.output
-    assert "audit_logs deleted: 8, moved to the ghost: 3, scrubbed: 2" in result.output
+    assert "audit_logs deleted: 9, moved to the ghost: 3, scrubbed: 2" in result.output
     with app.app_context():
         ghost_id = _ghost_id()
         c, d, e, g, h = before[2], before[3], before[4], before[6], before[7]
@@ -675,7 +675,14 @@ def test_refuses_to_delete_while_audit_rows_still_reference_the_user(app, world,
     assert "'audit_logs': 1" in result.output
     with app.app_context():
         assert db.session.get(Entity, world["user"]) is not None
-        assert audit_rows() == seeded
+        assert db.session.get(Entity, world["user"]).active is False
+        deactivated = (None, "user", str(world["user_uuid"]), "active", "on", "off", "user erased")
+        assert audit_rows() == [*seeded, deactivated]
+
+    # A second failed run on the already-inactive user does not write a duplicate deactivation row.
+    assert _erase(app, world["user"], "--yes").exit_code == 1
+    with app.app_context():
+        assert audit_rows() == [*seeded, deactivated]
 
 
 def test_model_still_in_config_yaml_gets_a_warning(app, world, monkeypatch):

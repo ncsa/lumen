@@ -617,6 +617,7 @@ def test_api_audit_includes_human_readable_summaries(admin_client, log):
     ({"target": "key", "key": "rotated", "old_value": None, "new_value": None, "note": None, "children": []}, "API key rotated"),
     ({"target": "key", "key": "rotated", "old_value": None, "new_value": None, "note": "via OAuth", "children": []}, "API key rotated via OAuth"),
     ({"target": "key", "key": "revoked_at", "old_value": None, "new_value": "2026", "note": None, "children": []}, "API key revoked"),
+    ({"target": "key", "key": "revoked_at", "old_value": None, "new_value": "2026", "note": "OAuth code replay", "children": []}, "API key revoked (OAuth code replay)"),
     ({"target": "key", "key": "expires_at", "old_value": None, "new_value": "2026", "note": None, "children": []}, "API key expiry changed"),
     ({"target": "key", "key": "max TTL clamp", "old_value": None, "new_value": None, "note": None, "children": []}, "API key expiry clamped"),
     ({"target": "key", "key": "other", "old_value": None, "new_value": None, "note": None, "children": []}, "API key updated"),

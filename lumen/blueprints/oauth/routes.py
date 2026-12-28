@@ -35,7 +35,7 @@ from lumen.models.entity import Entity
 from lumen.models.entity_manager import EntityManager, get_project_role
 from lumen.models.entity_model_consent import EntityModelConsent
 from lumen.models.model_config import ModelConfig
-from lumen.services.audit import record_audit, record_changes, record_key_created
+from lumen.services.audit import SYSTEM, record_audit, record_changes, record_key_created
 from lumen.services.key_expiry import key_expires_at, key_ttl_choices, resolve_key_ttl
 from lumen.services.llm import _consent_satisfied, bulk_model_access_statuses, model_notices
 from lumen.timeutils import utcnow
@@ -666,10 +666,13 @@ def _token_code():
         # so their usage history is kept.
         # Guarded on revoked_at, so a key revoked concurrently keeps its revoker and time.
         if req.api_key_id is not None:
-            db.session.execute(
+            revoked = db.session.execute(
                 update(APIKey).where(APIKey.id == req.api_key_id, APIKey.revoked_at.is_(None))
                 .values(revoked_at=now)
-            )
+            ).rowcount
+            if revoked:
+                key = db.session.get(APIKey, req.api_key_id)
+                record_audit(key, "revoked_at", None, now, note="OAuth code replay", actor=SYSTEM)
             db.session.commit()
         return _oauth_error("invalid_grant", "authorization code replay detected; key revoked")
     if req.status != "approved":

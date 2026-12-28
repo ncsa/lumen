@@ -510,6 +510,53 @@ def test_reassign_model_writes_its_row(app, reassign_data):  # noqa: F811
         assert len(audit_rows()) == 1
 
 
+def test_reassign_model_records_partial_when_interrupted_after_moving_data(app, reassign_data, monkeypatch):  # noqa: F811
+    from lumen import commands
+
+    runner = app.test_cli_runner()
+
+    # Fail after Conversation commit, before model_stats / final audit commit.
+    def _boom():
+        raise RuntimeError("stats lock failed")
+
+    monkeypatch.setattr(commands, "lock_fold_state", _boom)
+    result = runner.invoke(reassign_model_cmd, ["old-model", "new-model"])
+    assert result.exit_code != 0
+    with app.app_context():
+        assert _tree() == [((None, "model", "old-model", "reassigned to", None, "new-model", "partial"), [])]
+        db.session.execute(db.delete(AuditLog))
+        db.session.commit()
+
+    # Simulate PostgreSQL chunk walk failing after moving some rows.
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(commands, "stats_walk_lock", lambda: nullcontext(True))
+    monkeypatch.setattr(commands, "_retention_job", lambda conn: None)
+    monkeypatch.setattr(commands, "_aggregates_with_column", lambda conn, col: [])
+    monkeypatch.setattr(commands, "_reassign_start", lambda conn, col, fid, b: None)
+
+    def _partial_walk(col, fid, tid, on_moved=None):
+        if on_moved is not None:
+            on_moved(5)
+        raise SystemExit(1)
+
+    monkeypatch.setattr(commands, "_move_request_logs", _partial_walk)
+    with app.app_context():
+        monkeypatch.setattr(db.engine.dialect, "name", "postgresql")
+        assert runner.invoke(reassign_model_cmd, ["old-model", "new-model"]).exit_code == 1
+        assert _tree() == [((None, "model", "old-model", "reassigned to", None, "new-model", "partial"), [])]
+        db.session.execute(db.delete(AuditLog))
+        db.session.commit()
+
+        # Failing before any rows moved writes nothing.
+        def _empty_fail(col, fid, tid, on_moved=None):
+            raise SystemExit(1)
+
+        monkeypatch.setattr(commands, "_move_request_logs", _empty_fail)
+        assert runner.invoke(reassign_model_cmd, ["old-model", "new-model"]).exit_code == 1
+        assert audit_rows() == []
+
+
 # ---------------------------------------------------------------------------
 # Maintenance commands: check-stats --fix, backfill-aggregate, upgrade
 # ---------------------------------------------------------------------------

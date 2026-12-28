@@ -564,7 +564,7 @@ def sync_models_from_yaml(yaml_data, source):
     """
     if source not in SYNC_SOURCES:
         raise ValueError(f"unknown sync source {source!r}")
-    with audit_action("config", "config.yaml sync", note=source) as parent:
+    with audit_action("config", "config.yaml sync", note=source, actor=SYSTEM) as parent:
         apply_models_from_yaml(yaml_data, parent)
     db.session.commit()
 
@@ -688,74 +688,90 @@ def _reassign_model(from_name, to_name):
     click.echo(f"Reassigning from '{from_name}' to '{to_name}'")
 
     postgres = db.engine.dialect.name == "postgresql"
-    if postgres:
-        with db.engine.connect() as conn:
-            retention = _retention_job(conn)
-            if retention is not None:
-                click.echo(f"Error: request_logs has a retention policy (job {retention[0]}, "
-                           f"config {retention[1]}).\n"
-                           f"  Refreshing the aggregates over windows whose raw chunks were\n"
-                           f"  dropped would erase their history. Run 'flask check-aggregate'.")
-                raise SystemExit(1)
-            # request_counts_hourly_total has neither model_config_id nor entity_id, so
-            # neither this walk nor erase-entity's returns it. That is correct: moving
-            # rows to another model or entity leaves every hour's totals unchanged.
-            boundaries = {name: _retention_boundary(conn, name)
-                          for name in _aggregates_with_column(conn, "model_config_id")}
-            # Read before anything moves: afterwards FROM has no raw rows left to date it.
-            start = _reassign_start(conn, "model_config_id", from_id, boundaries)
-        log_count = _move_request_logs("model_config_id", from_id, to_id)
+    moved_logs = 0
+    conv_count = 0
+    recorded = False
 
-    result = db.session.execute(update(Conversation).where(Conversation.model == from_name).values(model=to_name))
-    conv_count = result.rowcount
-    click.echo(f"  conversations updated: {conv_count}")
-    db.session.commit()
+    def _note_moved(count):
+        nonlocal moved_logs
+        moved_logs += count
 
-    # The fold state is held only around the model_stats merge, from here to the
-    # commit: a fold pass in between could add FROM's request_logs to a FROM row
-    # this has already merged away. The chunk walk above runs without it (it can
-    # take hours); a pass during the walk folds each row under whichever model it
-    # has at that moment, and FROM's rows are merged below. FROM's remaining
-    # request_logs move under the lock too, so no pass folds them into FROM after
-    # the merge: all of them on SQLite, which has no chunk walk, and on
-    # PostgreSQL the few logged while the walk ran. Taken first in the
-    # transaction (see lock_fold_state).
-    lock_fold_state()
-    if postgres:
-        db.session.execute(text("SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 0"))
-    moved = db.session.execute(
-        update(RequestLog).where(RequestLog.model_config_id == from_id).values(model_config_id=to_id)
-    ).rowcount
-    log_count = log_count + moved if postgres else moved
+    try:
+        if postgres:
+            with db.engine.connect() as conn:
+                retention = _retention_job(conn)
+                if retention is not None:
+                    click.echo(f"Error: request_logs has a retention policy (job {retention[0]}, "
+                               f"config {retention[1]}).\n"
+                               f"  Refreshing the aggregates over windows whose raw chunks were\n"
+                               f"  dropped would erase their history. Run 'flask check-aggregate'.")
+                    raise SystemExit(1)
+                # request_counts_hourly_total has neither model_config_id nor entity_id, so
+                # neither this walk nor erase-entity's returns it. That is correct: moving
+                # rows to another model or entity leaves every hour's totals unchanged.
+                boundaries = {name: _retention_boundary(conn, name)
+                              for name in _aggregates_with_column(conn, "model_config_id")}
+                # Read before anything moves: afterwards FROM has no raw rows left to date it.
+                start = _reassign_start(conn, "model_config_id", from_id, boundaries)
+            log_count = _move_request_logs("model_config_id", from_id, to_id, on_moved=_note_moved)
 
-    # For model_stats, merge rows that might collide on the unique constraint
-    existing_dst_stats = {
-        (s.entity_id, s.source): s
-        for s in db.session.execute(select(ModelStat).filter_by(model_config_id=to_id)).scalars().all()
-    }
-    src_stats = db.session.execute(select(ModelStat).filter_by(model_config_id=from_id)).scalars().all()
-    stats_merged = 0
-    stats_moved = 0
-    for stat in src_stats:
-        key = (stat.entity_id, stat.source)
-        if key in existing_dst_stats:
-            dst_stat = existing_dst_stats[key]
-            for name in TOTALS:
-                for column in (name, f"folded_{name}"):
-                    setattr(dst_stat, column, getattr(dst_stat, column) + getattr(stat, column))
-            if stat.last_used_at and (not dst_stat.last_used_at or stat.last_used_at > dst_stat.last_used_at):
-                dst_stat.last_used_at = stat.last_used_at
-            db.session.delete(stat)
-            stats_merged += 1
-        else:
-            stat.model_config_id = to_id
-            stats_moved += 1
-    click.echo(f"  model_stats moved: {stats_moved}, merged: {stats_merged}")
-    click.echo(f"  request_logs updated: {log_count}")
-    if conv_count or log_count or stats_moved or stats_merged:
-        record_audit(("model", from_name), "reassigned to", new=to_name)
+        result = db.session.execute(update(Conversation).where(Conversation.model == from_name).values(model=to_name))
+        conv_count = result.rowcount
+        click.echo(f"  conversations updated: {conv_count}")
+        db.session.commit()
 
-    db.session.commit()
+        # The fold state is held only around the model_stats merge, from here to the
+        # commit: a fold pass in between could add FROM's request_logs to a FROM row
+        # this has already merged away. The chunk walk above runs without it (it can
+        # take hours); a pass during the walk folds each row under whichever model it
+        # has at that moment, and FROM's rows are merged below. FROM's remaining
+        # request_logs move under the lock too, so no pass folds them into FROM after
+        # the merge: all of them on SQLite, which has no chunk walk, and on
+        # PostgreSQL the few logged while the walk ran. Taken first in the
+        # transaction (see lock_fold_state).
+        lock_fold_state()
+        if postgres:
+            db.session.execute(text("SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 0"))
+        moved = db.session.execute(
+            update(RequestLog).where(RequestLog.model_config_id == from_id).values(model_config_id=to_id)
+        ).rowcount
+        log_count = log_count + moved if postgres else moved
+
+        # For model_stats, merge rows that might collide on the unique constraint
+        existing_dst_stats = {
+            (s.entity_id, s.source): s
+            for s in db.session.execute(select(ModelStat).filter_by(model_config_id=to_id)).scalars().all()
+        }
+        src_stats = db.session.execute(select(ModelStat).filter_by(model_config_id=from_id)).scalars().all()
+        stats_merged = 0
+        stats_moved = 0
+        for stat in src_stats:
+            key = (stat.entity_id, stat.source)
+            if key in existing_dst_stats:
+                dst_stat = existing_dst_stats[key]
+                for name in TOTALS:
+                    for column in (name, f"folded_{name}"):
+                        setattr(dst_stat, column, getattr(dst_stat, column) + getattr(stat, column))
+                if stat.last_used_at and (not dst_stat.last_used_at or stat.last_used_at > dst_stat.last_used_at):
+                    dst_stat.last_used_at = stat.last_used_at
+                db.session.delete(stat)
+                stats_merged += 1
+            else:
+                stat.model_config_id = to_id
+                stats_moved += 1
+        click.echo(f"  model_stats moved: {stats_moved}, merged: {stats_merged}")
+        click.echo(f"  request_logs updated: {log_count}")
+        if conv_count or log_count or stats_moved or stats_merged:
+            record_audit(("model", from_name), "reassigned to", new=to_name, actor=SYSTEM)
+
+        db.session.commit()
+        recorded = True
+    except BaseException:
+        if not recorded and (moved_logs or conv_count):
+            db.session.rollback()
+            record_audit(("model", from_name), "reassigned to", new=to_name, note="partial", actor=SYSTEM)
+            db.session.commit()
+        raise
 
     if postgres:
         if start is None:
@@ -771,12 +787,13 @@ def _check_column(column):
         raise ValueError(f"request_logs rows cannot be moved along column {column!r}")
 
 
-def _move_request_logs(column, from_id, to_id):
+def _move_request_logs(column, from_id, to_id, on_moved=None):
     """Move request_logs rows with ``column = FROM`` to TO one chunk per transaction, oldest first.
 
     Also recompresses every chunk that is flagged compressed but has rows in its
     uncompressed heap, whether this run moved rows in it or not, so a re-run repairs
-    a chunk left half-done by an interrupted run. Returns the number of rows moved.
+    a chunk left half-done by an interrupted run. Calls ``on_moved(moved)`` after each
+    chunk that moves rows. Returns the number of rows moved.
     """
     _check_column(column)
     done = []
@@ -798,6 +815,8 @@ def _move_request_logs(column, from_id, to_id):
                 raise SystemExit(1)
             if moved:
                 moved_total += moved
+                if on_moved is not None:
+                    on_moved(moved)
                 click.echo(f"  {chunk}: {moved} request_logs rows moved")
             if compressed:
                 try:
@@ -1178,7 +1197,11 @@ def _erase_entity(entity_uuid, yes):
 
     # No new request is logged against the user from here on, and existing sessions
     # and keys stop working (login_required and api_key_required reject inactive users).
-    user.active = False
+    # Record the deactivation in this same commit so an interrupted erasure still
+    # explains why the user is inactive; a completed erasure deletes it with the user's trail.
+    if user.active:
+        user.active = False
+        record_audit(user, "active", True, False, note="user erased", actor=SYSTEM)
     db.session.commit()
     ghost_id = get_or_create_ghost().id
     # End the read transaction before the chunk walk, as reassign-model does.

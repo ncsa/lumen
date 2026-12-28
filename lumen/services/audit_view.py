@@ -357,6 +357,8 @@ def _describe_action(action):
         if key == "rotated":
             return f"API key rotated{via}"
         if key == "revoked_at":
+            if note == "OAuth code replay":
+                return "API key revoked (OAuth code replay)"
             return f"API key revoked{via}"
         if key == "expires_at":
             return "API key expiry changed"
