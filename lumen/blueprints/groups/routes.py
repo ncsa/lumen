@@ -108,12 +108,23 @@ def _lock_group(gid):
     holding the group row (FOR NO KEY UPDATE, so member inserts, which only share
     the key, still go through) makes two of them run one after the other, the
     second reading what the first committed. The group is reloaded under the lock,
-    so callers re-check auto_join on it.
+    so callers re-check auto_join and the caller's rights on it.
     """
     return db.session.execute(
         select(Group).where(Group.id == gid).with_for_update(key_share=True)
         .execution_options(populate_existing=True)
     ).scalar_one()
+
+
+def _recheck_group_admin(entity_id, gid):
+    """403 unless the caller is still a global admin or the group's owner, or None.
+
+    Run under the group lock: an owner whose request waited behind a transfer away
+    from them is no longer the owner, so their stale change is refused.
+    """
+    if not is_admin(db.session.get(Entity, entity_id)) and not is_group_owner(entity_id, gid):
+        return jsonify({"error": "You are no longer the owner of this group"}), HTTPStatus.FORBIDDEN
+    return None
 
 
 _RULE_MATCHES = {"contains", "equals"}
@@ -761,7 +772,7 @@ def remove_group_member(gid, eid):
     gid = group.id
     _require_group_admin(entity_id, gid)
     group = _lock_group(gid)
-    error = _reject_auto_membership(group)
+    error = _recheck_group_admin(entity_id, gid) or _reject_auto_membership(group)
     if error:
         return error
 
@@ -872,6 +883,11 @@ def transfer_ownership(gid):
         ), HTTPStatus.BAD_REQUEST
     if new_assoc is old_owner_assoc:
         return jsonify({"error": "User is already the owner"}), HTTPStatus.CONFLICT
+    # After the same-target check, so a repeat of a transfer that already happened
+    # stays a 409 whoever sent it.
+    error = _recheck_group_admin(entity_id, gid)
+    if error:
+        return error
 
     old_owner = old_owner_assoc.entity if old_owner_assoc else None
     record_audit(group, "owner", old_owner, new_owner)

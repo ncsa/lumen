@@ -10,6 +10,7 @@ import uuid
 from http import HTTPStatus
 
 import pytest
+from flask import request
 from sqlalchemy import insert, select
 
 from lumen.blueprints.groups import routes as groups_routes
@@ -235,3 +236,83 @@ def test_rename_to_a_name_taken_after_the_check_is_a_conflict(pg_app, monkeypatc
     assert _rows(pg_app, "group", group_uuid) == []
     with pg_app.app_context():
         assert db.session.get(Group, group_id).name == old_name
+
+
+def _owner_ids(app, group_id):
+    with app.app_context():
+        return db.session.execute(
+            select(GroupMember.entity_id).where(GroupMember.group_id == group_id, GroupMember.is_owner.is_(True))
+        ).scalars().all()
+
+
+def _member_ids(app, group_id):
+    with app.app_context():
+        return sorted(db.session.execute(
+            select(GroupMember.entity_id).where(GroupMember.group_id == group_id)
+        ).scalars().all())
+
+
+def test_two_concurrent_transfers_to_different_members_refuse_the_stale_owner(pg_app, monkeypatch):
+    """Owner A sends A → B and A → C at once; both pass the owner check before either writes.
+
+    Once the first transfer committed, A no longer owns the group, so the second one,
+    which waited on the group lock, gets a 403 and records and changes nothing.
+    """
+    owner_id, group_id, group_uuid = _owned_group(pg_app)
+    members = dict(_member(pg_app, group_id) for _ in range(2))
+    barrier = threading.Barrier(2, timeout=30)
+    _wait_after_authorization(monkeypatch, barrier)
+    clients = [_client_as(pg_app, owner_id) for _ in range(2)]
+    targets = list(members.values())
+    responses = _run_together(barrier, *(
+        lambda c=c, t=t: c.post(f"/groups/{group_uuid}/owner", json={"entity_id": t})
+        for c, t in zip(clients, targets)))
+
+    assert sorted(r.status_code for r in responses) == [HTTPStatus.OK, HTTPStatus.FORBIDDEN]
+    winner = next(t for r, t in zip(responses, targets) if r.status_code == HTTPStatus.OK)
+    assert [r[1:] for r in _rows(pg_app, "group", group_uuid)] == [
+        ("owner", f"[user:{entity_uuid(pg_app, owner_id)}]", f"[user:{winner}]", None)]
+    winner_id = next(i for i, u in members.items() if u == winner)
+    assert _owner_ids(pg_app, group_id) == [winner_id]
+    assert _member_ids(pg_app, group_id) == sorted([owner_id, *members])
+
+
+def test_removal_queued_behind_a_transfer_refuses_the_stale_owner(pg_app, monkeypatch):
+    """Owner A transfers the group to B while removing C; both pass the owner check first.
+
+    The removal waits on the group lock the transfer holds. When it gets the lock, A
+    is no longer the owner: it gets a 403, C stays a member and nothing is recorded
+    about C.
+    """
+    owner_id, group_id, group_uuid = _owned_group(pg_app)
+    new_owner_id, new_owner_uuid = _member(pg_app, group_id)
+    kept_id, kept_uuid = _member(pg_app, group_id)
+    barrier = threading.Barrier(2, timeout=30)
+    _wait_after_authorization(monkeypatch, barrier)
+    transfer_locked = threading.Event()
+    real_lock = groups_routes._lock_group
+
+    def lock_in_order(gid):
+        # The removal asks for the lock only once the transfer holds it, so it
+        # always queues behind the transfer.
+        if request.path.endswith("/owner"):
+            group = real_lock(gid)
+            transfer_locked.set()
+            return group
+        assert transfer_locked.wait(timeout=30), "the transfer never took the group lock"
+        return real_lock(gid)
+
+    monkeypatch.setattr(groups_routes, "_lock_group", lock_in_order)
+    transfer_client, removal_client = _client_as(pg_app, owner_id), _client_as(pg_app, owner_id)
+    transfer, removal = _run_together(
+        barrier,
+        lambda: transfer_client.post(f"/groups/{group_uuid}/owner", json={"entity_id": new_owner_uuid}),
+        lambda: removal_client.delete(f"/groups/{group_uuid}/members/{kept_uuid}"),
+    )
+
+    assert (transfer.status_code, removal.status_code) == (HTTPStatus.OK, HTTPStatus.FORBIDDEN)
+    assert [r[1:] for r in _rows(pg_app, "group", group_uuid)] == [
+        ("owner", f"[user:{entity_uuid(pg_app, owner_id)}]", f"[user:{new_owner_uuid}]", None)]
+    assert _rows(pg_app, "user", kept_uuid) == []
+    assert _owner_ids(pg_app, group_id) == [new_owner_id]
+    assert _member_ids(pg_app, group_id) == sorted([owner_id, new_owner_id, kept_id])
