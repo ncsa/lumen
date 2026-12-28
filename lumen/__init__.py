@@ -819,7 +819,7 @@ def create_app():
     app.jinja_env.filters["markdown_safe"] = _md_safe_filter
     app.jinja_env.filters["compact_number"] = compact_number
 
-    # Sync models from yaml on every startup. group_rules is never read from
+    # Sync models from yaml on every serving startup. group_rules is never read from
     # config.yaml: auto-join rules are database rows managed on each group's
     # Rules tab.
     if yaml_data.get("group_rules"):
@@ -833,16 +833,20 @@ def create_app():
     non_serving_cli = _loaded_by_non_serving_cli()
     primed = False
     with app.app_context():
-        try:
-            sync_models_from_yaml(yaml_data, "startup")
-        except Exception as e:
-            # A failed flush leaves the session in pending-rollback state; roll
-            # it back so the metrics priming below gets a usable session instead
-            # of dying with PendingRollbackError and masking this error.
-            db.session.rollback()
-            print(f"WARNING: Could not sync models from yaml: {_startup_db_hint(e)}",
-                  file=sys.stderr)
+        # Only a serving process syncs. A CLI command never serves, `flask init-db`
+        # syncs itself (and must record its own "init-db" audit rows, which a
+        # startup sync committed first would leave it nothing to record), and
+        # `flask db upgrade` may still be on a schema older than the models.
         if not non_serving_cli:
+            try:
+                sync_models_from_yaml(yaml_data, "startup")
+            except Exception as e:
+                # A failed flush leaves the session in pending-rollback state; roll
+                # it back so the metrics priming below gets a usable session instead
+                # of dying with PendingRollbackError and masking this error.
+                db.session.rollback()
+                print(f"WARNING: Could not sync models from yaml: {_startup_db_hint(e)}",
+                      file=sys.stderr)
             _warn_if_request_logs_has_retention(app)
             _log_timescale_health(app)
             try:

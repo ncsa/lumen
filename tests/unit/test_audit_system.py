@@ -15,6 +15,7 @@ import logging
 from datetime import timedelta
 from unittest.mock import patch
 
+import click
 import pytest
 import yaml
 from sqlalchemy import select
@@ -270,6 +271,26 @@ def test_init_db_records_its_source(app, restore_config):
     assert result.exit_code == 0, result.output
     with app.app_context():
         assert _tree() == [((None, "model", "cli-model", "created", None, None, "init-db"), [])]
+
+
+def test_flask_init_db_on_a_fresh_app_records_init_db(tmp_path, monkeypatch):
+    """Through create_app as `flask init-db` runs it: loading the app syncs nothing, so
+    the command's own sync finds the changes and records them with its note."""
+    from tests.unit.test_create_app_startup import _base_config, _build
+
+    data = {**_base_config(), "models": [_model("cli-model"), _model("cli-model-2")]}
+    with _build(tmp_path, monkeypatch, data).app_context():
+        db.create_all()
+    monkeypatch.setenv("FLASK_RUN_FROM_CLI", "true")
+    with click.Context(click.Command("init-db"), info_name="init-db"):
+        app = _build(tmp_path, monkeypatch, data)
+    with app.app_context():
+        assert db.session.execute(select(ModelConfig)).first() is None
+        assert audit_rows() == []
+
+        result = app.test_cli_runner().invoke(init_db_cmd)
+        assert result.exit_code == 0, result.output
+        assert _tree() == [_sync_parent("init-db", _child("cli-model", "created"), _child("cli-model-2", "created"))]
 
 
 # ---------------------------------------------------------------------------
