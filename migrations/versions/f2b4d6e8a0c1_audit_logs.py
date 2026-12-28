@@ -32,9 +32,9 @@ _COMMENTS = {
                         "background jobs, CLI). RESTRICT: erase-entity moves an erased user's rows to the ghost first"),
     "part_of": ("Parent row of the action this row belongs to; null for a parent row or a single-row action. "
                 "One level only: a parent is never itself a child"),
-    "target": "Kind of object the change affected: user, project, group, key, model or config",
-    "target_ref": ("Public id of the affected object: a uuid, a model_name or a top-level config section; "
-                   "null when there is none. Never a name or email, and not a foreign key"),
+    "target": "Kind of object the change affected: user, project, group, key, model, config or system",
+    "target_ref": ("Public id of the affected object: a uuid, a model_name, a top-level config section or "
+                   "a system component; null when there is none. Never a name or email, and not a foreign key"),
     "key": ("Field that changed (a column or a dotted config path); for a parent row the action "
             "(signup, created, deleted, config save, ...)"),
     "old_value": ("Value before the change, as short text; null when there was none. Users appear only as "
@@ -68,7 +68,7 @@ def upgrade():
         sa.Column("new_value", sa.Text(), nullable=True, comment=_COMMENTS["new_value"]),
         sa.Column("note", sa.String(255), nullable=True, comment=_COMMENTS["note"]),
         sa.CheckConstraint(
-            "target IN ('user', 'project', 'group', 'key', 'model', 'config')",
+            "target IN ('user', 'project', 'group', 'key', 'model', 'config', 'system')",
             name="ck_audit_logs_target",
         ),
         comment=_TABLE_COMMENT,
