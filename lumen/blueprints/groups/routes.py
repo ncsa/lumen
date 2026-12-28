@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy import update as sa_update
 from sqlalchemy.exc import IntegrityError
 
-from lumen.blueprints.admin.routes import apply_group_coin_pool_edit
+from lumen.blueprints.admin.routes import apply_group_coin_pool_edit, pool_values, record_pool_change
 from lumen.decorators import admin_required, is_admin, login_required
 from lumen.extensions import db
 from lumen.models.entity import Entity
@@ -20,6 +20,7 @@ from lumen.models.group_member import (
 )
 from lumen.models.group_rule import GroupRule
 from lumen.models.lookups import group_by_uuid_or_404
+from lumen.services.audit import audit_action, record_audit, record_changes, text_change
 
 groups_bp = Blueprint("groups", __name__)
 
@@ -100,6 +101,32 @@ def _reject_auto_membership(group):
     return None
 
 
+def _lock_group(gid):
+    """Lock the group row for an owner or member change and return it as committed.
+
+    Owner transfers and member removals read the memberships and then change them;
+    holding the group row (FOR NO KEY UPDATE, so member inserts, which only share
+    the key, still go through) makes two of them run one after the other, the
+    second reading what the first committed. The group is reloaded under the lock,
+    so callers re-check auto_join and the caller's rights on it.
+    """
+    return db.session.execute(
+        select(Group).where(Group.id == gid).with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
+    ).scalar_one()
+
+
+def _recheck_group_admin(entity_id, gid):
+    """403 unless the caller is still a global admin or the group's owner, or None.
+
+    Run under the group lock: an owner whose request waited behind a transfer away
+    from them is no longer the owner, so their stale change is refused.
+    """
+    if not is_admin(db.session.get(Entity, entity_id)) and not is_group_owner(entity_id, gid):
+        return jsonify({"error": "You are no longer the owner of this group"}), HTTPStatus.FORBIDDEN
+    return None
+
+
 _RULE_MATCHES = {"contains", "equals"}
 
 
@@ -127,6 +154,25 @@ def _parse_rules(raw):
             return None, "each rule needs a value"
         rows.append(GroupRule(field=field, match=match, value=value))
     return rows, None
+
+
+def _rules_change(old_rules, new_rules):
+    """The ``(old, new)`` audit pair for a group's rule set; equal values when unchanged.
+
+    Rule fields and values are typed text (a value is an identity-provider claim value,
+    so it can be an email, a name or a secret), and erasure only scrubs tokens, so only
+    the number of rules is written: ``0 → 2``. The full rules are compared, ignoring
+    order, so a change that keeps the count records ``(changed)``.
+    """
+    def full(rules):
+        return sorted((r.field, r.match, r.value) for r in rules)
+
+    old, new = full(old_rules), full(new_rules)
+    if old == new:
+        return None, None
+    if len(old) == len(new):
+        return None, "(changed)"
+    return len(old), len(new)
 
 
 def _member_count_sq(group_ids=None):
@@ -315,7 +361,9 @@ def update_group(gid):
     caller = db.session.get(Entity, entity_id)
     if ("max_coins" in data or "refresh_coins" in data) and not is_admin(caller):
         return jsonify({"error": "Only administrators can change coin limits"}), HTTPStatus.FORBIDDEN
+    before = {"name": group.name, "description": group.description, "active": group.active}
 
+    name = None
     if "name" in data:
         name = (data.get("name") or "").strip()
         if not name:
@@ -325,19 +373,34 @@ def update_group(gid):
         ).scalar_one_or_none()
         if duplicate:
             return jsonify({"error": "A group with this name already exists"}), HTTPStatus.CONFLICT
-        group.name = name
 
-    if "description" in data:
-        group.description = (data.get("description") or "").strip() or None
-
-    error = apply_group_coin_pool_edit(gid, data)
-    if error:
-        return jsonify({"error": error}), HTTPStatus.BAD_REQUEST
-
-    if "active" in data:
-        group.active = bool(data["active"])
-
-    db.session.commit()
+    # One change is a plain row; several (pool fields included) one "updated" action.
+    # The pool edit runs first and the group fields are set only once it succeeded,
+    # so a rejected pool leaves nothing dirty or recorded to flush before the rollback.
+    try:
+        with audit_action(group, "updated") as action:
+            error = apply_group_coin_pool_edit(gid, data, parent=action)
+            if not error:
+                if name is not None:
+                    group.name = name
+                if "description" in data:
+                    group.description = (data.get("description") or "").strip() or None
+                if "active" in data:
+                    group.active = bool(data["active"])
+                record_changes(group, {
+                    "name": text_change(before["name"], group.name),
+                    "description": text_change(before["description"], group.description),
+                    "active": (before["active"], group.active),
+                }, parent=action)
+        if error:
+            db.session.rollback()
+            return jsonify({"error": error}), HTTPStatus.BAD_REQUEST
+        db.session.commit()
+    except IntegrityError:
+        # The duplicate-name SELECT above can lose a race with a concurrent rename,
+        # and two first saves of a pool can both insert it.
+        db.session.rollback()
+        return jsonify({"error": "The group changed concurrently; reload and try again"}), HTTPStatus.CONFLICT
     return jsonify({"ok": True, "name": group.name, "active": group.active})
 
 
@@ -348,9 +411,14 @@ def toggle_group(gid):
     group = group_by_uuid_or_404(gid)
     gid = group.id
     _require_group_admin(entity_id, gid)
-    group.active = not group.active
+    # Flipped in SQL and the new value read back in the same statement, so two
+    # concurrent toggles apply (and record) opposite transitions.
+    active = db.session.execute(
+        sa_update(Group).where(Group.id == gid).values(active=~Group.active).returning(Group.active)
+    ).scalar_one()
+    record_audit(group, "active", not active, active)
     db.session.commit()
-    return jsonify({"active": group.active})
+    return jsonify({"active": active})
 
 
 @groups_bp.route("/groups", methods=["POST"])
@@ -401,8 +469,19 @@ def create_group():
 
         if owner_user:
             db.session.add(GroupMember(group_id=group.id, entity_id=owner_user.id, is_owner=True))
+        # A "created" row with one child per initial field; fields still at their
+        # default (no owner, auto-join off, no rules, no pool) are left out.
+        created = record_audit(group, "created")
+        record_changes(group, {
+            "name": text_change(None, group.name),
+            "description": text_change(None, group.description),
+            "active": (None, group.active),
+            "owner": (None, owner_user),
+            "auto_join": (None, auto_join or None),
+            "rules": (None, len(rules) or None),
+        }, parent=created)
 
-        error = apply_group_coin_pool_edit(group.id, data)
+        error = apply_group_coin_pool_edit(group.id, data, parent=created)
         if error:
             db.session.rollback()
             return jsonify({"error": error}), HTTPStatus.BAD_REQUEST
@@ -467,6 +546,10 @@ def set_group_rules(gid):
             .values(config_managed=False)
         )
 
+    record_changes(group, {
+        "auto_join": (group.auto_join, auto_join),
+        "rules": _rules_change(group.rules, rules),
+    })
     group.rules = rules
     group.auto_join = auto_join
     db.session.commit()
@@ -484,7 +567,26 @@ def delete_group(gid):
     group = group_by_uuid_or_404(gid)
     gid = group.id
     _require_group_admin(entity_id, gid)
-    group.active = False
+    # Deleting only deactivates. Guarded on the group still being active, so a
+    # repeat, or the second of two concurrent deletes, changes and records nothing.
+    if db.session.execute(
+        sa_update(Group).where(Group.id == gid, Group.active.is_(True)).values(active=False)
+        .returning(Group.id)
+    ).scalar_one_or_none() is not None:
+        # The UPDATE holds the row lock now; read the last values from the database,
+        # not from the group loaded above.
+        db.session.refresh(group)
+        # A "deleted" row with one child per last value still set (always active).
+        # The name and description are free text and never written; the target
+        # names the group.
+        deleted = record_audit(group, "deleted")
+        record_changes(group, {
+            "active": (True, None),
+            "owner": (get_group_owner(gid), None),
+            "auto_join": (group.auto_join or None, None),
+            "rules": (len(group.rules) or None, None),
+        }, parent=deleted)
+        record_pool_change(pool_values(group.limit), None, group, parent=deleted)
     db.session.commit()
     return "", HTTPStatus.NO_CONTENT
 
@@ -642,6 +744,7 @@ def add_group_member(gid):
         return jsonify({"error": "Already a member of this group"}), HTTPStatus.CONFLICT
 
     db.session.add(GroupMember(group_id=gid, entity_id=member.id))
+    record_audit(member, "group", None, group)
     try:
         db.session.commit()
     except IntegrityError:
@@ -668,7 +771,8 @@ def remove_group_member(gid, eid):
     group = group_by_uuid_or_404(gid)
     gid = group.id
     _require_group_admin(entity_id, gid)
-    error = _reject_auto_membership(group)
+    group = _lock_group(gid)
+    error = _recheck_group_admin(entity_id, gid) or _reject_auto_membership(group)
     if error:
         return error
 
@@ -676,6 +780,7 @@ def remove_group_member(gid, eid):
         select(GroupMember)
         .join(Entity, Entity.id == GroupMember.entity_id)
         .where(Entity.uuid == eid, GroupMember.group_id == gid)
+        .execution_options(populate_existing=True)
     ).scalar_one_or_none()
     if not target:
         return jsonify({"error": "Not found"}), HTTPStatus.NOT_FOUND
@@ -683,6 +788,7 @@ def remove_group_member(gid, eid):
     if target.is_owner:
         return jsonify({"error": "Transfer ownership before removing the owner"}), HTTPStatus.CONFLICT
 
+    record_audit(target.entity, "group", group, None)
     db.session.delete(target)
     db.session.commit()
     return "", HTTPStatus.NO_CONTENT
@@ -754,12 +860,22 @@ def transfer_ownership(gid):
     if not new_owner.active:
         return jsonify({"error": "User is deactivated"}), HTTPStatus.BAD_REQUEST
 
+    # Read the owner and the new owner's membership under the group lock, so a
+    # concurrent transfer to the same user finds it already done instead of
+    # recording it twice.
+    group = _lock_group(gid)
+    error = _reject_auto_membership(group)
+    if error:
+        return error
+
     old_owner_assoc = db.session.execute(
         select(GroupMember).filter_by(group_id=gid, is_owner=True)
+        .execution_options(populate_existing=True)
     ).scalar_one_or_none()
 
     new_assoc = db.session.execute(
         select(GroupMember).filter_by(entity_id=new_owner.id, group_id=gid)
+        .execution_options(populate_existing=True)
     ).scalar_one_or_none()
     if new_assoc is None:
         return jsonify(
@@ -767,7 +883,14 @@ def transfer_ownership(gid):
         ), HTTPStatus.BAD_REQUEST
     if new_assoc is old_owner_assoc:
         return jsonify({"error": "User is already the owner"}), HTTPStatus.CONFLICT
+    # After the same-target check, so a repeat of a transfer that already happened
+    # stays a 409 whoever sent it.
+    error = _recheck_group_admin(entity_id, gid)
+    if error:
+        return error
 
+    old_owner = old_owner_assoc.entity if old_owner_assoc else None
+    record_audit(group, "owner", old_owner, new_owner)
     if old_owner_assoc:
         # Demote and flush BEFORE promoting: SQLAlchemy flushes UPDATEs in
         # primary-key order, so promoting a lower-id row first would
