@@ -18,7 +18,7 @@ from unittest.mock import patch
 import click
 import pytest
 import yaml
-from sqlalchemy import select
+from sqlalchemy import create_engine, select
 
 from lumen.commands import apply_models_from_yaml, init_db_cmd, reassign_model_cmd, sync_models_from_yaml
 from lumen.extensions import db
@@ -306,8 +306,12 @@ def test_flask_init_db_on_a_fresh_app_records_init_db(tmp_path, monkeypatch):
     from tests.unit.test_create_app_startup import _base_config, _build
 
     data = {**_base_config(), "models": [_model("cli-model"), _model("cli-model-2")]}
-    with _build(tmp_path, monkeypatch, data).app_context():
-        db.create_all()
+    # The schema exists before the app loads, so a startup sync would succeed. Made
+    # with an engine of its own: a throwaway app's failed startup sync would leave a
+    # connection behind in its error's traceback.
+    engine = create_engine(f"sqlite:///{tmp_path / 'startup.db'}")
+    db.metadata.create_all(engine)
+    engine.dispose()
     monkeypatch.setenv("FLASK_RUN_FROM_CLI", "true")
     with click.Context(click.Command("init-db"), info_name="init-db"):
         app = _build(tmp_path, monkeypatch, data)
