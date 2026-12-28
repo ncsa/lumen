@@ -9,11 +9,13 @@ never appears next to real users.
 
 import secrets
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import aliased
 
 from lumen.extensions import db
 from lumen.models.api_key import APIKey
+from lumen.models.audit_log import AuditLog
 from lumen.models.auth_request import AuthRequest
 from lumen.models.conversation import Conversation
 from lumen.models.entity import Entity
@@ -26,6 +28,7 @@ from lumen.models.group import Group
 from lumen.models.group_member import GroupMember
 from lumen.models.message import Message
 from lumen.models.model_stat import ModelStat
+from lumen.services.audit import ERASED_USER_TOKEN, user_ref
 from lumen.timeutils import utcnow
 
 GHOST_NAME = "Erased user"
@@ -147,6 +150,80 @@ def _ghost_keys(user_id, ghost_id):
     db.session.execute(update(APIKey).where(APIKey.revoked_by_entity_id == user_id)
                        .values(revoked_by_entity_id=None))
     return len(keys)
+
+
+def own_key_refs(user_id):
+    """The uuids (as strings) of the user's own API keys; collect them before _ghost_keys moves the keys."""
+    return [str(k) for k in db.session.execute(select(APIKey.uuid).where(APIKey.entity_id == user_id)).scalars()]
+
+
+def erase_audit_trail(user, ghost_id, key_refs):
+    """Remove every trace of ``user`` from audit_logs, leaving only the row ``user / erased``.
+
+    The one exception to audit_logs being append-only (a guard test allows it only in
+    this file). In order:
+
+    1. Collect the rows to delete: those about the user (target user U, or target one
+       of U's own keys, whose rows describe the user's keys), and every child of those.
+    2. A parent not about the user whose children were all among them is deleted too:
+       it would describe an action with no visible change.
+    3. Delete the children before their parents (part_of is RESTRICT).
+    4. Move the remaining rows the user made (on someone else's project, group, model
+       or config) to the ghost, so that object's history survives with "Erased user" as
+       actor. The ghost is shared, so its rows cannot be grouped back to one person.
+    5. Replace the user's token in key, old_value, new_value and note with
+       ERASED_USER_TOKEN, the same for every erased user.
+    6. Append one row ``user / erased``, with no actor and no id.
+
+    ``key_refs`` are the user's own keys, from own_key_refs. Returns
+    ``(rows deleted, rows moved to the ghost, rows scrubbed)``. Does not commit.
+    """
+    row = aliased(AuditLog)  # the subquery's own name, so it never correlates with the outer statement
+    about = (row.target == "user") & (row.target_ref == str(user.uuid))
+    if key_refs:
+        about = about | ((row.target == "key") & row.target_ref.in_(key_refs))
+    about_ids = select(row.id).where(about)
+    doomed = AuditLog.id.in_(about_ids) | AuditLog.part_of.in_(about_ids)
+
+    # Parents (not about the user) of the rows about the user, and those of them that keep a child.
+    parents = set(db.session.execute(
+        select(AuditLog.part_of).where(AuditLog.id.in_(about_ids), AuditLog.part_of.is_not(None))).scalars())
+    kept = set(db.session.execute(
+        select(AuditLog.part_of).where(AuditLog.part_of.in_(parents), AuditLog.id.not_in(about_ids))).scalars())
+    childless = parents - kept
+
+    deleted = db.session.execute(
+        delete(AuditLog).where(AuditLog.part_of.is_not(None), doomed)
+        .execution_options(synchronize_session=False)).rowcount
+    deleted += db.session.execute(
+        delete(AuditLog).where(AuditLog.part_of.is_(None), doomed | AuditLog.id.in_(childless))
+        .execution_options(synchronize_session=False)).rowcount
+    moved = db.session.execute(
+        update(AuditLog).where(AuditLog.actor_entity_id == user.id).values(actor_entity_id=ghost_id)
+        .execution_options(synchronize_session=False)).rowcount
+    token = user_ref(user)
+    columns = (AuditLog.key, AuditLog.old_value, AuditLog.new_value, AuditLog.note)
+    scrubbed = db.session.execute(
+        update(AuditLog).where(or_(*(c.contains(token, autoescape=True) for c in columns)))
+        .values({c: func.replace(c, token, ERASED_USER_TOKEN) for c in columns})
+        .execution_options(synchronize_session=False)).rowcount
+    db.session.add(AuditLog(target="user", key="erased", actor_entity_id=None, created_at=utcnow()))
+    db.session.flush()
+    return deleted, moved, scrubbed
+
+
+def audit_leftovers(user_id, user_uuid, key_refs):
+    """Audit rows that still point at the erased user: as actor, as id, or in a key, value or note.
+
+    ``key_refs`` are the uuids of the user's own keys, collected before erasure.
+    """
+    refs = [str(user_uuid), *key_refs]
+    columns = (AuditLog.key, AuditLog.old_value, AuditLog.new_value, AuditLog.note)
+    return db.session.scalar(select(func.count()).select_from(AuditLog).where(
+        (AuditLog.actor_entity_id == user_id)
+        | AuditLog.target_ref.in_(refs)
+        | or_(*(c.contains(str(user_uuid), autoescape=True) for c in columns))
+    ))
 
 
 def groups_losing_owner(user_id):

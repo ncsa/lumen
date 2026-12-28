@@ -151,6 +151,7 @@ def _seed_world(pg_app):
     from lumen.models.message import Message
     from lumen.models.model_config import ModelConfig
     from lumen.models.model_stat import ModelStat
+    from lumen.services.audit import record_audit
     from lumen.services.crypto import hash_api_key
     from tests.conftest import make_project
 
@@ -210,8 +211,25 @@ def _seed_world(pg_app):
             GroupMember(group_id=member.id, entity_id=user.id),
             GroupMember(group_id=member.id, entity_id=other.id, is_owner=True),
         ])
+        db.session.flush()
+        # About the user with a child (deleted), about the user's own key (deleted), the user
+        # acting on another's project (actor moved to the ghost), another's parent with one
+        # child about the user (deleted) and one naming the user (scrubbed), and another's
+        # parent whose only child is about the user (deleted with it).
+        token = f"[user:{user.uuid}]"
+        signup = record_audit(user, "signup", actor=user)
+        record_audit(user, "group", None, f"[group:{member.uuid}]", note="auto-join", part_of=signup)
+        record_audit(active, "name", None, "(set)", note=f"typed {tag}", actor=user)
+        renamed = record_audit(project, "name", None, "(changed)", actor=user)
+        updated = record_audit(member, "updated", actor=other)
+        record_audit(user, "role", None, "manager", part_of=updated)
+        owner = record_audit(member, "owner", f"[user:{other.uuid}]", token, note=token, part_of=updated)
+        lonely = record_audit(project, "updated", actor=other)
+        record_audit(user, "role", "manager", None, part_of=lonely)
+        audit = [signup, renamed, updated, owner, lonely]
         db.session.commit()
         return {
+            "audit": [row.id for row in audit], "user_name": user.name, "user_email": user.email,
             "tag": tag, "user": user.id, "user_uuid": user.uuid, "other": other.id, "model": model.id, "private": private.id,
             "active_key": active.id, "revoked_key": revoked.id, "project": project.id,
             "project_key": project_key.id, "conv": conv.id, "other_conv": other_conv.id,
@@ -474,6 +492,7 @@ def test_no_dependent_row_remains_and_keys_are_anonymised(pg_app, engine):
                  "entity_balances deleted: 1", "entity_limits deleted: 1",
                  "entity_model_consents deleted: 1", "group_members deleted: 2",
                  "entity_managers deleted: 1", "api_keys revoked, anonymised and moved to the ghost: 2",
+                 "audit_logs deleted: 6, moved to the ghost: 1, scrubbed: 1",
                  f"group left without an owner: erin-owned-{world['tag']}", f"user {world['user_uuid']} deleted"):
         assert line in result.output
 
@@ -494,6 +513,29 @@ def test_no_dependent_row_remains_and_keys_are_anonymised(pg_app, engine):
                 f"{table}.{column} still references the erased user"
         assert conn.execute(text("SELECT count(*) FROM messages WHERE conversation_id = :c"),
                             {"c": world["conv"]}).scalar() == 0
+
+    with engine.connect() as conn:
+        rows = conn.execute(text(
+            "SELECT id, actor_entity_id, part_of, old_value, new_value, note FROM audit_logs"
+            " WHERE id = ANY(:ids) ORDER BY id"
+        ), {"ids": world["audit"]}).all()
+        signup, renamed, updated, owner, lonely = world["audit"]
+        assert [tuple(r) for r in rows] == [
+            (renamed, _ghost_id(engine), None, None, "(changed)", None),
+            (updated, world["other"], None, None, None, None),
+            (owner, world["other"], updated, rows[2].old_value, "[user:erased]", "[user:erased]"),
+        ]
+        assert conn.execute(text("SELECT count(*) FROM audit_logs WHERE part_of = :p"),
+                            {"p": updated}).scalar() == 1
+        for trace in (str(world["user_uuid"]), world["user_name"], world["user_email"], f"typed {world['tag']}"):
+            assert conn.execute(text(
+                "SELECT count(*) FROM audit_logs"
+                " WHERE concat_ws(' ', target_ref, key, old_value, new_value, note) ILIKE :t"
+            ), {"t": f"%{trace}%"}).scalar() == 0, trace
+        assert conn.execute(text(
+            "SELECT count(*) FROM audit_logs WHERE key = 'erased' AND actor_entity_id IS NULL"
+            " AND target = 'user' AND target_ref IS NULL AND part_of IS NULL"
+        )).scalar() >= 1
 
     with pg_app.app_context():
         ghost = _ghost_id(engine)

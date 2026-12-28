@@ -178,3 +178,114 @@ def test_callback_allows_verified_email(client, email_verified, email):
     resp = _callback_with_userinfo(client, {"email": email, "email_verified": email_verified, "name": "U"})
     assert resp.status_code == HTTPStatus.FOUND
     assert "/chat" in resp.headers["Location"]
+
+
+# ---------------------------------------------------------------------------
+# Audit log: a new user writes a "signup" row, with one child per auto-join
+# group; a plain login writes none
+# ---------------------------------------------------------------------------
+
+def _signup_row(email):
+    user = db.session.execute(select(Entity).filter_by(email=email, entity_type="user")).scalar_one()
+    return user, (user.id, "user", str(user.uuid), "signup", None, None, None)
+
+
+def _auto_join_group(name, rule_value):
+    from lumen.models.group import Group
+    from lumen.models.group_rule import GroupRule
+    group = Group(name=name, active=True, auto_join=True)
+    db.session.add(group)
+    db.session.flush()
+    db.session.add(GroupRule(group_id=group.id, field="email", match="contains", value=rule_value))
+    db.session.commit()
+    return group
+
+
+def test_devlogin_first_login_writes_one_signup_row_and_repeat_writes_none(app, client):
+    from tests.conftest import assert_audit_free_of, audit_tree
+
+    assert client.get("/devlogin").status_code == HTTPStatus.FOUND
+    with app.app_context():
+        user, signup = _signup_row("testuser@example.com")
+        assert audit_tree() == [(signup, [])]
+
+    client.get("/logout")
+    assert client.get("/devlogin").status_code == HTTPStatus.FOUND
+    with app.app_context():
+        assert audit_tree() == [(signup, [])]
+        assert_audit_free_of(user)
+
+
+def test_devlogin_first_login_lists_its_dev_groups_under_signup(app, client):
+    from lumen.models.group import Group
+    from lumen.services.audit import group_ref
+    from tests.conftest import assert_no_childless_parents, audit_tree
+
+    original = app.config.get("DEV_USER_GROUPS", [])
+    app.config["DEV_USER_GROUPS"] = ["dev-a", "dev-b"]
+    try:
+        with app.app_context():
+            groups = [Group(name=name, active=True) for name in ("dev-a", "dev-b")]
+            db.session.add_all(groups)
+            db.session.commit()
+        assert client.get("/devlogin").status_code == HTTPStatus.FOUND
+    finally:
+        app.config["DEV_USER_GROUPS"] = original
+    with app.app_context():
+        user, signup = _signup_row("testuser@example.com")
+        ref = str(user.uuid)
+        assert audit_tree() == [(signup, [
+            (user.id, "user", ref, "group", None, group_ref(g), "auto-join")
+            for g in sorted(db.session.scalars(select(Group)), key=lambda g: g.id)
+        ])]
+        assert_no_childless_parents()
+
+
+def test_callback_first_login_writes_one_signup_row_and_repeat_writes_none(app, client):
+    from tests.conftest import assert_audit_free_of, audit_tree
+
+    userinfo = {"email": "joiner.jones@example.com", "name": "Joiner Jones"}
+    assert _callback_with_userinfo(client, userinfo).status_code == HTTPStatus.FOUND
+    with app.app_context():
+        user, signup = _signup_row("joiner.jones@example.com")
+        assert audit_tree() == [(signup, [])]
+
+    client.get("/logout")
+    assert _callback_with_userinfo(client, userinfo).status_code == HTTPStatus.FOUND
+    with app.app_context():
+        assert audit_tree() == [(signup, [])]
+        assert_audit_free_of(user)
+
+
+def test_callback_first_login_with_two_auto_join_groups_writes_signup_and_two_children(app, client):
+    from lumen.services.audit import group_ref
+    from tests.conftest import assert_audit_free_of, assert_no_childless_parents, audit_tree
+
+    with app.app_context():
+        staff = _auto_join_group("Staff Auto", "example.com")
+        joiners = _auto_join_group("Joiners Auto", "joiner")
+        expected_groups = [group_ref(staff), group_ref(joiners)]
+    userinfo = {"email": "joiner.jones@example.com", "name": "Joiner Jones"}
+    assert _callback_with_userinfo(client, userinfo).status_code == HTTPStatus.FOUND
+    with app.app_context():
+        user, signup = _signup_row("joiner.jones@example.com")
+        ref = str(user.uuid)
+        assert audit_tree() == [(signup, [
+            (user.id, "user", ref, "group", None, group, "auto-join") for group in expected_groups
+        ])]
+        assert_no_childless_parents()
+
+    client.get("/logout")
+    assert _callback_with_userinfo(client, userinfo).status_code == HTTPStatus.FOUND
+    with app.app_context():
+        assert len(audit_tree()) == 1
+        assert_audit_free_of(user)
+
+
+def test_callback_refused_login_writes_nothing(app, client):
+    from tests.conftest import audit_rows
+
+    resp = _callback_with_userinfo(client, {"email": "nope@example.com", "email_verified": False, "name": "Nope"})
+    assert resp.status_code == HTTPStatus.FORBIDDEN
+    with app.app_context():
+        assert audit_rows() == []

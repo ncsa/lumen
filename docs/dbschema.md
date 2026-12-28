@@ -45,6 +45,19 @@ erDiagram
         int revoked_by_entity_id FK
     }
 
+    audit_logs {
+        int id PK
+        datetime created_at
+        int actor_entity_id FK
+        int part_of FK
+        string target
+        string target_ref
+        string key
+        text old_value
+        text new_value
+        string note
+    }
+
     auth_requests {
         int id PK
         uuid uuid UK
@@ -286,6 +299,8 @@ erDiagram
     entities ||--o{ api_keys : "owns"
     entities |o--o{ api_keys : "created"
     entities |o--o{ api_keys : "revoked"
+    entities |o--o{ audit_logs : "made change"
+    audit_logs |o--o{ audit_logs : "part of"
     entities |o--o{ auth_requests : "approves"
     entities |o--o{ auth_requests : "project key for"
     api_keys |o--o{ auth_requests : "minted at claim"
@@ -340,6 +355,7 @@ erDiagram
 - [conversations](#conversations)
 - [messages](#messages)
 - [request\_logs](#request_logs)
+- [audit\_logs](#audit_logs)
 - [request\_counts\_hourly](#request_counts_hourly) *(continuous aggregate)*
 - [request\_counts\_hourly\_by\_entity](#request_counts_hourly_by_entity) *(continuous aggregate)*
 - [request\_counts\_daily](#request_counts_daily) *(continuous aggregate)*
@@ -827,6 +843,34 @@ Append-only log of every proxied request. On PostgreSQL this table is converted 
 
 ---
 
+## audit_logs
+
+Append-only log of every change to Lumen's configuration (users, groups, projects, keys, coins, models, consent, `config.yaml`) and of users' chat deletions. Each row records one change: when, who, the kind of object (`target`) and its id, the field (`key`), its old and new value and an optional note. Rows of one action point at that action's parent row through `part_of`. Rows are added by the helpers in `lumen/services/audit.py`, in the same transaction as the change they record, so a rolled-back change leaves no row.
+
+| Column | Type | Nullable | Description |
+|--------|------|----------|-------------|
+| `id` | Integer | NO | Primary key |
+| `created_at` | DateTime | NO | UTC timestamp when the change was made; the same for every row of one action |
+| `actor_entity_id` | Integer (FK → entities) | YES | Entity that made the change; NULL when the system made it (startup, config watcher, background jobs, CLI). `RESTRICT` on delete |
+| `part_of` | Integer (FK → audit_logs) | YES | Parent row of the action this row belongs to; NULL for a parent row or a single-row action. One level only: a parent is never itself a child. `RESTRICT` on delete |
+| `target` | String(16) | NO | Kind of object the change affected: `user`, `project`, `group`, `key`, `model` or `config` |
+| `target_ref` | String(128) | YES | Public id of the affected object, shown as **ID**: the `uuid` of a user, project, group or key, a `model_name`, or a top-level `config.yaml` section; NULL when there is none. Never a name or email, and not a foreign key: a deleted target simply stops resolving |
+| `key` | String(255) | YES | Field that changed (`input_cost_per_million`, `group`, `rate_limiting.chat`); for a parent row the action (`signup`, `created`, `deleted`, `config save`, …) |
+| `old_value` | Text | YES | Value before the change, as short text; NULL when there was none |
+| `new_value` | Text | YES | Value after the change; `(set)`, `(changed)` or `(cleared)` for secrets and free text; NULL when there is none |
+| `note` | String(255) | YES | Extra information for the viewer only (`auto-join`, `reload`, `web`, …); usually NULL |
+
+**Constraints:** `ck_audit_logs_target` — `CHECK (target IN ('user', 'project', 'group', 'key', 'model', 'config'))`; index `ix_audit_logs_created_at` on (`created_at`); index `ix_audit_logs_actor_entity_id_created_at` on (`actor_entity_id`, `created_at`); index `ix_audit_logs_target_target_ref_created_at` on (`target`, `target_ref`, `created_at`); index `ix_audit_logs_target_key_created_at` on (`target`, `key`, `created_at`); index `ix_audit_logs_part_of` on (`part_of`)
+
+**Notes:**
+- **Actions.** An action that changes one thing is one row with `part_of` NULL. An action that changes several is a parent row (the main target, the action as `key`, no values) plus one child per change; children may have other targets than the parent (a `config.yaml reload` has `config` and `model` children). `record_changes` drops unchanged fields and picks the shape; `audit_action` collects the changes of an action that come from several places and adds nothing until its block ends, so an unchanged action writes nothing, a single change is written as a plain row, and a failed one writes nothing. The parent is flushed for its id before its children are added; the flush is not a commit. A child row passed as a parent is refused (`ValueError`), so actions stay one level deep, which erasure relies on. An empty value that gains its first item or loses its last (`models: []` → one model) is recorded only through the items' rows, never as a separate `config` row. Keys that only group changes (`CONTAINER_ACTIONS`: `config.yaml reload`, `config.yaml sync`, `config save`, `max TTL clamp`, `auto-join`, `updated`, `groups`, `consent`) never stand without children.
+- **Append-only.** No app path updates or deletes a row: there is no edit, delete or retention code. The single exception is `flask erase-entity`, in `lumen/services/erasure.py`, which removes every trace of the erased user (see [Erasing a user](#erasing-a-user-gdpr)). `tests/unit/test_audit_append_only.py` parses every file in `lumen/` and fails on any `update(AuditLog)` / `delete(AuditLog)` statement, `.update()` / `.delete()` on an audit query, and any attribute write, `setattr`, `session.delete` or `session.merge` on an audit row instance anywhere else. Both FKs are `RESTRICT`, so the database also refuses to delete a user who still has audit rows, or a parent that still has children.
+- **Users are recorded by UUID only.** Values and notes name users, projects and groups with the tokens `[user:<uuid>]`, `[project:<uuid>]` and `[group:<uuid>]` (`user_ref`, `project_ref`, `group_ref`); the names are looked up when the log is viewed. Any email address in `key`, `old_value`, `new_value` or `note` becomes `(email)` (`redact_emails`), and an id holding one is dropped. A URL's user info, query and fragment can carry a credential: they are removed from keys and notes (a URL runs to the next whitespace, and everything up to its last `@` counts as user info; an endpoint is keyed by its parsed scheme, host, port and path, or by position when its URL does not parse cleanly; that `url` value, and the value of any setting whose name ends in `url` (such as `app.github_url`), is stored, when it has no scheme or holds a space, cut after its first `?`, `=` or `#` and without anything up to its last `@`, or masked whole when that `@` comes after the cut), a value holding such a URL is stored only as `(set)`, `(changed)` or `(cleared)`, and an id holding one is dropped.
+- **Secrets and free text are never written.** A secret field (the `config.yaml` paths `mask_config_secrets` masks, plus any `api_key` or `client_secret`), a `config.yaml` value naming users, and free text typed by people (`text_change`: names, descriptions; in `config.yaml`, any `description`, `notice`, `ack_message`, `announcement` or `graylist_default_notice`) are stored with a blank `old_value` and `new_value` `(set)`, `(changed)` or `(cleared)`. Values must be flat (one dotted key per value): a mapping is refused, since a secret nested in it could not be recognised. A change between blank values (unset, null, empty) is no change and writes nothing; a boolean against a number is a change. The shared ghost appears as `[user:erased]`, never by its own uuid. Every key, value and note is cut to 200 characters with `…`, never through a `[kind:uuid]` token.
+- **Rows have no `uuid`:** they are never addressed one by one.
+
+---
+
 ## Continuous aggregates
 
 PostgreSQL only. TimescaleDB continuous aggregates over `request_logs`, refreshed by
@@ -1108,6 +1152,24 @@ missed silently.
   `revoked_by_entity_id` where those point at the user; another user's `auth_requests.api_key_id`
   keeps pointing at the (now ghost) key.
 
+**What happens to `audit_logs`:** afterwards the log holds no information about the user, only the
+fact that *a* user was erased. In the final transaction, before the user's keys move to the ghost
+(`erase_audit_trail`; U is the user's uuid, K the uuids of the user's own keys):
+1. The rows to delete are collected: those with target `user` and id U (the user's signup,
+   memberships and other changes made to them), those with target `key` and an id in K (their key
+   rows), and every child of those rows.
+2. A parent that is not about the user keeps its other children. If it is left with none, it is
+   deleted too, because it would describe an action with no visible change.
+3. Children are deleted before their parents (`part_of` is `RESTRICT`).
+4. The remaining rows the user made (on someone else's project, group, model or config) get the
+   ghost as actor, so that object's history survives with "Erased user" as actor. The ghost is
+   shared, so its rows cannot be grouped back to one person.
+5. `[user:U]` in `key`, `old_value`, `new_value` and `note` becomes `[user:erased]`, the same for every
+   erased user.
+6. One row is appended: target `user`, no id, key `erased`, no actor.
+7. The erase fails, and rolls back, if any row still has the user as actor, an id in U or K, or U
+   in `key`, `old_value`, `new_value` or `note` (checked on both dialects).
+
 **Groups can lose their owner.** A group the user owned survives with no owner (`get_group_owner`
 returns None) until an admin sets one; the command lists those groups.
 
@@ -1149,7 +1211,8 @@ model_configs ──< model_endpoints├──< model_stats
      │                           ├──< conversations ──< messages
      ├──> entities (owner_entity_id, SET NULL)
      ├──< model_aliases          ├──< auth_requests (approves)
-     │                           └──< request_logs
+     │                           ├──< request_logs
+     │                           └──< audit_logs (actor, RESTRICT; part_of → audit_logs, RESTRICT)
      └──< model_stats / request_logs
 ```
 

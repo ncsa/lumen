@@ -13,6 +13,7 @@ from lumen.models.entity import Entity
 from lumen.models.entity_balance import EntityBalance
 from lumen.models.group import Group
 from lumen.models.group_member import GroupMember
+from lumen.services.audit import record_audit, record_changes
 from lumen.services.llm import get_pool_limit
 from lumen.timeutils import utcnow
 
@@ -75,20 +76,42 @@ def _group_ids_from_rules(userinfo: dict) -> set:
     return matched
 
 
-def _reconcile_group_memberships(entity: Entity, desired_ids: set) -> None:
-    """Add missing and remove stale config_managed group memberships for entity."""
+def _reconcile_group_memberships(entity: Entity, desired_ids: set, audit_parent=None) -> None:
+    """Add missing and remove stale config_managed group memberships for entity.
+
+    Each change is a ``user / U / group`` audit row with the user as actor (their
+    login made it), old or new value the group. Under ``audit_parent`` (a new user's
+    ``signup`` row) they are its children with note ``auto-join``; otherwise one change
+    is a plain row with that note, and several are children of an ``auto-join`` parent.
+    """
     existing_members = db.session.execute(select(GroupMember).filter_by(entity_id=entity.id)).scalars().all()
     existing_by_group = {m.group_id: m for m in existing_members}
-    for group_id, member in existing_by_group.items():
-        if member.config_managed and group_id not in desired_ids:
-            db.session.delete(member)
-    for group_id in desired_ids:
-        if group_id not in existing_by_group:
-            db.session.add(GroupMember(group_id=group_id, entity_id=entity.id, config_managed=True))
+    removed = sorted(group_id for group_id, member in existing_by_group.items()
+                     if member.config_managed and group_id not in desired_ids)
+    added = sorted(group_id for group_id in desired_ids if group_id not in existing_by_group)
+    if not removed and not added:
+        return
+    groups = {group.id: group for group in db.session.execute(
+        select(Group).where(Group.id.in_(removed + added))).scalars()}
+    for group_id in removed:
+        db.session.delete(existing_by_group[group_id])
+    for group_id in added:
+        db.session.add(GroupMember(group_id=group_id, entity_id=entity.id, config_managed=True))
+    changes = ([("group", (groups[group_id], None)) for group_id in removed]
+               + [("group", (None, groups[group_id])) for group_id in added])
+    if audit_parent is not None:
+        record_changes(entity, changes, note="auto-join", parent=audit_parent)
+    elif len(changes) == 1:
+        record_changes(entity, changes, note="auto-join", actor=entity)
+    else:
+        record_changes(entity, changes, action="auto-join", actor=entity)
 
 
-def sync_auto_memberships(entity: Entity, userinfo=None, extra_groups=None):
+def sync_auto_memberships(entity: Entity, userinfo=None, extra_groups=None, audit_parent=None):
     """Reconcile auto-assigned group memberships at login. Does not commit.
+
+    ``audit_parent`` is a new user's ``signup`` audit row, which the changes join
+    as children (see _reconcile_group_memberships).
 
     Desired memberships are: any extra_groups (dev login) and groups whose
     auto-join rules all match userinfo. Names that don't resolve to an
@@ -115,7 +138,7 @@ def sync_auto_memberships(entity: Entity, userinfo=None, extra_groups=None):
             )
         desired_ids |= rule_ids
 
-    _reconcile_group_memberships(entity, desired_ids)
+    _reconcile_group_memberships(entity, desired_ids, audit_parent)
 
     # Initialize coin balance on first login so usage page shows starting coins immediately
     balance = db.session.execute(select(EntityBalance).filter_by(entity_id=entity.id)).scalar_one_or_none()
@@ -171,6 +194,7 @@ def devlogin():
     dev_groups = current_app.config.get("DEV_USER_GROUPS", [])
     name = email.split("@")[0]
 
+    signup = None
     entity = db.session.execute(select(Entity).filter_by(email=email, entity_type="user")).scalar_one_or_none()
     if not entity:
         entity = Entity(
@@ -183,8 +207,9 @@ def devlogin():
         )
         db.session.add(entity)
         db.session.flush()
+        signup = record_audit(entity, "signup", actor=entity)
 
-    sync_auto_memberships(entity, extra_groups=dev_groups)
+    sync_auto_memberships(entity, extra_groups=dev_groups, audit_parent=signup)
     db.session.commit()
 
     login_session(entity)
@@ -209,6 +234,7 @@ def callback():
 
     name = userinfo.get("name") or userinfo.get("given_name") or email.split("@")[0]
 
+    signup = None
     entity = db.session.execute(select(Entity).filter_by(email=email, entity_type="user")).scalar_one_or_none()
     if not entity:
         entity = Entity(
@@ -221,13 +247,14 @@ def callback():
         )
         db.session.add(entity)
         db.session.flush()
+        signup = record_audit(entity, "signup", actor=entity)
     elif not entity.active:
         return "Account disabled.", HTTPStatus.FORBIDDEN
     else:
         entity.name = name
         entity.initials = make_initials(name)
 
-    sync_auto_memberships(entity, userinfo=userinfo)
+    sync_auto_memberships(entity, userinfo=userinfo, audit_parent=signup)
     db.session.commit()
 
     login_session(entity)

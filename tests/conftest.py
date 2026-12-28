@@ -426,6 +426,80 @@ def key_by_public_id(public_id):
     return db.session.execute(select(APIKey).where(APIKey.uuid == uuid.UUID(public_id))).scalar_one()
 
 
+AUDIT_COLUMNS = ("actor_entity_id", "target", "target_ref", "key", "old_value", "new_value", "note")
+
+
+def _audit_select():
+    from sqlalchemy import select
+
+    from lumen.models.audit_log import AuditLog
+    return select(AuditLog).order_by(AuditLog.id)
+
+
+def audit_rows():
+    """Every audit_logs row as ``(actor_entity_id, target, target_ref, key, old_value, new_value, note)``, oldest first.
+
+    Parents and children alike; see audit_tree for the grouping. Call inside an app context.
+    """
+    from lumen.extensions import db
+    return [tuple(getattr(row, c) for c in AUDIT_COLUMNS) for row in db.session.scalars(_audit_select())]
+
+
+def audit_tree():
+    """Every action as ``(row, [child rows])``, oldest first, rows as in audit_rows.
+
+    A single-row action has no children. Call inside an app context.
+    """
+    from lumen.extensions import db
+    rows = db.session.scalars(_audit_select()).all()
+    children = {}
+    for row in rows:
+        if row.part_of is not None:
+            children.setdefault(row.part_of, []).append(tuple(getattr(row, c) for c in AUDIT_COLUMNS))
+    return [(tuple(getattr(row, c) for c in AUDIT_COLUMNS), children.get(row.id, []))
+            for row in rows if row.part_of is None]
+
+
+def assert_no_childless_parents():
+    """Fail unless every action in audit_logs is well formed.
+
+    No row whose key is in CONTAINER_ACTIONS stands without children; a child's parent
+    is never itself a child (one level); and every child shares its parent's actor and
+    created_at. Call inside an app context.
+    """
+    from lumen.extensions import db
+    from lumen.services.audit import CONTAINER_ACTIONS
+    rows = {row.id: row for row in db.session.scalars(_audit_select())}
+    parents = {row.part_of for row in rows.values() if row.part_of is not None}
+    for row in rows.values():
+        if row.part_of is None:
+            assert row.key not in CONTAINER_ACTIONS or row.id in parents, f"container without children: {row.key!r}"
+            continue
+        parent = rows[row.part_of]
+        assert parent.part_of is None, f"row {row.id} is a child of a child"
+        assert (row.actor_entity_id, row.created_at) == (parent.actor_entity_id, parent.created_at), \
+            f"row {row.id} differs from its parent in actor or time"
+
+
+def assert_audit_free_of(*items):
+    """Fail if any audit row holds the name or email of an entity in ``items``, or a string in ``items``.
+
+    Audit rows name users only by uuid and never hold a secret: pass the test users
+    (their name and email are checked) and any secret values a test used. Give them
+    values that cannot occur by chance in a row. Checks the id, key, both values and
+    the note. Call inside an app context.
+    """
+    needles = set()
+    for item in items:
+        values = [item] if isinstance(item, str) else [item.name, item.email]
+        needles |= {v.lower() for v in values if v}
+    assert needles, "nothing to look for"
+    for row in audit_rows():
+        text = " ".join(str(v) for v in row[2:] if v is not None).lower()
+        for needle in needles:
+            assert needle not in text, f"audit row holds {needle!r}: {row!r}"
+
+
 def make_project(name, owner_id=None, **fields):
     """Create a project with its required owner; returns the Entity. Call inside an app context; commits.
 
