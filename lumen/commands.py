@@ -33,7 +33,7 @@ from lumen.models.model_config import ModelConfig, is_embedding_model
 from lumen.models.model_endpoint import ModelEndpoint
 from lumen.models.model_stat import ModelStat
 from lumen.models.request_log import RequestLog
-from lumen.services.audit import audit_action, record_audit, record_changes, text_change
+from lumen.services.audit import _list_key, audit_action, record_audit, record_changes, text_change
 from lumen.services.erasure import (
     _erase_dependents,
     _ghost_keys,
@@ -429,27 +429,41 @@ def _model_snapshots():
     return {config.model_name: (config, _model_snapshot(config)) for config in configs}
 
 
+def _endpoint_names(endpoints):
+    """``{(url, n): name}`` for a snapshot's endpoints, the nth on each URL, named as config_changes names them.
+
+    The name is the URL as scheme, host, port and path (see audit._list_key), or the
+    endpoint's position when any URL does not parse cleanly, holds an email address
+    or is shared: user info, query and fragment can carry a credential, and a ``?``
+    or ``#`` in a key would cut it short.
+    """
+    flat = [(url, n) for url, pairs in endpoints.items() for n in range(len(pairs))]
+    return dict(zip(flat, _list_key([{"url": url} for url, _ in flat])))
+
+
 def _model_changes(before, after):
     """``[(key, (old, new))]`` for one model's sync, for record_changes.
 
     Fields are keyed by their config.yaml name, free text is masked (see text_change),
-    an endpoint added or removed is an ``endpoint`` change to or from its URL, a
-    changed endpoint key is ``endpoints[<url>].api_key`` (secret, so only "(changed)")
+    an endpoint added or removed is an ``endpoints[<name>].url`` change to or from its
+    URL, a changed endpoint key or upstream model is ``endpoints[<name>].api_key``
+    (secret, so only "(changed)") or ``endpoints[<name>].model`` (see _endpoint_names),
     and an alias moved in or out is an ``alias`` change. Endpoints sharing a URL are
-    paired in order, and each changed pair is its own change, so the key repeats.
-    Unchanged pairs are left for record_changes to drop.
+    paired in order. Unchanged pairs are left for record_changes to drop.
     """
     changes = [(f, (before["fields"][f], after["fields"][f])) for f in _SYNCED_FIELDS]
     changes += [(f, text_change(before["text"][f], after["text"][f])) for f in _SYNCED_TEXT]
     old_eps, new_eps = before["endpoints"], after["endpoints"]
+    old_names, new_names = _endpoint_names(old_eps), _endpoint_names(new_eps)
     endpoint_fields = []
     for url in list(new_eps) + [u for u in old_eps if u not in new_eps]:
         old, new = old_eps.get(url, []), new_eps.get(url, [])
-        changes += [("endpoint", (None, url))] * (len(new) - len(old))
-        changes += [("endpoint", (url, None))] * (len(old) - len(new))
-        for (old_key, old_model), (new_key, new_model) in zip(old, new):
-            endpoint_fields += [(f"endpoints[{url}].api_key", (old_key, new_key)),
-                                (f"endpoints[{url}].model", (old_model, new_model))]
+        changes += [(f"endpoints[{new_names[url, n]}].url", (None, url)) for n in range(len(old), len(new))]
+        changes += [(f"endpoints[{old_names[url, n]}].url", (url, None)) for n in range(len(new), len(old))]
+        for n, ((old_key, old_model), (new_key, new_model)) in enumerate(zip(old, new)):
+            name = new_names[url, n]
+            endpoint_fields += [(f"endpoints[{name}].api_key", (old_key, new_key)),
+                                (f"endpoints[{name}].model", (old_model, new_model))]
     changes += endpoint_fields
     old_aliases, new_aliases = before["aliases"], after["aliases"]
     changes += [("alias", (None, a)) for a in sorted(new_aliases - old_aliases)]

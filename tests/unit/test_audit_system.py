@@ -108,9 +108,9 @@ def test_endpoint_alias_and_field_changes_are_one_child_each(app):
     assert children == [
         _child("m1", "disabled", "off", "on"),
         _child("m1", "description", None, "(changed)"),
-        _child("m1", "endpoint", None, "http://b/v1"),
-        _child("m1", "endpoint", None, "http://c/v1"),
-        _child("m1", "endpoint", "http://a/v1", None),
+        _child("m1", "endpoints[http://b/v1].url", None, "http://b/v1"),
+        _child("m1", "endpoints[http://c/v1].url", None, "http://c/v1"),
+        _child("m1", "endpoints[http://a/v1].url", "http://a/v1", None),
         _child("m1", "alias", None, "m1-latest"),
         _child("m1", "alias", "m1-old", None),
     ]
@@ -137,8 +137,9 @@ def test_endpoints_sharing_a_url_each_record_their_model_change(app):
     changed = _shared_url((KEY_A, "new-one"), (KEY_A, "new-two"))
     assert _sync(app, changed) == [_sync_parent(
         "reload",
-        _child("m1", "endpoints[http://a/v1].model", "one", "new-one"),
-        _child("m1", "endpoints[http://a/v1].model", "two", "new-two"),
+        # A shared URL cannot name either endpoint, so they are named by position.
+        _child("m1", "endpoints[0].model", "one", "new-one"),
+        _child("m1", "endpoints[1].model", "two", "new-two"),
     )]
     # The same config again changes nothing and writes nothing.
     assert _sync(app, changed) == []
@@ -149,18 +150,55 @@ def test_endpoints_sharing_a_url_each_record_their_key_rotation(app):
     rotated = _shared_url((KEY_B, "one"), (KEY_B + "-2", "two"))
     assert _sync(app, rotated) == [_sync_parent(
         "reload",
-        _child("m1", "endpoints[http://a/v1].api_key", None, "(changed)"),
-        _child("m1", "endpoints[http://a/v1].api_key", None, "(changed)"),
+        _child("m1", "endpoints[0].api_key", None, "(changed)"),
+        _child("m1", "endpoints[1].api_key", None, "(changed)"),
     )]
     with app.app_context():
         assert_audit_free_of(KEY_A + "-2", KEY_B + "-2")
     assert _sync(app, rotated) == []
 
 
+def test_an_endpoint_url_with_a_query_names_its_changes_without_it(app):
+    """A query (Azure's api-version, or a key) is left out of the key, which it would cut short."""
+    url = f"https://host/v1?api-version=2024-06-01&key={KEY_A}"
+    _sync(app, _model(url=url))
+    moved = _model(url=url, api_key=KEY_B)
+    moved["endpoints"][0]["model"] = "upstream-name"
+    assert _sync(app, moved) == [_sync_parent(
+        "reload",
+        _child("m1", "endpoints[https://host/v1].api_key", None, "(changed)"),
+        _child("m1", "endpoints[https://host/v1].model", None, "upstream-name"),
+    )]
+    assert _sync(app, _model()) == [_sync_parent(
+        "reload",
+        _child("m1", "endpoints[http://a/v1].url", None, "http://a/v1"),
+        _child("m1", "endpoints[https://host/v1].url", None, "(cleared)"),
+    )]
+
+
+def test_an_endpoint_url_that_does_not_parse_never_shows_its_credential(app):
+    """Without a scheme the URL cannot name the endpoint, and its value loses its credential."""
+    url = f"user:{KEY_B}@host/v1?token={KEY_B}"
+    _sync(app, _model())
+    added = _model()
+    added["endpoints"].append({"url": url, "api_key": KEY_A, "model": "one"})
+    ((row, []),) = _sync(app, added)
+    assert row[3] == "endpoints[1].url"
+    rotated = _model()
+    rotated["endpoints"].append({"url": url, "api_key": KEY_A + "-2", "model": "two"})
+    assert _sync(app, rotated) == [_sync_parent(
+        "reload",
+        _child("m1", "endpoints[1].api_key", None, "(changed)"),
+        _child("m1", "endpoints[1].model", "one", "two"),
+    )]
+    with app.app_context():
+        assert_audit_free_of(KEY_A + "-2")
+
+
 def test_a_model_removed_from_the_config_is_recorded_as_disabled(app):
     _sync(app, _model("m1"), _model("m2", url="http://b/v1"))
     assert _sync(app, _model("m1")) == [_sync_parent(
-        "reload", _child("m2", "disabled", "off", "on"), _child("m2", "endpoint", "http://b/v1", None),
+        "reload", _child("m2", "disabled", "off", "on"), _child("m2", "endpoints[http://b/v1].url", "http://b/v1", None),
     )]
     # Already disabled with no active endpoint: nothing more to record.
     assert _sync(app, _model("m1")) == []

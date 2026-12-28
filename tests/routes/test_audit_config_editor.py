@@ -193,9 +193,9 @@ def test_an_email_alias_or_endpoint_in_a_model_change_is_redacted(app, config_fi
                                  {"url": f"http://b/v1?key={ENDPOINT_KEY}", "api_key": ENDPOINT_KEY}]}
         sync_models_from_yaml({"models": [changed]}, "reload")
         assert audit_tree()[-1][1] == [
-            (None, "model", "m1", "endpoint", None, "(set)", None),
-            (None, "model", "m1", "endpoint", None, "(set)", None),
-            (None, "model", "m1", "endpoint", "http://a/v1", None, None),
+            (None, "model", "m1", "endpoints[http://example.com/v1].url", None, "(set)", None),
+            (None, "model", "m1", "endpoints[http://b/v1].url", None, "(set)", None),
+            (None, "model", "m1", "endpoints[http://a/v1].url", "http://a/v1", None, None),
             (None, "model", "m1", "alias", None, "(email)", None),
         ]
         assert_audit_free_of(email, ENDPOINT_KEY)
