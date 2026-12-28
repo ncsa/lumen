@@ -17,7 +17,11 @@ function initUserSearch(opts) {
   let searchSeq = 0;  // bumped by every new search and every reset; older responses are dropped
   const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
-  function hide() { list.classList.remove('show'); input.setAttribute('aria-expanded', 'false'); }
+  // A field that is not a combobox at the moment (the audit ID box for a key) gets no aria-expanded.
+  function hide() {
+    list.classList.remove('show');
+    if (input.getAttribute('role') === 'combobox') input.setAttribute('aria-expanded', 'false');
+  }
   function choose(i) {
     const item = results[i];
     if (!item) return;
@@ -26,7 +30,7 @@ function initUserSearch(opts) {
   }
   function show(users) {
     results = users;
-    if (!users.length) { hide(); return; }
+    if (!users.length) { list.replaceChildren(); hide(); return; }
     list.innerHTML = users.map((u, i) =>
       `<li role="option" id="${opts.listId}-opt-${i}" class="dropdown-item py-1" style="cursor:pointer" tabindex="-1" data-index="${i}">
          <span class="fw-semibold">${esc(u.name)}</span>

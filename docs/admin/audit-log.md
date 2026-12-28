@@ -29,7 +29,7 @@ One action can change several things. For example, a new user's first login adds
 
 An action that changes just one thing is a single row without the button. The page is paged by action: **Display 25 actions** shows 25 actions, however many changes they have.
 
-On a phone, each row is shown as a list of its fields, and the changes of an action are marked by a bar on their left.
+On a phone, each row is shown as a list of its fields, and the changes of an action are marked by a bar on their left. The column headers are hidden there, so a **Newest first** / **Oldest first** button above the log switches the order instead of **Time**.
 
 ## Filtering
 
@@ -39,8 +39,8 @@ Pick filters and click **Apply**. Filters combine: a change must match all of th
 |---|---|
 | Target | Changes to one kind of thing. Pick one to filter by an ID too: a user, project or group (type a name and pick it), a key (paste its ID), a model (pick it) or a `config.yaml` section (type the start of its name, for example `rate_limiting`). |
 | Who | Changes made by one user (type a name or email and pick it from the list), or by **System**. |
-| Key | Changes to one field, for example `input_cost_per_million`. The list offers every key in the log. |
-| Value names user | Changes whose old value, new value or note names a user, for example a group owner change. |
+| Key | Changes to one field, for example `input_cost_per_million`. The list offers the keys in the log, leaving out keys with brackets, such as `role [user:…]` or `endpoints[0].url`; type those in full. |
+| Value names user | Changes whose key, old value, new value or note names a user, for example a group owner change. |
 | Key or value contains | Changes whose key, old value, new value or note contains some text. |
 | From / To | Changes made on or between these days. |
 

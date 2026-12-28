@@ -30,6 +30,7 @@ _AUDIT_MISSING = {
 }
 _ERASED_REF = "user:erased"
 # The columns that hold values, where users appear as tokens.
+AUDIT_KEYS_LIMIT = 500
 _VALUE_COLUMNS = (AuditLog.old_value, AuditLog.new_value, AuditLog.note)
 
 
@@ -122,7 +123,7 @@ def _filters(args):
     if involves := args.get("involves", "").strip():
         involves_uuid = _user_uuid(involves)
         token = f"[user:{involves_uuid}]"
-        clauses.append(or_(*(column.contains(token, autoescape=True) for column in _VALUE_COLUMNS))
+        clauses.append(or_(*(column.contains(token, autoescape=True) for column in (AuditLog.key, *_VALUE_COLUMNS)))
                        if involves_uuid else false())
     if q := args.get("q", "").strip():
         clauses.append(or_(*(column.icontains(q, autoescape=True) for column in (AuditLog.key, *_VALUE_COLUMNS))))
@@ -199,8 +200,8 @@ def _entry(log, actor_uuid, actor_type, matched):
     """One row as the page shows it, with ``actor`` / ``ref`` as keys into refs."""
     if log.actor_entity_id is None:
         actor = None
-    elif actor_type == "user":
-        actor = f"user:{actor_uuid}"
+    elif actor_type in ("user", "project"):
+        actor = f"{actor_type}:{actor_uuid}"
     else:
         actor = _ERASED_REF  # the ghost: every erased user is the same "Erased user"
     if log.target_ref is not None:
@@ -231,8 +232,14 @@ def _wanted_refs(entry):
 
 
 def audit_keys():
-    """Every key in the log, sorted, for the key filter's suggestions."""
-    return db.session.scalars(select(AuditLog.key).where(AuditLog.key.is_not(None)).distinct().order_by(AuditLog.key)).all()
+    """The keys in the log, sorted, for the key filter's suggestions.
+
+    A key with brackets names a user, project or list item (``role [user:<uuid>]``,
+    ``endpoints[2]``): one per thing, so they are left out, and the list is capped.
+    """
+    stmt = (select(AuditLog.key).where(AuditLog.key.is_not(None), ~AuditLog.key.contains("["))
+            .distinct().order_by(AuditLog.key).limit(AUDIT_KEYS_LIMIT))
+    return db.session.scalars(stmt).all()
 
 
 def audit_page(args, page, per_page, order):

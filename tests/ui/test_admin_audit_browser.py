@@ -3,7 +3,7 @@
 Every same-origin request is answered by the Flask test client and Bootstrap's JS
 is served from the pinned copy, like test_models_access_browser.py.
 """
-from datetime import datetime
+from datetime import datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -162,6 +162,9 @@ def test_the_tree_opens_and_closes_by_mouse_and_keyboard(audit_page):
     assert toggle.get_attribute("aria-expanded") == "false" and children.nth(0).is_hidden()
     page.click("#expandAll")
     assert toggle.get_attribute("aria-expanded") == "true" and children.nth(2).is_visible()
+    # A change is shaded through the variable Bootstrap paints table cells with (its CSS is not loaded here).
+    assert _cells(children.nth(0)).nth(4).evaluate(
+        "e => getComputedStyle(e).getPropertyValue('--bs-table-bg').trim()") == "#f8f9fa"
     # Unfiltered, nothing is marked.
     assert page.locator("#auditBody .audit-match, #auditBody .audit-dim").count() == 0
     assert not errors
@@ -177,6 +180,7 @@ def test_time_header_flips_the_order(audit_page):
                            ".textContent === 'active'")
     assert requests[-1]["order"] == ["asc"]
     assert "order=asc" in page.url
+    assert "oldest action first" in page.locator("#auditTable caption").inner_text()
     header.press("Enter")
     page.wait_for_function("document.querySelector('#timeHeader').getAttribute('aria-sort') === 'descending'")
     assert not errors
@@ -289,8 +293,13 @@ def test_filters_from_the_url_and_the_form(audit_page):
 
 def test_model_and_config_ids(audit_page):
     page, errors, requests, _, _ = audit_page
+    page.select_option("#f-target", "user")
+    assert page.locator("#f-id").get_attribute("role") == "combobox"
     page.select_option("#f-target", "config")
     assert page.locator("#f-id-label").inner_text() == "Config section"
+    # Typed, not picked: a plain text box, not a combobox.
+    assert page.locator("#f-id").evaluate("e => ['role', 'aria-autocomplete', 'aria-expanded', 'aria-controls']"
+                                          ".filter(a => e.hasAttribute(a))") == []
     assert page.locator("#f-model-box").is_hidden()
     page.fill("#f-id", "rate_limiting")
     _submit(page)
@@ -340,6 +349,87 @@ def test_a_page_past_the_last_says_so(audit_page):
     assert not errors
 
 
+def test_a_date_that_is_not_a_plain_day_is_dropped_and_said_so(audit_page):
+    page, errors, requests, _, _ = audit_page
+    for value in ("yesterday", "2026-12-01T12:00:00Z"):
+        page.goto(f"{ORIGIN}/admin/audit?from={value}")
+        page.wait_for_function("document.querySelector('#rangeLabel').textContent === 'Showing 1 to 4 of 4 actions'")
+        assert "from" not in requests[-1] and "from=" not in page.url
+        assert page.locator("#f-error").inner_text() == "Ignored a date that is not in the form YYYY-MM-DD."
+    assert not errors
+
+
+def test_dates_at_the_ends_of_the_calendar(audit_page):
+    page, errors, requests, _, _ = audit_page
+    # The day after 9999-12-31 is past what the server takes: there is no upper bound to send.
+    page.goto(f"{ORIGIN}/admin/audit?to=9999-12-31")
+    page.wait_for_function("document.querySelector('#rangeLabel').textContent === 'Showing 1 to 4 of 4 actions'")
+    assert "to" not in requests[-1] and page.locator("#f-error").is_hidden()
+    # A two-digit year is that year, not 19xx.
+    page.goto(f"{ORIGIN}/admin/audit?from=0050-01-01")
+    page.wait_for_function("document.querySelector('#rangeLabel').textContent === 'Showing 1 to 4 of 4 actions'")
+    assert requests[-1]["from"][0].startswith("0050-01-01T")
+    assert not errors
+
+
+@pytest.fixture
+def many_actions(app, audit_page):
+    """26 more actions: 30 in all, two pages of 25."""
+    with app.app_context():
+        for n in range(26):
+            record_audit(("config", "app"), f"app.setting_{n}", "a", "b", created_at=datetime(2026, 11, 1) + timedelta(hours=n))
+        db.session.commit()
+    return audit_page
+
+
+def test_paging_past_the_last_page_and_back(many_actions):
+    page, errors, requests, _, _ = many_actions
+    page.goto(f"{ORIGIN}/admin/audit?page=5")
+    page.wait_for_function("document.querySelector('#rangeLabel').textContent.startsWith('Page 5')")
+    pager = page.locator("#pagination")
+    assert pager.get_by_role("button", name="Next page").is_disabled()
+    assert pager.get_by_role("button", name="2").is_visible()
+    # Back from past the last page lands on the last page, and focus stays on the table.
+    with page.expect_response(lambda r: "page=2" in r.url):
+        pager.get_by_role("button", name="Previous page").click()
+    page.wait_for_function("document.querySelector('#rangeLabel').textContent === 'Showing 26 to 30 of 30 actions'")
+    assert page.evaluate("document.activeElement.id") == "auditTable"
+    assert pager.get_by_role("button", name="Next page").is_disabled()
+    page.goto(f"{ORIGIN}/admin/audit?page=-3")
+    page.wait_for_function("document.querySelector('#rangeLabel').textContent === 'Showing 1 to 25 of 30 actions'")
+    assert requests[-1]["page"] == ["1"]
+    assert pager.get_by_role("button", name="Previous page").is_disabled()
+    assert not errors
+
+
+def test_a_failed_load_is_announced_and_leaves_nothing_stale(many_actions):
+    page, errors, _, _, _ = many_actions
+    page.goto(f"{ORIGIN}/admin/audit")
+    page.wait_for_selector("#pagination button")
+    page.route("**/admin/api/audit?**", lambda route: route.fulfill(status=500, body="boom"))
+    page.click("#auditFilters button[type=submit]")
+    page.wait_for_selector("#loadError:not([hidden])")
+    assert page.locator("#loadError").inner_text() == "Failed to load the audit log."
+    assert page.locator("#loadError").get_attribute("role") == "alert"
+    assert page.locator("#auditBody tr").count() == 0 and page.locator("#pagination button").count() == 0
+    page.click("#expandAll")
+    page.click("#collapseAll")
+    page.unroute("**/admin/api/audit?**")
+    _submit(page)
+    assert page.locator("#loadError").is_hidden()
+    assert not errors
+
+
+def test_a_bookmarked_model_that_is_gone_is_kept(audit_page):
+    page, errors, requests, _, _ = audit_page
+    page.goto(f"{ORIGIN}/admin/audit?target=model&id=gone-model")
+    page.wait_for_function("document.querySelector('#rangeLabel').textContent === 'No actions found'")
+    assert page.locator("#f-model").input_value() == "gone-model"
+    _submit(page)
+    assert requests[-1]["target"] == ["model"] and requests[-1]["id"] == ["gone-model"]
+    assert not errors
+
+
 def test_the_id_can_be_copied(audit_page):
     page, errors, _, ids, _ = audit_page
     # The test origin is plain http, which has no Clipboard API: stand one in.
@@ -347,6 +437,11 @@ def test_the_id_can_be_copied(audit_page):
     page.get_by_role("button", name="Copy user ID of Test User").click()
     page.wait_for_function("document.querySelector('#copyStatus').textContent === 'ID copied to clipboard'")
     assert page.evaluate("window.copied") == ids["user"]
+    # Sighted users see a check in place of the clipboard.
+    copy = page.get_by_role("button", name="Copy user ID of Test User")
+    assert copy.locator("i").get_attribute("class") == "bi bi-check2"
+    page.wait_for_function("document.querySelector('[aria-label=\"Copy user ID of Test User\"] i').className"
+                           " === 'bi bi-clipboard'")
     assert not errors
 
 
@@ -447,6 +542,27 @@ def test_rows_stack_on_a_phone_with_a_bordered_indent(audit_page):
     # Each cell is labelled with its column; empty ones are left out.
     assert _cells(child).nth(4).evaluate("e => getComputedStyle(e, '::before').content") == '"Key: "'
     assert _cells(child).nth(7).is_hidden()
+    # A change shows no "Time:" label of its own.
+    assert _cells(child).nth(0).evaluate("e => getComputedStyle(e, '::before').content") == "none"
+    page.click("#collapseAll")
+    assert child.is_hidden()
     # The stacked table needs no sideways scrolling.
     assert page.evaluate("(t => t.scrollWidth <= t.clientWidth)(document.querySelector('.table-responsive'))")
+    assert not errors
+
+
+def test_a_phone_sorts_from_the_toolbar(audit_page):
+    page, errors, requests, _, _ = audit_page
+    page.set_viewport_size({"width": 375, "height": 800})
+    # The header row is out of sight, so it is out of the tab order too.
+    page.wait_for_function("document.querySelector('#timeHeader').tabIndex === -1")
+    button = page.locator("#sortToggle")
+    assert button.is_visible() and button.inner_text() == "Newest first"
+    with page.expect_response(lambda r: "order=asc" in r.url):
+        button.click()
+    page.wait_for_function("document.querySelector('#sortToggle').textContent === 'Oldest first'")
+    assert requests[-1]["order"] == ["asc"]
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.wait_for_function("document.querySelector('#timeHeader').tabIndex === 0")
+    assert button.is_hidden()
     assert not errors

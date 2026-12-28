@@ -4,12 +4,14 @@ from datetime import datetime, timedelta
 from http import HTTPStatus
 
 import pytest
+from sqlalchemy import event, select
 
 from lumen.commands import erase_entity_cmd
 from lumen.extensions import db
 from lumen.models.api_key import APIKey
 from lumen.models.entity import Entity
 from lumen.models.group import Group
+from lumen.services import audit_view
 from lumen.services.audit import ERASED_USER_TOKEN, group_ref, project_ref, record_audit, user_ref
 from lumen.services.erasure import get_or_create_ghost
 from tests.conftest import make_project
@@ -102,6 +104,19 @@ def test_page_renders_targets_model_names_and_keys(admin_client, log):
     # The keys present in the log are offered for the key filter.
     for key in ("access", "consented_at", "rate_limiting.chat", "config.yaml reload"):
         assert f'<option value="{key}"></option>' in html
+
+
+def test_key_suggestions_leave_out_bracketed_keys_and_are_capped(app, admin_client, log, monkeypatch):
+    with app.app_context():
+        _action(20, ("config", "app"), "endpoints[0].url", "a", "b")
+        _action(21, ("config", "app"), f"role [user:{log['user']}]", "a", "b")
+        db.session.commit()
+    html = admin_client.get("/admin/audit").data.decode()
+    assert "endpoints[0].url" not in html and "role [user:" not in html
+    monkeypatch.setattr(audit_view, "AUDIT_KEYS_LIMIT", 2)
+    html = admin_client.get("/admin/audit").data.decode()
+    datalist = html.split('<datalist id="f-key-options">')[1].split("</datalist>")[0]
+    assert datalist.count("<option") == 2
 
 
 def test_nav_links_to_the_audit_log(admin_client):
@@ -232,13 +247,18 @@ def test_id_config_is_a_section_prefix(admin_client, log):
     assert _days(_get(admin_client, target="config", id="%")) == []
 
 
-def test_involves_matches_the_users_token_in_old_new_or_note(app, admin_client, log):
+def test_involves_matches_the_users_token_in_key_old_new_or_note(app, admin_client, log):
     assert _days(_get(admin_client, involves=log["user"])) == [7, 5]
     assert _days(_get(admin_client, involves=log["admin"])) == [8, 5]
     with app.app_context():
         _action(20, ("config", "app"), "app.name", note=f"asked by {log['admin']} [user:{log['admin']}]")
         db.session.commit()
     assert _days(_get(admin_client, involves=log["admin"])) == [20, 8, 5]
+    # A user named in the key counts too.
+    with app.app_context():
+        _action(21, ("config", "app"), f"role [user:{log['admin']}]", "member", "manager")
+        db.session.commit()
+    assert _days(_get(admin_client, involves=log["admin"])) == [21, 20, 8, 5]
 
 
 def test_system_actor(admin_client, log):
@@ -327,6 +347,17 @@ def test_an_id_without_its_target_matches_nothing(admin_client, log, target):
 def test_a_project_uuid_is_not_a_user(admin_client, log):
     assert _get(admin_client, target="user", id=log["project"])["total"] == 0
     assert _get(admin_client, involves=log["project"])["total"] == 0
+
+
+def test_a_project_actor_is_named_as_that_project(app, admin_client, log):
+    with app.app_context():
+        project = db.session.execute(select(Entity).where(Entity.name == "Audit Project")).scalar_one()
+        _action(20, ("config", "app"), "app.name", "a", "b", actor=project)
+        db.session.commit()
+    data = _get(admin_client)
+    actor = data["actions"][0]["actor"]
+    assert actor == f"project:{log['project']}"
+    assert data["refs"][actor]["name"] == "Audit Project"
 
 
 def test_ghost_uuid_as_actor_names_nobody(app, admin_client, log):
@@ -425,7 +456,6 @@ def test_a_project_key_links_to_its_project(app, admin_client, admin_user):
 
 def test_a_fixed_number_of_queries_per_page(app, admin_client, log):
     """refs are looked up in batches and an action's rows in one query: the cost of a page is fixed."""
-    from sqlalchemy import event
     statements = []
     with app.app_context():
         engine = db.engine
@@ -492,6 +522,11 @@ def test_after_erasure_the_user_is_gone_from_the_page(app, admin_client, admin_u
 def test_user_search_returns_the_uuid(admin_client, test_user):
     users = admin_client.get("/admin/api/users/search?q=test").get_json()["users"]
     assert users == [{"id": test_user["uuid"], "name": "Test User", "email": "testuser@example.com"}]
+
+
+def test_user_search_treats_wildcards_as_text(admin_client, test_user):
+    assert admin_client.get("/admin/api/users/search?q=%25%25").get_json()["users"] == []
+    assert admin_client.get("/admin/api/users/search?q=__").get_json()["users"] == []
 
 
 def test_target_search_resolves_project_and_group_names_to_uuids(admin_client, log):

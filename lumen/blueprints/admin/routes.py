@@ -632,7 +632,7 @@ def users_search_api():
         select(Entity)
         .where(
             Entity.entity_type == "user",
-            db.or_(Entity.email.ilike(f"%{q}%"), Entity.name.ilike(f"%{q}%")),
+            db.or_(Entity.email.icontains(q, autoescape=True), Entity.name.icontains(q, autoescape=True)),
         )
         .order_by(Entity.name)
         .limit(10)
