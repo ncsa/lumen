@@ -157,8 +157,12 @@ def key_ttl_choices(selected: Optional[int] = None, key_type: str = KEY_TYPE_NOR
 
 
 def key_expires_at(ttl: int) -> Optional[datetime]:
-    """Absolute expiry for a key given its TTL from now; None when ttl is 0 (never)."""
-    return utcnow() + timedelta(seconds=ttl) if ttl else None
+    """Absolute expiry for a key given its TTL from now; None when ttl is 0 (never).
+
+    Whole seconds, the resolution expiries are shown and audited at: two resets in
+    the same second give the same expiry, so the second changes and records nothing.
+    """
+    return (utcnow() + timedelta(seconds=ttl)).replace(microsecond=0) if ttl else None
 
 
 def expire_keys() -> int:

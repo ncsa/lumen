@@ -499,6 +499,36 @@ def record_changes(target, changes, action=None, note=None, actor=None, parent=N
     return [row for row in rows if row is not None]
 
 
+def record_key_created(api_key, owner, note=None, actor=None):
+    """Record a new key: a ``created`` parent with ``owner``, ``key_type`` and ``expires_at`` children.
+
+    ``owner`` is the user or project the key belongs to. The key's name is typed by
+    people, so it is left out like other free text (see text_change); the viewer shows
+    the key's current name through the target. A key that never expires shows
+    ``never``. ``note`` is ``via OAuth`` for a key minted by an OAuth approval. Never
+    commits; the key must be flushed so it has its uuid.
+    """
+    return record_changes(api_key, {
+        "owner": (None, owner),
+        "key_type": (None, api_key.key_type),
+        "expires_at": (None, api_key.expires_at or "never"),
+    }, action="created", note=note, actor=actor)
+
+
+def record_consent(target, model_name, changes, via, actor=None):
+    """Record the consent timestamps one call set, for the user or project ``target``.
+
+    ``changes`` is ``{"consented_at" / "early_access_at": (None, time)}`` for the
+    timestamps this call set (see services.consent.fill_consent); nothing is written
+    when it is empty. One timestamp is one row, two are a ``consent`` parent with
+    both as children. The note names the model and the path: ``m1, web`` or ``m1, api``.
+    Never commits.
+    """
+    changed = sum(1 for old, new in changes.values() if old != new)
+    return record_changes(target, changes, action="consent" if changed > 1 else None,
+                          note=f"{model_name}, {via}", actor=actor)
+
+
 @contextmanager
 def audit_action(target, action, note=None, actor=None):
     """Collect the rows of an action whose changes come from several places.
