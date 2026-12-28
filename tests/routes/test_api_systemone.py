@@ -426,3 +426,108 @@ def test_upstream_failure_is_500_and_released(app, client, monkeypatch, decision
     assert (state.admits, state.releases) == (1, 1)
     with app.app_context():
         assert _usage_rows() == 0
+
+
+# ---------------------------------------------------------------------------
+# /v1/decisions (OpenAI Decisions API)
+# ---------------------------------------------------------------------------
+
+DECISIONS_BODY = {
+    "model": "test-model",
+    "input": "The package arrived with a broken screen.",
+    "questions": [{"type": "predicate", "instructions": "Is the item damaged?"}],
+}
+
+
+def _post_decisions(client, token, body):
+    return client.post("/v1/decisions", headers={"Authorization": f"Bearer {token}"}, json=body)
+
+
+@pytest.mark.parametrize("body, message", [
+    (None, "Invalid request body"),
+    ([1, 2], "Invalid request body"),
+    ({"input": "hi"}, "model is required"),
+    ({"model": 5, "input": "hi"}, "model is required"),
+    ({"model": "test-model", "input": "hi"}, "questions must be a non-empty list"),
+    ({"model": "test-model", "input": "hi", "questions": []}, "questions must be a non-empty list"),
+    ({"model": "test-model", "input": "hi", "questions": {"q": {}}}, "questions must be a non-empty list"),
+], ids=["empty", "non-dict", "no-model", "non-str-model", "no-questions", "empty-questions", "dict-questions"])
+def test_decisions_validation(client, monkeypatch, decision_model, api_key, body, message):
+    token, _ = api_key
+    calls, _ = _upstream(monkeypatch, _response())
+
+    resp = _post_decisions(client, token, body)
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    assert message in resp.get_json()["error"]["message"]
+    assert calls == []
+
+
+def test_decisions_forwards_allowlist_bills_and_rewrites_model(
+    app, client, monkeypatch, test_user, decision_model, api_key,
+):
+    token, _ = api_key
+    calls, _ = _upstream(monkeypatch, {
+        "model": "upstream-name",
+        "answers": [{"type": "predicate", "answer": True}],
+        "usage": {"input_tokens": 250, "output_tokens": 0},
+    })
+
+    resp = _post_decisions(client, token, {
+        **DECISIONS_BODY,
+        "safety_identifier": "user-1",
+        "joint": True,
+        "state": "dropped",
+        "stream": True,
+        "extra_body": {"nope": 1},
+    })
+
+    assert resp.status_code == HTTPStatus.OK
+    data = resp.get_json()
+    assert data["model"] == "test-model"
+    assert data["answers"] == [{"type": "predicate", "answer": True}]
+
+    assert len(calls) == 1
+    assert calls[0]["path"] == "/decisions"
+    sent = calls[0]["body"]
+    assert set(sent) == {"model", "input", "questions", "safety_identifier", "joint", "cache_salt"}
+    assert sent["model"] == "dummy"
+    assert sent["input"] == DECISIONS_BODY["input"]
+    assert sent["safety_identifier"] == "user-1"
+    assert sent["joint"] is True
+    with app.app_context():
+        assert sent["cache_salt"] == cache_salt_for_entity(test_user["id"])
+        balance = db.session.execute(select(EntityBalance)).scalar_one()
+        assert float(balance.coins_left) == pytest.approx(100 - 250 / 1_000_000)
+        log = db.session.execute(select(RequestLog)).scalar_one()
+        assert log.source == "api"
+        assert log.input_tokens == 250
+        assert log.output_tokens == 0
+
+
+def test_decisions_refuses_embedding_model_and_maps_unsupported_backend(
+    app, client, monkeypatch, test_user, test_model, test_model_endpoint, api_key,
+):
+    token, _ = api_key
+    with app.app_context():
+        _grant_finite_pool(app, test_user["id"])
+        _set_model_flag(app, test_model, output_modalities=["embedding"])
+    model_cache.refresh(app)
+    calls, _ = _upstream(monkeypatch, _response())
+
+    resp = _post_decisions(client, token, DECISIONS_BODY)
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    assert resp.get_json()["error"]["code"] == "model_not_supported"
+    assert calls == []
+
+    with app.app_context():
+        _set_model_flag(app, test_model, output_modalities=["decision"])
+    model_cache.refresh(app)
+    _upstream(monkeypatch, _make_openai_error(openai.APIStatusError, HTTPStatus.NOT_IMPLEMENTED, {"message": "nope"}))
+
+    resp = _post_decisions(client, token, DECISIONS_BODY)
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    assert resp.get_json()["error"] == {
+        "message": "Model 'test-model' does not support decisions",
+        "type": "invalid_request_error",
+        "code": "model_not_supported",
+    }

@@ -82,6 +82,9 @@ def _call(client, token, route):
     if route == "systemone":
         return client.post("/v1/systemone", headers={"Authorization": f"Bearer {token}"},
                            json={"model": model, "state": "hi", "questions": {"q": {"type": "noul"}}})
+    if route == "decisions":
+        return client.post("/v1/decisions", headers={"Authorization": f"Bearer {token}"},
+                           json={"model": model, "input": "hi", "questions": [{"type": "predicate"}]})
     if route in ("transcriptions", "translations"):
         return client.post(f"/v1/audio/{route}", headers={"Authorization": f"Bearer {token}"},
                            data={"model": model, "file": (BytesIO(b"audio"), "a.flac")},
@@ -99,6 +102,7 @@ def _call(client, token, route):
     ("translations", "transcriptions", "translations"),
     ("embeddings", "embeddings", "embeddings"),
     ("systemone", "chat", "systemone"),
+    ("decisions", "chat", "decisions"),
     ("messages", "systemone", "completions"),
 ])
 def test_generating_routes_share_one_budget(client, caller, first, second, third):

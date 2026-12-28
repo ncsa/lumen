@@ -153,12 +153,13 @@ def _cache_salt(data: dict, entity_id: int) -> str:
     return client_salt if isinstance(client_salt, str) and client_salt else cache_salt_for_entity(entity_id)
 
 
-# Request fields forwarded to /v1/systemone, an allowlist like _FORWARD_NATIVE.
-# `model` and `cache_salt` are set by the view.
+# Request fields forwarded to /v1/systemone and /v1/decisions, allowlists like
+# _FORWARD_NATIVE. `model` and `cache_salt` are set by the view.
 _FORWARD_SYSTEMONE = (
     "state", "questions", "instructions", "chat_template_kwargs", "joint",
     "images", "audio", "videos",
 )
+_FORWARD_DECISIONS = ("input", "questions", "safety_identifier", "joint")
 # Upstream statuses that mean the backend cannot answer decisions for the model.
 _NO_DECISIONS = (HTTPStatus.NOT_FOUND, HTTPStatus.METHOD_NOT_ALLOWED, HTTPStatus.NOT_IMPLEMENTED)
 # The backend fetches media URLs itself, and may read a bare path from its own
@@ -724,9 +725,9 @@ def _snapshot_unavailable():
 def _purpose_refusal(model_name: str, model_config, purpose: str):
     """400 when the model cannot serve ``purpose``, else None.
 
-    A decision model is refused everywhere but ``"decision"`` (systemone), and
-    an embedding model everywhere but ``"embeddings"``. ``"audio"``
-    (transcriptions, translations) also refuses a model whose
+    A decision model is refused everywhere but ``"decision"`` (systemone and
+    decisions), and an embedding model everywhere but ``"embeddings"``.
+    ``"audio"`` (transcriptions, translations) also refuses a model whose
     ``input_modalities`` does not include ``"audio"``, unset included; the
     embedding message wins for an embedding model. Any other model may ask
     for decisions: the backend refuses one it cannot serve.
@@ -735,7 +736,7 @@ def _purpose_refusal(model_name: str, model_config, purpose: str):
         if purpose == "decision":
             return None
         return _err(
-            f"Model '{model_name}' is a decision model; call it through /v1/systemone",
+            f"Model '{model_name}' is a decision model; call it through /v1/systemone or /v1/decisions",
             status=HTTPStatus.BAD_REQUEST, err_code="model_not_supported",
         )
     if purpose != "embeddings" and is_embedding_model(model_config):
@@ -759,8 +760,8 @@ def _preflight(model_name: str, purpose: str = "generate"):
 
     ``purpose`` names the route family: ``"generate"`` (chat, completions,
     messages), ``"audio"`` (transcriptions, translations), ``"embeddings"`` or
-    ``"decision"`` (systemone). A model that cannot serve it (an embedding
-    model anywhere but embeddings, a decision model anywhere but systemone, a
+    ``"decision"`` (systemone, decisions). A model that cannot serve it (an embedding
+    model anywhere but embeddings, a decision model anywhere but decision routes, a
     model without the ``"audio"`` input marker on an audio route) gets a 400
     (see _purpose_refusal). That check
     runs only after the access and budget check, so an entity without access
@@ -1397,37 +1398,21 @@ def embeddings():
         live_state.release(ticket)
 
 
-@api_bp.route("/systemone", methods=["POST"])
-@api_key_required
-@api_generation_limit
-def systemone():
-    """System One decisions, billed from the reported usage at the model's rates.
+def _do_decision(path: str, fields: tuple[str, ...], *, data: dict, model_name: str):
+    """Proxy a non-streaming decision request at ``path`` and bill it.
 
-    Same shape as the other non-streaming paths: preflight, admit, upstream
-    call, bill_request. A decision model's output price is always 0, so it is
-    billed for input only. The backend validates the questions and its 4xx is
-    passed through.
+    Shared by /v1/systemone and /v1/decisions. Same shape as the other
+    non-streaming paths: preflight, admit, upstream call, bill_request. A
+    decision model's output price is always 0, so it is billed for input only.
+    The backend validates the questions and its 4xx is passed through.
     """
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict) or not data:
-        return _err("Invalid request body")
-
-    model_name = data.get("model")
-    if not model_name or not isinstance(model_name, str):
-        return _err("model is required")
-    if not isinstance(data.get("questions"), dict) or not data["questions"]:
-        return _err("questions must be a non-empty object")
-    for key in ("images", "audio", "videos"):
-        if key in data and not _valid_media(data[key]):
-            return _err(f"{key} must be a list of http://, https:// or data: URLs")
-
     model_config, endpoint, effective, err = _preflight(model_name, purpose="decision")
     if err:
         return err
 
     entity_id = g.entity.id
     ak_id = g.api_key.id
-    forward = {k: data[k] for k in _FORWARD_SYSTEMONE if k in data}
+    forward = {k: data[k] for k in fields if k in data}
     forward["cache_salt"] = _cache_salt(data, entity_id)
     # Forward the endpoint's override name, else the CANONICAL model name.
     remote_model   = endpoint.model_name or model_config.model_name
@@ -1449,15 +1434,16 @@ def systemone():
     # rejection, and the finally runs when the request itself finishes.
     live_state = get_live_state()
     ticket = live_state.admit(model_config.model_name, entity_id)
+    route_label = path.lstrip("/")
 
     try:
         try:
             t0 = _time.monotonic()
             with openai.OpenAI(api_key=ep_api_key, base_url=ep_url,
                                timeout=timeout, max_retries=max_retries) as client:
-                # Not an OpenAI API: the SDK's generic POST keeps its timeout,
-                # retries and error types. cast_to=object returns the parsed JSON.
-                payload = client.post("/systemone", cast_to=object,
+                # Generic POST keeps the SDK's timeout, retries and error types.
+                # cast_to=object returns the parsed JSON.
+                payload = client.post(path, cast_to=object,
                                       body={"model": remote_model, **forward})
             duration = _time.monotonic() - t0
             if not isinstance(payload, dict):
@@ -1465,14 +1451,14 @@ def systemone():
         except openai.APIStatusError as exc:
             if exc.status_code not in _NO_DECISIONS:
                 return _err(*_classify_upstream_error(
-                    exc, f"upstream systemone error (endpoint={ep_id} {ep_url} model={remote_model})"))
-            logger.warning("upstream systemone unsupported (endpoint=%s %s model=%s, upstream %s)",
-                           ep_id, ep_url, remote_model, exc.status_code)
+                    exc, f"upstream {route_label} error (endpoint={ep_id} {ep_url} model={remote_model})"))
+            logger.warning("upstream %s unsupported (endpoint=%s %s model=%s, upstream %s)",
+                           route_label, ep_id, ep_url, remote_model, exc.status_code)
             return _err(f"Model '{model_name}' does not support decisions",
                         status=HTTPStatus.BAD_REQUEST, err_code="model_not_supported")
         except Exception as exc:
             return _err(*_classify_upstream_error(
-                exc, f"upstream systemone error (endpoint={ep_id} {ep_url} model={remote_model})"))
+                exc, f"upstream {route_label} error (endpoint={ep_id} {ep_url} model={remote_model})"))
 
         usage = payload.get("usage")
         if usage is None:
@@ -1498,6 +1484,45 @@ def systemone():
         return jsonify(payload)
     finally:
         live_state.release(ticket)
+
+
+@api_bp.route("/systemone", methods=["POST"])
+@api_key_required
+@api_generation_limit
+def systemone():
+    """System One decisions, billed from the reported usage at the model's rates."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data:
+        return _err("Invalid request body")
+
+    model_name = data.get("model")
+    if not model_name or not isinstance(model_name, str):
+        return _err("model is required")
+    if not isinstance(data.get("questions"), dict) or not data["questions"]:
+        return _err("questions must be a non-empty object")
+    for key in ("images", "audio", "videos"):
+        if key in data and not _valid_media(data[key]):
+            return _err(f"{key} must be a list of http://, https:// or data: URLs")
+
+    return _do_decision("/systemone", _FORWARD_SYSTEMONE, data=data, model_name=model_name)
+
+
+@api_bp.route("/decisions", methods=["POST"])
+@api_key_required
+@api_generation_limit
+def decisions():
+    """OpenAI Decisions API, billed from the reported usage at the model's rates."""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data:
+        return _err("Invalid request body")
+
+    model_name = data.get("model")
+    if not model_name or not isinstance(model_name, str):
+        return _err("model is required")
+    if not isinstance(data.get("questions"), list) or not data["questions"]:
+        return _err("questions must be a non-empty list")
+
+    return _do_decision("/decisions", _FORWARD_DECISIONS, data=data, model_name=model_name)
 
 
 @api_bp.route("/chat/completions", methods=["POST"])

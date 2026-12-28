@@ -47,6 +47,7 @@ Lumen's REST API endpoints, and which provider's API each one follows.
 | `POST` | `/v1/audio/translations` | Translate audio into English text | ✓ | | |
 | `POST` | `/v1/embeddings` | Turn text or token ids into embedding vectors | ✓ | | |
 | `POST` | `/v1/systemone` | Ask a model typed questions about a state and get probabilities back, see [Decisions](#decisions-system-one) | | | ✓ |
+| `POST` | `/v1/decisions` | Answer OpenAI Decisions API questions about an input, see [Decisions](#decisions-system-one) | ✓ | | |
 | `POST` | `/v1/messages` | Anthropic Messages API, see [Anthropic API](anthropic.md) | | ✓ | |
 | `POST` | `/v1/messages/count_tokens` | Estimate the prompt tokens of a Messages request | | ✓ | |
 | `GET` | `/v1/organization/users` | Admin API: list users (admin key only) | ✓ (Admin API) | | |
@@ -447,7 +448,7 @@ Embeddings are billed **per input token** at the model's input price: cost = `pr
 
 ## Decisions (System One)
 
-`POST /v1/systemone` asks a model typed questions about a **state** and returns a probability for every allowed answer instead of generated text. It uses the [System One](https://docs.typesafe.ai/api) request format, so System One clients work by pointing their base URL at Lumen. Decision models (`output_modalities: ["decision"]`) answer only here; other non-embedding models can answer too when their backend supports decisions.
+`POST /v1/systemone` asks a model typed questions about a **state** and returns a probability for every allowed answer instead of generated text. It uses the [System One](https://docs.typesafe.ai/api) request format, so System One clients work by pointing their base URL at Lumen. `POST /v1/decisions` exposes OpenAI's [Decisions API](https://developers.openai.com/api/docs/guides/decisions) for backends that serve it (such as vLLM). Decision models (`output_modalities: ["decision"]`) answer only on these routes; other non-embedding models can answer too when their backend supports decisions.
 
 | Field | Required | Description |
 |-------|----------|-------------|
@@ -502,6 +503,22 @@ resp = requests.post(
 )
 resp.raise_for_status()
 print(resp.json()["answers"]["refund"]["noul"])
+```
+
+### OpenAI Decisions API (`/v1/decisions`)
+
+`POST /v1/decisions` forwards `input`, `questions` (a non-empty list), `safety_identifier`, `joint`, and `cache_salt` to the backend's `/decisions` endpoint, so the OpenAI Python SDK (3.26.0 or newer) calls it with `client.decisions.create(...)`:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="https://lumen.example.com/v1", api_key="sk_your_api_key_here")
+decision = client.decisions.create(
+    model="clef-flash",
+    input="The package arrived with a broken screen.",
+    questions=[{"type": "predicate", "instructions": "Is the item damaged?"}],
+)
+print(decision.answers)
 ```
 
 ### Billing

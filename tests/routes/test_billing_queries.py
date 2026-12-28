@@ -297,8 +297,13 @@ def test_embeddings_bills_hot_locks_last(
     assert _logged_key(app) == key_id
 
 
+@pytest.mark.parametrize("path, body", [
+    ("/v1/systemone", {"state": "hello", "questions": {"q": {"type": "noul", "instructions": "Is it a greeting?"}}}),
+    ("/v1/decisions", {"input": "hello", "questions": [{"type": "predicate", "instructions": "Is it a greeting?"}]}),
+], ids=["systemone", "decisions"])
 def test_systemone_bills_hot_locks_last(
     app, client, monkeypatch, test_user, test_model, test_model_endpoint, api_key, fresh_rate_limit, cutover,
+    path, body,
 ):
     from lumen.services import model_cache
     from tests.routes.test_api_auth import _set_model_flag
@@ -313,10 +318,9 @@ def test_systemone_bills_hot_locks_last(
     with _writes(app) as log:
         _capturing_openai(monkeypatch, routes, _upstream(log, response))
         resp = client.post(
-            "/v1/systemone",
+            path,
             headers={"Authorization": f"Bearer {token}"},
-            json={"model": test_model["model_name"], "state": "hello",
-                  "questions": {"q": {"type": "noul", "instructions": "Is it a greeting?"}}},
+            json={"model": test_model["model_name"], **body},
         )
         assert resp.status_code == HTTPStatus.OK
     assert _billing(log) == (CUTOVER_API_BILLING if cutover else API_BILLING)

@@ -32,7 +32,7 @@ from tests.routes.test_api_auth import (
 __all__ = ["api_key", "fresh_rate_limit"]
 
 EMBEDDING_MESSAGE = "Model '{}' is an embedding model; call it through /v1/embeddings"
-DECISION_MESSAGE = "Model '{}' is a decision model; call it through /v1/systemone"
+DECISION_MESSAGE = "Model '{}' is a decision model; call it through /v1/systemone or /v1/decisions"
 AUDIO_MESSAGE = "Model '{}' does not accept audio input"
 ANTHROPIC_HEADERS = {"anthropic-version": "2023-06-01"}
 

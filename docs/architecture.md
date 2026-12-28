@@ -191,7 +191,8 @@ POST /v1/chat/completions      → stream/non-stream chat (proxied to backend)
 POST /v1/audio/transcriptions  → speech-to-text (billed per hour of audio)
 POST /v1/audio/translations    → speech-to-text translated to English
 POST /v1/embeddings            → embedding vectors (billed per input token)
-POST /v1/systemone             → typed decisions with probabilities (billed from reported usage)
+POST /v1/systemone             → typed decisions with probabilities (System One)
+POST /v1/decisions             → typed decisions (OpenAI Decisions API)
 ```
 
 Every request through `@api_key_required`:

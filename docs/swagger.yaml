@@ -317,9 +317,9 @@ paths:
           $ref: "#/components/responses/ServiceUnavailable"
   /v1/systemone:
     post:
-      operationId: createDecision
+      operationId: createSystemOneDecision
       tags: [Decisions]
-      summary: Answer typed questions about a state
+      summary: Answer typed questions about a state (System One)
       description: |
         Access: normal key only. Billed.
 
@@ -350,6 +350,62 @@ paths:
       responses:
         "200":
           description: The answer probabilities.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Object"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/QuotaOrRateLimit"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/decisions:
+    post:
+      operationId: createDecision
+      tags: [Decisions]
+      summary: Answer OpenAI Decisions API questions about an input
+      description: |
+        Access: normal key only. Billed.
+
+        OpenAI Decisions API: returns typed answers for questions about an
+        input instead of generated text.
+      x-access: [normal]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model, input, questions]
+              properties:
+                model:
+                  type: string
+                input:
+                  description: Text, or a JSON value, to answer the questions about.
+                questions:
+                  type: array
+                  description: Non-empty list of decision questions.
+                  items:
+                    type: object
+                safety_identifier:
+                  type: string
+                joint:
+                  type: boolean
+                cache_salt:
+                  type: string
+              additionalProperties: true
+      responses:
+        "200":
+          description: The decision answers and usage.
           content:
             application/json:
               schema:

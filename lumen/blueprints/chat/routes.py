@@ -259,7 +259,7 @@ def chat_stream():
                                  "call it through /v1/embeddings"}), HTTPStatus.BAD_REQUEST
     if is_decision_model(model_config):
         return jsonify({"error": f"{model} is a decision model and cannot be used for chat; "
-                                 "call it through /v1/systemone"}), HTTPStatus.BAD_REQUEST
+                                 "call it through /v1/systemone or /v1/decisions"}), HTTPStatus.BAD_REQUEST
 
     # Picked here, not in the generator, so the stream needs no DB phase of its
     # own and a missing endpoint is a 503 before streaming, as on /v1.
