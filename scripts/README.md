@@ -2,8 +2,8 @@
 
 Helper scripts for local testing and for regenerating the help-doc screenshots.
 
-For a browser example of the OAuth (PKCE) key-request flow, with a reusable JS module, see
-[`web-oauth/`](web-oauth/README.md). It needs no Playwright; serve it with `python -m http.server`.
+Example clients for Lumen, including the RAG helper (`rag.py`) and the browser OAuth (PKCE)
+example, are in [`examples/`](../examples/README.md).
 
 The Anthropic Messages API scripts (`claude.sh`, `anthropic_smoke.py`, `anthropic_toolbot.py`)
 need no Playwright either; see [Anthropic Messages API](#anthropic-messages-api) below.

@@ -66,7 +66,7 @@ server. Without -s, the server in the opencode config is used; if it, or a
 key embedded there, disagrees with $LUMEN_BASE_URL, $LUMEN_API_KEY or
 keys.json, the run stops (--relogin replaces a mismatching key).
 The login also writes base_url and api_key into the [lumen] section of
-config.ini next to keys.json (mode 600); scripts/claude.sh and scripts/rag.py
+config.ini next to keys.json (mode 600); scripts/claude.sh and examples/rag/rag.py
 read it, along with chat_model and embed_model, which you can add by hand.
 The options you pass (--shell/--no-shell, --opencode/--no-opencode,
 --copilot/--no-copilot, --aliases/--no-aliases, --embed-key) are saved there
@@ -441,7 +441,7 @@ rc_quote() {
 }
 
 # Sets the key=value pairs given as arguments in the [lumen] section of
-# $LDIR/config.ini (mode 600), the file scripts/claude.sh and scripts/rag.py
+# $LDIR/config.ini (mode 600), the file scripts/claude.sh and examples/rag/rag.py
 # read. Every other line (comments, chat_model, embed_model, other sections)
 # is kept as it is. The pairs go through the environment so awk does not
 # interpret backslashes in them.

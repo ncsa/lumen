@@ -9,11 +9,11 @@ Usage (run directly; uv resolves dependencies via the script header).
 Add -f/--file <db> to any command to use a different SQLite store
 (default: store.db in the config directory, see below):
 
-    ./scripts/rag.py add <file.pdf|file.txt|file.md>
-    ./scripts/rag.py query "your question"
-    ./scripts/rag.py list
-    ./scripts/rag.py delete|remove|rm <file>
-    ./scripts/rag.py clear [--yes]
+    ./examples/rag/rag.py add <file.pdf|file.txt|file.md>
+    ./examples/rag/rag.py query "your question"
+    ./examples/rag/rag.py list
+    ./examples/rag/rag.py delete|remove|rm <file>
+    ./examples/rag/rag.py clear [--yes]
 
 Configuration: environment variables win over the [lumen] section of
 $LUMEN_CONFIG_DIR/config.ini (default ~/.config/lumen/config.ini), which

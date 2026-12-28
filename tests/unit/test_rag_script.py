@@ -1,4 +1,4 @@
-"""Tests for scripts/rag.py (the small RAG helper), loaded by path."""
+"""Tests for examples/rag/rag.py (the small RAG helper), loaded by path."""
 import importlib.util
 import io
 import json
@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from pypdf import PdfWriter
 
-SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "rag.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "examples" / "rag" / "rag.py"
 
 ENV_NAMES = ("LUMEN_BASE_URL", "LUMEN_API_KEY", "LUMEN_EMBED_MODEL", "LUMEN_CHAT_MODEL",
              "LUMEN_VERBOSE")

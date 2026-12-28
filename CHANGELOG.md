@@ -11,6 +11,7 @@ All notable changes to Lumen will be documented in this file.
 - The API Reference endpoint table marks each `/v1/` endpoint as OpenAI-compatible, Anthropic-compatible or Lumen only.
 - `POST /v1/systemone` and `POST /v1/decisions` for decision models, marked with `output_modalities: ["decision"]`; they are hidden from chat and client configs and have an output price of 0. (#804)
 - Append-only audit log at **Admin → Audit log**: each action summarized in one row that expands (one open at a time) to show its individual changes (target, id, key, old and new value, note), covering users, groups, projects, keys, coins, models, consent, config and system maintenance, plus chat deletions; users are recorded by ID only. (#862)
+- Add `examples/`: the RAG helper and the browser OAuth example move there from `scripts/` (now `examples/rag`, `examples/auth`), each with its own README. (#872)
 
 ### Changed
 
