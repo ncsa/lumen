@@ -7,10 +7,11 @@ from http import HTTPStatus
 from urllib.parse import parse_qs, parse_qsl, quote, urlsplit
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from lumen.extensions import db
 from lumen.models.api_key import APIKey
+from lumen.models.audit_log import AuditLog
 from lumen.models.auth_request import AuthRequest
 from lumen.models.entity import Entity
 from lumen.timeutils import utcnow
@@ -205,12 +206,38 @@ def test_replay_revokes_minted_key(client, auth_client, app):
     assert replay.get_json()["error"] == "invalid_grant"
     # RFC 6749 §4.1.2: the key minted from the leaked code is revoked.
     assert client.get("/v1/models", headers={"Authorization": f"Bearer {key}"}).status_code == HTTPStatus.UNAUTHORIZED
-    # Soft delete: the row is kept, only revoked.
+    # Soft delete: the row is kept, only revoked, and the replay revocation is audited.
+    with app.app_context():
+        [key_row] = db.session.execute(select(APIKey)).scalars().all()
+        assert abs(utcnow() - key_row.revoked_at) < timedelta(minutes=1)
+        # A system revocation: no user revoked the key.
+        assert key_row.revoked_by_entity_id is None
+        revoked_rows = db.session.execute(
+            select(AuditLog).where(AuditLog.target == "key", AuditLog.target_ref == str(key_row.uuid),
+                                   AuditLog.key == "revoked_at")
+        ).scalars().all()
+        assert len(revoked_rows) == 1
+        assert revoked_rows[0].actor_entity_id is None
+        assert revoked_rows[0].note == "OAuth code replay"
+    # A second replay of the same code writes no duplicate revocation row.
+    assert _redeem(client, code, verifier).get_json()["error"] == "invalid_grant"
+    with app.app_context():
+        assert len(db.session.execute(select(AuditLog).where(AuditLog.key == "revoked_at")).scalars().all()) == 1
+
+
+def test_replay_keeps_an_earlier_revocation_and_writes_no_audit_row(client, auth_client, app, test_user):
+    code, verifier = _approve_code_flow(app, auth_client)
+    assert _redeem(client, code, verifier).status_code == HTTPStatus.OK
+    revoked_at = utcnow().replace(microsecond=0) - timedelta(minutes=5)
+    with app.app_context():
+        db.session.execute(update(APIKey).values(revoked_at=revoked_at, revoked_by_entity_id=test_user["id"]))
+        db.session.commit()
+    assert _redeem(client, code, verifier).get_json()["error"] == "invalid_grant"
     with app.app_context():
         [key] = db.session.execute(select(APIKey)).scalars().all()
-        assert abs(utcnow() - key.revoked_at) < timedelta(minutes=1)
-        # A system revocation: no user revoked the key.
-        assert key.revoked_by_entity_id is None
+        assert (key.revoked_at, key.revoked_by_entity_id) == (revoked_at, test_user["id"])
+        # The replay matched no live key, so it writes no audit row.
+        assert db.session.execute(select(AuditLog).where(AuditLog.key == "revoked_at")).first() is None
 
 
 def test_overwrite_refreshes_key_then_replay_revokes_it(client, auth_client, app, test_user):

@@ -12,7 +12,6 @@ import pytest
 from tests.ui.test_key_tables import BOOTSTRAP_JS, BOOTSTRAP_JS_URL, ORIGIN
 from tests.ui.test_models_dashboard import _add_model, _consent
 
-# Bootstrap's CSS, served from a pinned copy so the subtitle colors resolve its variables as in production.
 BOOTSTRAP_CSS_URL = "https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/css/bootstrap.min.css"
 BOOTSTRAP_CSS = BOOTSTRAP_JS.parent / "bootstrap-5.3.8.min.css"
 
@@ -107,64 +106,6 @@ def test_each_card_shows_exactly_its_rows(open_models, key, query, rows):
     assert sorted(_visible(page)) == ALL
     assert _pressed(page) == ["models"]
     assert urlsplit(page.url).query == ""
-    assert errors == []
-
-
-def _theme_color(page, name):
-    """The page's computed theme variable, resolved to the rgb() form getComputedStyle reports."""
-    return page.evaluate("""name => {
-        const probe = document.createElement('span');
-        probe.style.color = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-        document.body.appendChild(probe);
-        const color = getComputedStyle(probe).color;
-        probe.remove();
-        return color;
-    }""", name)
-
-
-def _shadow(page, key):
-    return page.eval_on_selector(_card(key), "el => getComputedStyle(el).boxShadow")
-
-
-def test_active_card_has_theme_border_only(open_models):
-    page, _ = open_models()
-    border = page.eval_on_selector(_card("models"), "el => getComputedStyle(el).borderTopColor")
-    other = page.eval_on_selector(_card("early-access"), "el => getComputedStyle(el).borderTopColor")
-    assert border == _theme_color(page, "--theme-primary")
-    assert other != border
-    assert _shadow(page, "models") == "none"
-
-
-def test_healthy_card_has_no_bar_while_a_model_is_down(open_models):
-    """The down state colors the subtitle only; the card itself gets no bar, active or not."""
-    page, _ = open_models("?show=healthy")
-    assert page.eval_on_selector(_card("healthy"), "el => el.classList.contains('model-stat-health-down')")
-    assert _shadow(page, "healthy") == "none"
-
-
-def test_bootstrap_css_copy_matches_base_template():
-    base = (BOOTSTRAP_JS.parents[3] / "lumen" / "templates" / "base.html").read_text()
-    assert f'href="{BOOTSTRAP_CSS_URL}"' in base, "update BOOTSTRAP_CSS_URL and the copy in tests/fixtures/vendor"
-
-
-def _subtitle_color(page, key):
-    return page.eval_on_selector(f"{_card(key)} .model-stat-subtitle", "el => getComputedStyle(el).color")
-
-
-@pytest.mark.parametrize(("health", "color"), [
-    ([(False,), (True, False)], "rgb(220, 53, 69)"),    # down -> --bs-danger
-    ([(True, False), ()], "rgb(102, 77, 3)"),           # degraded only -> --bs-warning-text-emphasis
-    ([(True,), ()], None),                               # no-endpoint only -> muted like the other cards
-])
-def test_healthy_subtitle_color(app, serve_models, health, color):
-    for i, endpoints in enumerate(health):
-        _add_model(app, f"model-{i}", *endpoints)
-    page, errors = serve_models()
-    # The colors come from Bootstrap's variables, so make sure its stylesheet applied.
-    assert page.evaluate("getComputedStyle(document.documentElement).getPropertyValue('--bs-danger').trim()") == "#dc3545"
-    muted = _subtitle_color(page, "early-access")
-    assert _subtitle_color(page, "healthy") == (color or muted)
-    assert muted not in ("rgb(220, 53, 69)", "rgb(102, 77, 3)")
     assert errors == []
 
 
@@ -355,19 +296,4 @@ def test_zero_token_limit_sorts_last_on_click_and_reload(app, serve_models, key,
         page.click(_sort(key))
         assert _order(page) == [*present, "a-zero", "c-unset"]
         assert _reloaded_order(page) == [*present, "a-zero", "c-unset"]
-    assert errors == []
-
-
-def test_click_and_reload_agree_on_astral_and_full_width_names(app, serve_models):
-    # JavaScript compares UTF-16 code units and Python code points: U+FF41 sorts
-    # before U+10428 in Python but after its lead surrogate U+D801 in JavaScript.
-    # Equal prices make the price sort fall back to the name A to Z, both ways.
-    for name in ("\U00010428-model", "\uff41-model", "a-model"):
-        _add_model(app, name)
-    names = ["a-model", "\uff41-model", "\U00010428-model"]
-    page, errors = serve_models()
-    for key, order in (("name", names[::-1]), ("name", names), ("price", names), ("price", names)):
-        page.click(_sort(key))
-        assert _order(page) == order, key
-        assert _reloaded_order(page) == order, key
     assert errors == []

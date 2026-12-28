@@ -67,10 +67,11 @@ refuses a window starting before the retention boundary without ``--force``.
 
 Created ``WITH NO DATA``, following ``i9j0k1l2m3n4``. A full-history
 materialisation cannot run here: ``refresh_continuous_aggregate`` cannot run
-inside a transaction block, and ``entrypoint.sh`` runs ``flask db upgrade``
-before ``exec uvicorn``, so an unbounded refresh over a production-sized
-hypertable would block container start for as long as it took. The backfill is
-a deliberate operator command instead.
+inside a transaction block, and every deploy runs the migrations through the
+upgrade step (the ``upgrade`` mode of the image entrypoint,
+``lumen/entrypoint.py``) before Lumen serves, so an unbounded refresh over a
+production-sized hypertable would block the deploy for as long as it took. The
+backfill is a deliberate operator command instead.
 
 No retention policy is created here, or in any migration. See ``i3j4k5l6m7n8``.
 

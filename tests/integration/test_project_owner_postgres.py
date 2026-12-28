@@ -91,19 +91,6 @@ def _client_as(app, user_id, admin=False):
     return client
 
 
-def test_migrated_owner_column_is_commented(pg_app):
-    from lumen.extensions import db
-    from lumen.models.entity import Entity
-
-    with pg_app.app_context():
-        comment = db.session.execute(text("""
-            SELECT col_description('entities'::regclass, attnum)
-            FROM pg_attribute
-            WHERE attrelid = 'entities'::regclass AND attname = 'owner_entity_id'
-        """)).scalar()
-        assert comment == Entity.__table__.columns["owner_entity_id"].comment
-
-
 def test_project_without_owner_fails_check(pg_app):
     from lumen.extensions import db
     from lumen.models.entity import Entity

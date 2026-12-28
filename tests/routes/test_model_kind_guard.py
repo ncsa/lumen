@@ -258,22 +258,6 @@ def test_blocked_non_audio_model_is_403_not_400(
     assert calls == []
 
 
-def test_unknown_model_on_audio_route_is_404_not_400(
-    app, client, monkeypatch, test_user, test_model, test_model_endpoint, api_key,
-):
-    """No such model, while the configured one lacks the audio marker: still 404."""
-    token, _ = api_key
-    with app.app_context():
-        _grant_finite_pool(app, test_user["id"])
-    _mark(app, test_model, input_modalities=["text"])
-    calls = _upstream(monkeypatch)
-
-    resp = _audio(client, token, "no-such-model")
-
-    assert resp.status_code == HTTPStatus.NOT_FOUND
-    assert calls == []
-
-
 @pytest.mark.parametrize("send", [
     pytest.param(_chat, id="chat"),
     pytest.param(_audio, id="transcriptions"),

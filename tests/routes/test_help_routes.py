@@ -10,13 +10,11 @@ def test_help_index_loads(client):
 
 
 def test_help_index_no_trailing_slash(client):
-    resp = client.get("/help/", follow_redirects=True)
-    assert resp.status_code == HTTPStatus.OK
-
-
-def test_help_valid_slug(client):
-    resp = client.get("/help/chat")
-    assert resp.status_code == HTTPStatus.OK
+    resp = client.get("/help", follow_redirects=False)
+    assert resp.status_code == HTTPStatus.PERMANENT_REDIRECT
+    assert resp.headers["Location"].endswith("/help/")
+    followed = client.get("/help", follow_redirects=True)
+    assert followed.status_code == HTTPStatus.OK
 
 
 def test_help_served_docs_replace_example_host(client):
@@ -66,15 +64,6 @@ def test_help_connect_substitutes_host_for_app_links(client):
     assert "http://localhost/connect" in body
     # Code blocks are syntax-highlighted, so match the text without the spans.
     assert "bash -s -- --server http://localhost" in re.sub(r"<[^>]+>", "", body)
-
-
-def test_help_connect_opencode_explains_enabled_providers(client):
-    """The Connect guide's OpenCode section shows how to restrict to Lumen models."""
-    resp = client.get("/help/connect")
-    assert resp.status_code == HTTPStatus.OK
-    body = resp.data.decode()
-    assert 'enabled_providers' in body
-    assert '"lumen"' in body
 
 
 def test_help_unknown_slug_returns_404(client):

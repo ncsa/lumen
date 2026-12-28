@@ -27,8 +27,10 @@ def test_cost_precision():
 
 
 def test_cost_rounded_to_six_decimals():
-    result = calculate_cost(7, 7, 1.0, 1.0)
-    assert len(str(result).split(".")[-1]) <= 6
+    # Sub-microdollar remainders round to 6 decimal places rather than leaking float noise.
+    assert calculate_cost(1, 0, 1.6, 0.0) == 0.000002
+    assert calculate_cost(1, 0, 1.4, 0.0) == 0.000001
+    assert calculate_cost(7, 7, 1.0, 1.0) == 0.000014
 
 
 def test_cached_input_cost_and_zero_rate():

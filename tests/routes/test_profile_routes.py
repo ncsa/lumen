@@ -838,13 +838,12 @@ def test_profile_page_hides_inactive_model(app, auth_client):
 # ---------------------------------------------------------------------------
 
 def test_profile_page_with_coin_pool(app, auth_client, test_user):
-    """Profile page renders correctly when entity has a token limit (coin pool)."""
+    """Profile page renders the entity's coin pool limit and balance."""
     with app.app_context():
-        from datetime import datetime, timezone
-
         from lumen.extensions import db
         from lumen.models.entity_balance import EntityBalance
         from lumen.models.entity_limit import EntityLimit
+        from lumen.timeutils import utcnow
         db.session.add(EntityLimit(
             entity_id=test_user["id"],
             max_coins=100,
@@ -854,12 +853,53 @@ def test_profile_page_with_coin_pool(app, auth_client, test_user):
         db.session.add(EntityBalance(
             entity_id=test_user["id"],
             coins_left=45,
-            last_refill_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            last_refill_at=utcnow(),
         ))
         db.session.commit()
 
     resp = auth_client.get("/profile")
     assert resp.status_code == HTTPStatus.OK
+    html = resp.data.decode()
+    assert "45" in html and "100" in html
+
+
+def _set_coin_pool(entity_id, refresh_coins, last_refill_at):
+    from lumen.extensions import db
+    from lumen.models.entity_balance import EntityBalance
+    from lumen.models.entity_limit import EntityLimit
+    db.session.add(EntityLimit(
+        entity_id=entity_id,
+        max_coins=100,
+        refresh_coins=refresh_coins,
+        starting_coins=50,
+    ))
+    db.session.add(EntityBalance(
+        entity_id=entity_id,
+        coins_left=12.5,
+        last_refill_at=last_refill_at,
+    ))
+    db.session.commit()
+
+
+def test_build_coin_pool_zero_refresh_has_no_next_refill(app, test_user):
+    """A pool with a refresh rate of 0 never refills, so it reports no next refill."""
+    from lumen.blueprints.profile.routes import _build_coin_pool
+    with app.app_context():
+        _set_coin_pool(test_user["id"], refresh_coins=0, last_refill_at=datetime(2024, 11, 22, 17, 0))
+        pool = _build_coin_pool(test_user["id"])
+    assert pool["coins_per_hour"] == 0
+    assert pool["next_refill"] is None
+
+
+def test_build_coin_pool_next_refill_is_an_hour_after_last_refill(app, test_user):
+    """A refilling pool reports its next refill one hour after the last one."""
+    from lumen.blueprints.profile.routes import _build_coin_pool
+    last_refill_at = datetime(2024, 11, 22, 17, 0)
+    with app.app_context():
+        _set_coin_pool(test_user["id"], refresh_coins=10, last_refill_at=last_refill_at)
+        pool = _build_coin_pool(test_user["id"])
+    assert pool["coins_per_hour"] == 10
+    assert pool["next_refill"] == last_refill_at + timedelta(hours=1)
 
 
 # ---------------------------------------------------------------------------
@@ -869,11 +909,10 @@ def test_profile_page_with_coin_pool(app, auth_client, test_user):
 def test_profile_page_hides_inactive_model_with_past_usage(app, auth_client, test_user):
     """Past usage does not expose metadata for a model that is now inactive."""
     with app.app_context():
-        from datetime import datetime, timezone
-
         from lumen.extensions import db
         from lumen.models.model_config import ModelConfig
         from lumen.models.model_stat import ModelStat
+        from lumen.timeutils import utcnow
         mc = ModelConfig(
             model_name="retired-model",
             input_cost_per_million=1.0,
@@ -890,7 +929,7 @@ def test_profile_page_hides_inactive_model_with_past_usage(app, auth_client, tes
             input_tokens=100,
             output_tokens=200,
             cost=0.01,
-            last_used_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            last_used_at=utcnow(),
         ))
         db.session.commit()
 
@@ -1178,6 +1217,65 @@ def test_admin_mode_toggle_hidden_for_regular_user(auth_client):
 def test_admin_mode_toggle_absent_on_admin_view_of_other_user(admin_client, test_user):
     body = admin_client.get(f"/admin/users/{test_user['uuid']}/profile").get_data(as_text=True)
     assert 'id="admin-mode-toggle"' not in body
+
+
+def _user_memberships(body):
+    """Return the USER_MEMBERSHIPS value the Edit User dialog's script is rendered with."""
+    m = re.search(r"const USER_MEMBERSHIPS = (.*?);", body)
+    assert m, "no USER_MEMBERSHIPS in the page"
+    return json.loads(m.group(1))
+
+
+def test_profile_admin_without_groups_renders_empty_memberships(admin_client):
+    resp = admin_client.get("/profile")
+    assert resp.status_code == HTTPStatus.OK
+    body = resp.get_data(as_text=True)
+    assert 'id="editUserModal"' in body
+    assert _user_memberships(body) == []
+
+
+def test_profile_admin_with_group_renders_memberships(app, admin_client, admin_user):
+    with app.app_context():
+        from lumen.extensions import db
+        from lumen.models.group import Group
+        from lumen.models.group_member import GroupMember
+        group = Group(name="admin-group")
+        db.session.add(group)
+        db.session.flush()
+        db.session.add(GroupMember(group_id=group.id, entity_id=admin_user["id"]))
+        db.session.commit()
+        group_uuid = str(group.uuid)
+    resp = admin_client.get("/profile")
+    assert resp.status_code == HTTPStatus.OK
+    assert _user_memberships(resp.get_data(as_text=True)) == [
+        {"id": group_uuid, "name": "admin-group", "auto_join": False, "is_owner": False}
+    ]
+
+
+def test_admin_view_of_user_without_groups_renders_empty_memberships(admin_client, test_user):
+    resp = admin_client.get(f"/admin/users/{test_user['uuid']}/profile")
+    assert resp.status_code == HTTPStatus.OK
+    body = resp.get_data(as_text=True)
+    assert 'id="editUserModal"' in body
+    assert _user_memberships(body) == []
+
+
+def test_admin_view_of_user_with_group_renders_memberships(app, admin_client, test_user):
+    with app.app_context():
+        from lumen.extensions import db
+        from lumen.models.group import Group
+        from lumen.models.group_member import GroupMember
+        group = Group(name="user-group")
+        db.session.add(group)
+        db.session.flush()
+        db.session.add(GroupMember(group_id=group.id, entity_id=test_user["id"]))
+        db.session.commit()
+        group_uuid = str(group.uuid)
+    resp = admin_client.get(f"/admin/users/{test_user['uuid']}/profile")
+    assert resp.status_code == HTTPStatus.OK
+    assert _user_memberships(resp.get_data(as_text=True)) == [
+        {"id": group_uuid, "name": "user-group", "auto_join": False, "is_owner": False}
+    ]
 
 
 # ---------------------------------------------------------------------------

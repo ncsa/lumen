@@ -120,11 +120,6 @@ def test_final_lumen_row_is_kept(monitor_db):
     assert stats(monitor_db)["m1", D1, "lumen"].requests == 7
 
 
-def test_repeated_key_is_added_once(monitor_db):
-    assert run(monitor_db, [UNFITTED, UNFITTED])[0] == (1, 1, 0)
-    assert len(stats(monitor_db)) == 2
-
-
 def test_daily_stats_are_read_once_whatever_the_number_of_days(tmp_path):
     counts = []
     for n in (1, 10):

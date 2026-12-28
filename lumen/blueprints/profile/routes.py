@@ -19,7 +19,6 @@ from lumen.models.entity import Entity
 from lumen.models.entity_balance import EntityBalance
 from lumen.models.entity_limit import EntityLimit
 from lumen.models.entity_manager import get_managed_projects
-from lumen.models.entity_model_consent import EntityModelConsent
 from lumen.models.entity_stat import EntityStat
 from lumen.models.group import Group
 from lumen.models.group_member import GroupMember
@@ -29,6 +28,8 @@ from lumen.models.model_config import ModelConfig
 from lumen.models.model_endpoint import ModelEndpoint
 from lumen.models.model_stat import ModelStat
 from lumen.models.request_log import RequestLog
+from lumen.services.audit import record_audit, record_consent, record_key_created
+from lumen.services.consent import fill_consent
 from lumen.services.crypto import hash_api_key
 from lumen.services.key_expiry import key_expires_at, key_ttl_choices, resolve_key_ttl, revoke_if_expired
 from lumen.services.llm import bulk_model_access_info, get_model_access_status, get_pool_limit, model_notices
@@ -460,7 +461,7 @@ def generate_key():
         return error
     key = KEY_PREFIXES[key_type] + secrets.token_urlsafe(32)
     # A random normal key could (very rarely) look like an admin or monitoring one.
-    while key_type == KEY_TYPE_NORMAL and _reserved_prefix(key):
+    while key_type == KEY_TYPE_NORMAL and _reserved_prefix(key):  # pragma: no cover - probability ~1.5e-11 for random token_urlsafe(32)
         key = KEY_PREFIXES[key_type] + secrets.token_urlsafe(32)
     return jsonify({"key": key})
 
@@ -555,6 +556,8 @@ def rotate_key_secret(api_key: APIKey):
 
     try:
         updated = set_key_secret(api_key.id, key, api_key.key_type)
+        if updated:
+            record_audit(api_key, "rotated")
         db.session.commit()
     except IntegrityError:
         # A concurrent create/rotate committed the same secret after the duplicate check.
@@ -563,6 +566,13 @@ def rotate_key_secret(api_key: APIKey):
     if not updated:
         return jsonify({"error": "Key is revoked"}), HTTPStatus.CONFLICT
     return jsonify({"id": str(api_key.uuid), "name": api_key.name, "key": key}), HTTPStatus.OK
+
+
+def _key_expiry_state(api_key_id: int):
+    """The key's ``(revoked_at, expires_at)`` as committed now, for set_key_ttl's compare-and-set."""
+    return db.session.execute(
+        select(APIKey.revoked_at, APIKey.expires_at).where(APIKey.id == api_key_id)
+    ).one()
 
 
 def set_key_ttl(api_key: APIKey):
@@ -585,14 +595,27 @@ def set_key_ttl(api_key: APIKey):
     except ValueError as e:
         return jsonify({"error": str(e)}), HTTPStatus.BAD_REQUEST
 
-    # Guarded on revoked_at, so a concurrent revoke or the expirer wins.
-    updated = db.session.execute(
-        update(APIKey)
-        .where(APIKey.id == api_key.id, APIKey.revoked_at.is_(None))
-        .values(expires_at=expires_at)
-    ).rowcount
+    # Compare-and-set on the expiry this request read, guarded on revoked_at so a
+    # concurrent revoke or the expirer wins. A concurrent TTL change that commits
+    # first makes the update match nothing; read again and retry from its value, so
+    # the audit row's old value is the one actually replaced, and a second identical
+    # reset records nothing. Each retry follows another writer's commit, so it ends.
+    while True:
+        current = _key_expiry_state(api_key.id)
+        if current.revoked_at is not None or current.expires_at == expires_at:
+            break
+        # "= NULL" is never true in SQL, so a key with no expiry is matched with IS NULL.
+        same_expiry = (APIKey.expires_at.is_(None) if current.expires_at is None
+                       else APIKey.expires_at == current.expires_at)
+        if db.session.execute(
+            update(APIKey)
+            .where(APIKey.id == api_key.id, APIKey.revoked_at.is_(None), same_expiry)
+            .values(expires_at=expires_at)
+        ).rowcount:
+            record_audit(api_key, "expires_at", current.expires_at, expires_at)
+            break
     db.session.commit()
-    if not updated:
+    if current.revoked_at is not None:
         return jsonify({"error": "Key is revoked"}), HTTPStatus.CONFLICT
     expires = expires_at.strftime("%Y-%m-%dT%H:%M:%SZ") if expires_at else None
     return jsonify({"id": str(api_key.uuid), "name": api_key.name, "expires_at": expires}), HTTPStatus.OK
@@ -625,6 +648,8 @@ def create_key():
         **fields,
     )
     db.session.add(api_key)
+    db.session.flush()
+    record_key_created(api_key, g.entity)
     db.session.commit()
 
     return _created_key_response(api_key, key)
@@ -646,9 +671,7 @@ def revoke_key(kid):
     if api_key.entity_id != entity_id:
         return jsonify({"error": "Forbidden"}), HTTPStatus.FORBIDDEN
 
-    if api_key.revoked_at is None:
-        api_key.revoked_at = utcnow()
-        api_key.revoked_by_entity_id = entity_id
+    revoke_key_once(api_key, entity_id)
     db.session.commit()
     return "", HTTPStatus.NO_CONTENT
 
@@ -677,6 +700,24 @@ def edit_key_ttl(kid):
     return set_key_ttl(api_key)
 
 
+def revoke_key_once(api_key: APIKey, revoked_by_id: int) -> bool:
+    """Revoke ``api_key`` now unless it is already revoked, and record it. Does not commit.
+
+    Guarded on revoked_at in SQL, so of two concurrent revokes only the first writes,
+    keeps its time and revoker, and gets the audit row. Returns True when this call
+    revoked the key.
+    """
+    now = utcnow()
+    revoked = db.session.execute(
+        update(APIKey)
+        .where(APIKey.id == api_key.id, APIKey.revoked_at.is_(None))
+        .values(revoked_at=now, revoked_by_entity_id=revoked_by_id)
+    ).rowcount
+    if revoked:
+        record_audit(api_key, "revoked_at", None, now)
+    return bool(revoked)
+
+
 def _purge_conversations(entity_id: int) -> int:
     """Delete all conversations (and their messages) for an entity. Caller commits."""
     db.session.execute(delete(Message).where(
@@ -690,6 +731,9 @@ def _purge_conversations(entity_id: int) -> int:
 @login_required
 def purge_conversations():
     deleted = _purge_conversations(g.entity_id)
+    # The count is what this DELETE removed, so a concurrent purge records only its own share.
+    if deleted:
+        record_audit(g.entity, "conversations", deleted, 0)
     db.session.commit()
     return jsonify({"deleted": deleted})
 
@@ -702,9 +746,20 @@ def set_store_conversations():
     if not isinstance(enabled, bool):
         return jsonify({"error": "'enabled' must be a boolean"}), HTTPStatus.BAD_REQUEST
 
-    entity = db.session.get(Entity, g.entity_id)
-    entity.store_conversations = enabled
-    deleted = 0 if enabled else _purge_conversations(entity.id)
+    # Set in SQL only where the flag differs, so of two concurrent identical toggles only
+    # the one that changed it records the change.
+    changed = db.session.execute(
+        update(Entity).where(Entity.id == g.entity_id, Entity.store_conversations.is_not(enabled))
+        .values(store_conversations=enabled)
+    ).rowcount
+    deleted = 0 if enabled else _purge_conversations(g.entity_id)
+    if changed:
+        note = f"{deleted} conversation{'' if deleted == 1 else 's'} deleted" if deleted else None
+        record_audit(g.entity, "store_conversations", not enabled, enabled, note=note)
+    elif deleted:
+        # Storing was already off, but a chat stream that started while it was on
+        # saved a conversation after the switch; this repeat disable deleted it.
+        record_audit(g.entity, "conversations", deleted, 0)
     db.session.commit()
     return jsonify({"store_conversations": enabled, "deleted": deleted})
 
@@ -739,17 +794,9 @@ def user_consent(model_name):
     if access_status != "needs_ack":
         return jsonify({"error": "Model does not require acknowledgement for this user"}), HTTPStatus.BAD_REQUEST
 
-    row = db.session.execute(
-        select(EntityModelConsent).filter_by(entity_id=entity_id, model_config_id=config.id)
-    ).scalar_one_or_none()
-    if row is None:
-        row = EntityModelConsent(entity_id=entity_id, model_config_id=config.id)
-        db.session.add(row)
-    now = utcnow()
-    if config.needs_ack and row.consented_at is None:
-        row.consented_at = now
-    if config.early_access and row.early_access_at is None:
-        row.early_access_at = now
+    # Each missing timestamp is set by one transaction only, so a concurrent repeat records nothing.
+    _, changes = fill_consent(entity_id, config)
+    record_consent(g.entity, config.model_name, changes, "web")
     db.session.commit()
 
     return jsonify({"ok": True}), HTTPStatus.OK

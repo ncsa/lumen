@@ -5,7 +5,6 @@ import logging
 import sys
 import threading
 import time
-import weakref
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
@@ -106,11 +105,6 @@ def test_live_checkout_is_not_stale(app):
         pool_tracker._on_checkin(None, record)
 
 
-def test_format_outstanding_empty():
-    # No checkout is a day old, so the filtered listing is empty.
-    assert pool_tracker.format_outstanding(min_age=86400).strip() == "(none)"
-
-
 def test_format_holders_names_the_session_retaining_a_connection():
     """The chain from the pool record to its retainer, which the checkout stack
     cannot show: in production the acquiring thread was idle while the connection
@@ -139,18 +133,6 @@ def test_format_holders_reports_a_stale_entry_as_holding_nothing():
         assert "no connection held" in pool_tracker.format_holders(min_age=0)
     finally:
         pool_tracker._outstanding.pop(key, None)
-
-
-def test_format_holders_empty_when_nothing_outstanding():
-    assert pool_tracker.format_holders(min_age=86400).strip() == "(none)"
-
-
-def test_retainers_omits_connective_tissue():
-    """Functions, modules and cells reference everything and name nothing."""
-    assert pool_tracker._is_informative("sqlalchemy.orm.session.Session")
-    assert pool_tracker._is_informative("builtins.generator")
-    assert not pool_tracker._is_informative("builtins.function")
-    assert not pool_tracker._is_informative("builtins.cell")
 
 
 def test_thread_dump_includes_current_thread():
@@ -288,29 +270,6 @@ def test_scope_report_gives_teardown_status_for_connectionless_sessions():
     report = pool_tracker.format_scope_report([orphan, torn])
     assert f"key 0x{orphan:x}  checkouts=0  teardown=NEVER" in report
     assert f"key 0x{torn:x}  checkouts=0  teardown=last ran" in report
-
-
-def test_scope_report_with_no_teardowns_recorded():
-    pool_tracker._teardowns.clear()
-    report = pool_tracker.format_scope_report([])
-    assert "0 session(s) registered" in report
-
-
-def test_checkout_without_an_app_context_reports_none():
-    """Checkouts made outside a request — background workers — record no context.
-
-    Built directly rather than through ``_on_checkout`` because pytest-flask pushes
-    a context around every test, so the no-context path is unreachable from here.
-    """
-    record = _fake_record()
-    entry = pool_tracker.Checkout(
-        endpoint="no-request-context",
-        thread="worker",
-        at=0.0,
-        stack="",
-        record_ref=weakref.ref(record),
-    )
-    assert entry.app_ctx_state() == "none"
 
 
 # --- checkout wait timing (TimingQueuePool) ---------------------------------

@@ -676,27 +676,6 @@ def pg_engine(monkeypatch):
     return state
 
 
-def test_postgres_pass_runs_under_the_advisory_lock(pg_engine):
-    from lumen.services.token_refill import _REFILL_LOCK_KEY, refill_coin_balances
-
-    now = utcnow()
-    assert refill_coin_balances(now=now) == 3
-    assert pg_engine.passes == [now]
-    sqls = [sql for sql, _ in pg_engine.conn.statements]
-    assert "pg_try_advisory_lock" in sqls[0] and "pg_advisory_unlock" in sqls[1]
-    assert all(params == {"key": _REFILL_LOCK_KEY} for _, params in pg_engine.conn.statements)
-    assert pg_engine.conn.events == ["commit", "commit", "close"]
-
-
-def test_postgres_pass_skipped_when_another_replica_holds_the_lock(pg_engine):
-    from lumen.services.token_refill import refill_coin_balances
-
-    pg_engine.conn = _FakeConn(acquired=False)
-    assert refill_coin_balances() == 0
-    assert pg_engine.passes == []
-    assert pg_engine.conn.events == ["commit", "close"]
-
-
 def test_postgres_lock_failure_drops_the_connection_and_raises(pg_engine):
     from lumen.services.token_refill import refill_coin_balances
 

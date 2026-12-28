@@ -62,6 +62,8 @@ Config version 3 removed the `groups:` and `users:` sections. What they used to 
 
 The Edit User dialog's **Groups** field shows the user's groups as pills. Type part of a group name to get suggestions, then add one with a click or with the arrow keys and Enter. Remove a group with its ✕, or press Backspace in the empty field to remove the last one. Changes take effect only when you click **Save**. A pill with a lock icon can't be removed here: auto-join groups are managed by their rules, and a group's owner has to transfer ownership first. Auto-join groups are never offered as suggestions.
 
+Every change made here, and every other change to users, groups, projects, keys, coins, models and config, is recorded in the [Audit Log](audit-log.md). A user's profile page links to the changes made by them and to them.
+
 ## Groups and Model Access
 
 Model access follows ownership: a model with no owner is available to everyone; an owned model is available only to its owner. Ownership is managed by admins on the model detail page (see [Configuring Models](config-models.md#access-control)) — never in `config.yaml`.

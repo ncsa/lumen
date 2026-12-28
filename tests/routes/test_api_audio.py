@@ -384,17 +384,16 @@ def test_transcription_coin_budget_exhausted_429(
 ):
     token, _ = api_key
     with app.app_context():
-        from datetime import datetime, timezone
-
         from lumen.extensions import db
         from lumen.models.entity_balance import EntityBalance
         from lumen.models.entity_limit import EntityLimit
+        from lumen.timeutils import utcnow
         db.session.add(EntityLimit(
             entity_id=test_user["id"], max_coins=100, refresh_coins=0, starting_coins=100,
         ))
         db.session.add(EntityBalance(
             entity_id=test_user["id"], coins_left=0,
-            last_refill_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            last_refill_at=utcnow(),
         ))
         db.session.commit()
 
@@ -685,41 +684,6 @@ def test_a_broken_counter_never_turns_a_rejection_into_a_500(
     assert resp.get_json()["error"]["code"] == "insufficient_quota"
 
 
-def test_a_broken_counter_never_turns_a_403_into_a_500(
-    app, client, monkeypatch, test_user, test_model, test_model_endpoint, api_key, fresh_rate_limit,
-):
-    def boom(*a, **kw):
-        raise RuntimeError("prometheus is unhappy")
-
-    monkeypatch.setattr("lumen.blueprints.metrics.middleware.observe_rejection", boom)
-    token, _ = api_key
-    with app.app_context():
-        from lumen.extensions import db
-        from lumen.models.entity import Entity
-        from tests.conftest import set_model_owner
-        _grant_finite_pool(app, test_user["id"])
-        owner = Entity(entity_type="user", email="audio-owner@example.com", name="Owner", active=True)
-        db.session.add(owner)
-        db.session.commit()
-        set_model_owner(test_model["id"], owner.id)
-
-    assert _transcribe(client, token).status_code == HTTPStatus.FORBIDDEN
-
-
-def test_a_broken_counter_never_turns_a_503_into_a_500(
-    app, client, monkeypatch, test_user, test_model, api_key, fresh_rate_limit,
-):
-    def boom(*a, **kw):
-        raise RuntimeError("prometheus is unhappy")
-
-    monkeypatch.setattr("lumen.blueprints.metrics.middleware.observe_rejection", boom)
-    token, _ = api_key
-    with app.app_context():
-        _grant_finite_pool(app, test_user["id"])
-
-    assert _transcribe(client, token).status_code == HTTPStatus.SERVICE_UNAVAILABLE
-
-
 # ---------------------------------------------------------------------------
 # Live state (in-flight accounting) for the three /v1 paths
 #
@@ -894,7 +858,7 @@ def test_api_non_stream_releases_when_upstream_fails(
     _capturing_openai(monkeypatch, routes, boom)
 
     resp = _chat_post(client, token, test_model["model_name"], False)
-    assert resp.status_code >= HTTPStatus.BAD_REQUEST
+    assert resp.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
     assert (state.admits, state.releases) == (1, 1)
     assert state.inflight == 0
 
@@ -980,7 +944,7 @@ def test_audio_releases_when_upstream_fails(
     _capturing_openai(monkeypatch, routes, boom)
 
     resp = _transcribe(client, token)
-    assert resp.status_code >= HTTPStatus.BAD_REQUEST
+    assert resp.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
     assert (state.admits, state.releases) == (1, 1)
     assert state.inflight == 0
 

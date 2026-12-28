@@ -46,18 +46,18 @@ bypasses the entrypoint, so name the app yourself:
 kubectl exec deploy/<fullname> -- flask --app run check-aggregate
 ```
 
-For a shell in the image, give it `bash`. It starts a shell at once, without waiting for the
-database:
+Published images are built on Docker Hardened Images and have no shell. To look inside a
+running container, attach a debug shell instead:
 
 ```bash
-docker run --rm -it <image> bash
+docker debug <container>
+kubectl debug -it pod/<pod> --image=busybox --target=lumen
 ```
 
 How the entrypoint reads its arguments:
 
 | Argument | What runs |
 |---|---|
-| `bash` | A shell. |
 | A command, e.g. `upgrade`, `check-stats --fix`, `erase-entity 7f3c2a9e-0b1d-4c55-9a8e-2d6f1e4b7c30 --yes`, `db current` | `flask --app run` with those arguments. `PGCONNECT_TIMEOUT` defaults to `10` (a value you set is kept), so a database host that never answers cannot hang it. |
 | Nothing, or options such as `--workers 4` | The server: [`wait-for-migrations`](#wait-for-migrations), then uvicorn with those options. |
 
@@ -294,8 +294,9 @@ fails before writing anything.
 flask init-db
 ```
 
-You rarely need it: the app syncs the models on every start, and the config watcher syncs them
-whenever `config.yaml` changes (see [Hot Reload](config.md#hot-reload)). Use it to push a model
+You rarely need it: the app syncs the models every time it starts to serve, and the config watcher
+syncs them whenever `config.yaml` changes (see [Hot Reload](config.md#hot-reload)). Other `flask`
+commands load the app without syncing. Use it to push a model
 change to the database without waiting for the watcher or restarting. It does not update in-memory
 settings like `APP_NAME` or `CHAT_CONVERSATION_REMOVE_MODE`; those only update when the watcher
 picks up the change or the app restarts.

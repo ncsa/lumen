@@ -254,3 +254,48 @@ def test_sync_warns_even_with_manual_membership(app, user, caplog):
         caplog.set_level(logging.WARNING, logger=LOGGER)
         assert manual.id in _sync(app, user, userinfo={"email": "a@x.edu"})
         assert len(_no_match_warnings(caplog)) == 1
+
+
+def test_auto_join_changes_write_group_rows_targeting_the_user(app, user):
+    """A later login's auto-join changes: one plain ``group`` row, or an ``auto-join`` parent with children.
+
+    The rows target the user, with the user as actor; the group is the old or new value.
+    """
+    from lumen.extensions import db
+    from lumen.models.entity import Entity
+    from lumen.services.audit import group_ref
+    from tests.conftest import assert_audit_free_of, assert_no_childless_parents, audit_tree
+
+    with app.app_context():
+        staff = _make_group("Staff Auto", auto_join=True, rules=[("eppn", "contains", "illinois.edu")])
+        lab = _make_group("Lab Auto", auto_join=True, rules=[("eppn", "contains", "@lab.illinois.edu")])
+        entity = db.session.get(Entity, user)
+        ref = str(entity.uuid)
+
+        _sync(app, user, userinfo={"eppn": "sync@lab.illinois.edu"})
+        # Added in group id order: staff was created first.
+        assert audit_tree() == [((user, "user", ref, "auto-join", None, None, None), [
+            (user, "user", ref, "group", None, group_ref(staff), None),
+            (user, "user", ref, "group", None, group_ref(lab), None),
+        ])]
+
+        _sync(app, user, userinfo={"eppn": "sync@lab.illinois.edu"})
+        assert len(audit_tree()) == 1
+
+        _sync(app, user, userinfo={"eppn": "sync@illinois.edu"})
+        assert audit_tree()[1:] == [((user, "user", ref, "group", group_ref(lab), None, "auto-join"), [])]
+        assert_audit_free_of(entity)
+        assert_no_childless_parents()
+
+
+def test_manual_membership_is_not_reconciled_or_audited(app, user):
+    from lumen.extensions import db
+    from lumen.models.group_member import GroupMember
+    from tests.conftest import audit_rows
+
+    with app.app_context():
+        manual = _make_group("Manual Only")
+        db.session.add(GroupMember(group_id=manual.id, entity_id=user, config_managed=False))
+        db.session.commit()
+        assert manual.id in _sync(app, user)
+        assert audit_rows() == []

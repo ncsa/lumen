@@ -84,7 +84,7 @@ def docs(request):
 def test_job_runs_upgrade_mode_through_entrypoint(docs):
     (migrate,) = _job(docs)["spec"]["template"]["spec"]["containers"]
     assert migrate["args"] == ["upgrade"]
-    # A `command` would bypass entrypoint.sh and with it the PGCONNECT_TIMEOUT default.
+    # A `command` would bypass the image entrypoint (`lumen/entrypoint.py`) and with it the PGCONNECT_TIMEOUT default.
     assert "command" not in migrate
     assert migrate["image"] == _app_container(docs)["image"]
 

@@ -21,6 +21,7 @@ share chunks, and every test leaves those fully compressed.
 """
 
 import os
+import time
 import uuid
 from unittest.mock import patch
 
@@ -133,10 +134,29 @@ def _seed_history(engine, from_id):
             "SELECT compress_chunk(c, recompress => true) "
             "FROM show_chunks('request_logs', older_than => INTERVAL '7 days') c"
         ))
-        for view in SEEDED:
-            conn.execute(text(f"CALL refresh_continuous_aggregate('{view}', now() - INTERVAL '60 days', now())"))
+    for view in SEEDED:
+        _refresh(engine, view)
     assert _compressed_chunks(engine), "nothing was compressed; this test would prove nothing about compressed history"
     assert _materialised(engine, "request_counts_hourly_by_entity", from_id) == OLD_ROWS + RECENT_ROWS
+
+
+def _refresh(engine, view, deadline=60):
+    """Refresh ``view`` over the seeded window, waiting out a concurrent refresh.
+
+    TimescaleDB rejects an overlapping refresh (a policy job running at that
+    moment) outright rather than waiting; same retry as
+    ``test_usage_entity_aggregate_postgres``.
+    """
+    end = time.monotonic() + deadline
+    while True:
+        try:
+            with _autocommit(engine) as conn:
+                conn.execute(text(f"CALL refresh_continuous_aggregate('{view}', now() - INTERVAL '60 days', now())"))
+            return
+        except exc.OperationalError as err:
+            if "concurrent refresh" not in str(err) or time.monotonic() > end:
+                raise
+            time.sleep(1)
 
 
 def _compressed_chunks(engine):

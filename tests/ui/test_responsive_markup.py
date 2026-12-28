@@ -9,7 +9,6 @@ checked here in its inline-script template.
 It also pins chat, help and the config editor to the ``fill-viewport`` layout
 (see app.css).
 """
-import re
 from http import HTTPStatus
 
 import pytest
@@ -66,6 +65,7 @@ PAGES = [
     pytest.param("auth_client", "/help/", HTTPStatus.OK, id="help"),
     pytest.param("admin_client", "/admin/users", HTTPStatus.OK, id="admin-users"),
     pytest.param("admin_client", "/admin/config", HTTPStatus.OK, id="admin-config"),
+    pytest.param("admin_client", "/admin/audit", HTTPStatus.OK, id="admin-audit"),
     # /admin/analytics redirects here; admin mode adds the all-users filters.
     pytest.param("admin_client", "/usage", HTTPStatus.OK, id="admin-analytics"),
     pytest.param("auth_client", _consent_url, HTTPStatus.OK, id="oauth-consent"),
@@ -122,18 +122,6 @@ def test_help_sidebar_is_offcanvas_on_phones(auth_client):
     assert button["aria-controls"] == sidebar["id"] == "helpSidebar"
     assert button["aria-label"] == "Help topics"
     assert "d-md-none" in button["class"]
-
-
-def test_config_endpoints_table_is_responsive(admin_client):
-    """The endpoints table is rendered from a JS template: it must sit in
-    .table-responsive and keep its fixed column widths out of inline styles."""
-    html = admin_client.get("/admin/config").data.decode()
-    match = re.search(r"card\('Endpoints', `(.*?)`\)", html, re.S)
-    assert match, "Endpoints card template not found in the config editor script"
-    soup = BeautifulSoup(match.group(1), "html.parser")
-    table = soup.select_one("table.table")
-    assert table.find_parent(class_="table-responsive")
-    assert not [th for th in table.select("th") if "width" in th.get("style", "")]
 
 
 def test_other_pages_keep_normal_flow(auth_client):

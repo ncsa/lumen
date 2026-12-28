@@ -6,12 +6,13 @@ from flask import Blueprint, abort, g, jsonify, render_template, request, url_fo
 from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import IntegrityError
 
-from lumen.blueprints.admin.routes import apply_coin_pool_edit
+from lumen.blueprints.admin.routes import apply_coin_pool_edit, pool_values, record_pool_change
 from lumen.blueprints.profile.routes import (
     _created_key_response,
     _get_profile_data,
     _new_key_fields,
     _requested_key_expiry,
+    revoke_key_once,
     rotate_key_secret,
     set_key_ttl,
 )
@@ -28,13 +29,21 @@ from lumen.models.entity_manager import (
     get_project_role,
     is_project_owner,
 )
-from lumen.models.entity_model_consent import EntityModelConsent
 from lumen.models.entity_stat import EntityStat
 from lumen.models.lookups import entity_by_uuid_or_404, key_by_uuid_or_404
 from lumen.models.model_config import ModelConfig
+from lumen.services.audit import (
+    audit_action,
+    project_ref,
+    record_audit,
+    record_changes,
+    record_consent,
+    record_key_created,
+    text_change,
+)
+from lumen.services.consent import fill_consent
 from lumen.services.key_expiry import key_ttl_choices
 from lumen.services.llm import entity_has_unlimited_pool, get_model_access_status
-from lumen.timeutils import utcnow
 
 projects_bp = Blueprint("projects", __name__)
 
@@ -110,6 +119,11 @@ def _scoped_project_ids(entity_id, entity):
 def _project_or_404(sid: UUID) -> Entity:
     """The project with this public uuid, else 404."""
     return entity_by_uuid_or_404(sid, "project")
+
+
+def _record_role_change(member: Entity, project: Entity, old: str | None, new: str | None) -> None:
+    """Record ``user / U / role / old / new / [project:P]``; None is no membership."""
+    record_audit(member, "role", old, new, note=project_ref(project))
 
 
 def _member_user_id(uid: UUID) -> int | None:
@@ -378,9 +392,11 @@ def update_project(sid):
 
     data = request.get_json() or {}
     caller = db.session.get(Entity, entity_id)
-    if ("max_coins" in data or "refresh_coins" in data) and not is_admin(caller):
+    edits_pool = "max_coins" in data or "refresh_coins" in data
+    if edits_pool and not is_admin(caller):
         return jsonify({"error": "Only administrators can change coin limits"}), HTTPStatus.FORBIDDEN
 
+    name = None
     if "name" in data:
         name = (data.get("name") or "").strip()
         if not name:
@@ -392,16 +408,41 @@ def update_project(sid):
         ).scalar_one_or_none()
         if duplicate:
             return jsonify({"error": "A project with this name already exists"}), HTTPStatus.CONFLICT
-        project.name = name
-        project.initials = name[:2].upper()
 
-    error = apply_coin_pool_edit(sid, data)
+    if edits_pool:
+        # The pool edit reads the pool and records what it changes from that read.
+        # Lock the project row first (it exists even when the pool does not yet), so
+        # a concurrent save of the same pool waits for this one to commit and then
+        # reads the pool as this one left it, instead of recording the same change.
+        # FOR NO KEY UPDATE: the key is untouched, so foreign-key checks on the
+        # project (billing, key creation) are not held off by this lock.
+        db.session.execute(select(Entity.id).where(Entity.id == sid).with_for_update(key_share=True))
+    # One save is one action: a single change (pool field or project field) is a
+    # plain row, several are one "updated" parent with a child for each.
+    with audit_action(project, "updated") as action:
+        error = apply_coin_pool_edit(sid, data, parent=action)
+        if not error:
+            # Each field is written only where the row does not hold the new value yet,
+            # and recorded only when that write happened: of two concurrent identical
+            # edits, the one that finds the row already changed records nothing.
+            changes = {}
+            if name is not None and db.session.execute(
+                update(Entity).where(Entity.id == sid, Entity.name != name)
+                .values(name=name, initials=name[:2].upper())
+            ).rowcount:
+                # The name is free text, recorded only as a change marker (see text_change);
+                # a project always has one, so a rename is always "(changed)".
+                changes["name"] = (None, "(changed)")
+            if "active" in data:
+                active = bool(data["active"])
+                if db.session.execute(
+                    update(Entity).where(Entity.id == sid, Entity.active != active).values(active=active)
+                ).rowcount:
+                    changes["active"] = (not active, active)
+            record_changes(project, changes, parent=action)
     if error:
+        db.session.rollback()
         return jsonify({"error": error}), HTTPStatus.BAD_REQUEST
-
-    if "active" in data:
-        project.active = bool(data["active"])
-
     db.session.commit()
     return jsonify({"ok": True, "name": project.name, "active": project.active})
 
@@ -413,9 +454,14 @@ def toggle_project(sid):
     project = _project_or_404(sid)
     sid = project.id
     _require_project_admin(entity_id, sid)
-    project.active = not project.active
+    # Flipped in SQL and the new value read back in the same statement, so two
+    # concurrent toggles apply (and record) opposite transitions.
+    active = db.session.execute(
+        update(Entity).where(Entity.id == sid).values(active=~Entity.active).returning(Entity.active)
+    ).scalar_one()
+    record_audit(project, "active", not active, active)
     db.session.commit()
-    return jsonify({"active": project.active})
+    return jsonify({"active": active})
 
 
 @projects_bp.route("/projects", methods=["POST"])
@@ -459,6 +505,11 @@ def create_project():
         user_entity_id=owner_user.id,
         project_entity_id=project.id,
     ))
+    record_changes(project, {
+        "name": text_change(None, project.name),
+        "active": (None, project.active),
+        "owner": (None, owner_user),
+    }, action="created")
 
     db.session.commit()
 
@@ -469,7 +520,26 @@ def create_project():
 @admin_required
 def delete_project(sid):
     project = _project_or_404(sid)
-    project.active = False
+    # Deleting only deactivates. Guarded on the project still being active, so a
+    # repeat, or the second of two concurrent deletes, changes and records nothing.
+    # The owner is read back from the updated row, not the project loaded above, so
+    # an ownership transfer committed in between names the new owner.
+    owner_id = db.session.execute(
+        update(Entity).where(Entity.id == project.id, Entity.active.is_(True)).values(active=False)
+        .returning(Entity.owner_entity_id)
+    ).scalar_one_or_none()
+    if owner_id is not None:
+        # A "deleted" parent with the last values as children, the coin pool included
+        # (as delete_group records it).
+        limit = db.session.execute(
+            select(EntityLimit).where(EntityLimit.entity_id == project.id)
+        ).scalar_one_or_none()
+        with audit_action(project, "deleted") as deleted:
+            record_changes(project, {
+                "active": (True, None),
+                "owner": (db.session.get(Entity, owner_id), None),
+            }, parent=deleted)
+            record_pool_change(pool_values(limit), None, project, parent=deleted)
     db.session.commit()
     return "", HTTPStatus.NO_CONTENT
 
@@ -511,7 +581,8 @@ def search_project_users(sid):
 @login_required
 def add_project_member(sid):
     entity_id = g.entity_id
-    sid = _project_or_404(sid).id
+    project = _project_or_404(sid)
+    sid = project.id
     _require_project_manager(entity_id, sid)
 
     data = request.get_json() or {}
@@ -537,6 +608,7 @@ def add_project_member(sid):
 
     new_assoc = EntityManager(user_entity_id=user.id, project_entity_id=sid, role=role)
     db.session.add(new_assoc)
+    _record_role_change(user, project, None, role)
     db.session.commit()
 
     return jsonify(
@@ -576,6 +648,7 @@ def remove_project_member(sid, uid):
         db.session.rollback()
         return jsonify({"error": "Only the owner can remove managers"}), HTTPStatus.FORBIDDEN
 
+    _record_role_change(db.session.get(Entity, uid), project, target_assoc.role, None)
     db.session.delete(target_assoc)
     try:
         db.session.commit()
@@ -637,6 +710,8 @@ def update_project_member(sid, uid):
                          "revoke the extra keys first",
             }), HTTPStatus.CONFLICT
 
+    if target_assoc.role != role:
+        _record_role_change(db.session.get(Entity, uid), project, target_assoc.role, role)
     target_assoc.role = role
     db.session.commit()
     return jsonify({"user_id": str(member_uuid), "role": role}), HTTPStatus.OK
@@ -694,6 +769,7 @@ def transfer_ownership(sid):
     if moved != 1:
         db.session.rollback()
         return jsonify({"error": "Ownership changed concurrently; reload and try again"}), HTTPStatus.CONFLICT
+    record_audit(project, "owner", db.session.get(Entity, old_owner_id), new_owner)
     try:
         db.session.commit()
     except IntegrityError:
@@ -759,6 +835,8 @@ def create_project_key(sid):
         **fields,
     )
     db.session.add(api_key)
+    db.session.flush()
+    record_key_created(api_key, project)
     db.session.commit()
 
     return _created_key_response(api_key, key)
@@ -785,9 +863,7 @@ def revoke_project_key(sid, kid):
     if _is_plain_user(entity_id, sid) and api_key.created_by_entity_id != entity_id:
         return jsonify({"error": "Not found"}), HTTPStatus.NOT_FOUND
 
-    if api_key.revoked_at is None:
-        api_key.revoked_at = utcnow()
-        api_key.revoked_by_entity_id = entity_id
+    revoke_key_once(api_key, entity_id)
     db.session.commit()
     return "", HTTPStatus.NO_CONTENT
 
@@ -830,7 +906,8 @@ def edit_project_key_ttl(sid, kid):
 @login_required
 def project_consent(sid, model_name):
     entity_id = g.entity_id
-    sid = _project_or_404(sid).id
+    project = _project_or_404(sid)
+    sid = project.id
     # Acknowledging a model binds the whole project, so plain users cannot.
     _require_project_manager(entity_id, sid)
 
@@ -842,17 +919,9 @@ def project_consent(sid, model_name):
     if access_status != "needs_ack":
         return jsonify({"error": "Model does not require acknowledgement for this project"}), HTTPStatus.BAD_REQUEST
 
-    row = db.session.execute(
-        select(EntityModelConsent).filter_by(entity_id=sid, model_config_id=config.id)
-    ).scalar_one_or_none()
-    if row is None:
-        row = EntityModelConsent(entity_id=sid, model_config_id=config.id)
-        db.session.add(row)
-    now = utcnow()
-    if config.needs_ack and row.consented_at is None:
-        row.consented_at = now
-    if config.early_access and row.early_access_at is None:
-        row.early_access_at = now
+    # Each missing timestamp is set by one transaction only, so a concurrent repeat records nothing.
+    _, changes = fill_consent(sid, config)
+    record_consent(project, config.model_name, changes, "web")
     db.session.commit()
 
     return jsonify({"ok": True}), HTTPStatus.OK

@@ -35,6 +35,7 @@ from lumen.models.entity import Entity
 from lumen.models.entity_manager import EntityManager, get_project_role
 from lumen.models.entity_model_consent import EntityModelConsent
 from lumen.models.model_config import ModelConfig
+from lumen.services.audit import SYSTEM, record_audit, record_changes, record_key_created
 from lumen.services.key_expiry import key_expires_at, key_ttl_choices, resolve_key_ttl
 from lumen.services.llm import _consent_satisfied, bulk_model_access_statuses, model_notices
 from lumen.timeutils import utcnow
@@ -201,6 +202,9 @@ def _deny_request(req: AuthRequest, reason: str, from_status: str = "pending") -
     if result.rowcount == 0:
         db.session.rollback()
         return False
+    target = g.get("entity") or (db.session.get(Entity, req.entity_id) if req.entity_id else None)
+    if target is not None:
+        record_audit(target, "oauth_consent", None, "denied", note=f"{req.flow}, {req.client_id}")
     db.session.commit()
     return True
 
@@ -525,6 +529,8 @@ def consent():
             return _result_page("Already handled",
                                 "This request was already approved, denied, or has expired.")
 
+        record_audit(project or g.entity, "oauth_consent", None, "approved", note=f"{req.flow}, {req.client_id}")
+
         if req.flow == "code":
             auth_code = secrets.token_urlsafe(32)
             req.auth_code_hash = _token_hash(auth_code)
@@ -553,6 +559,7 @@ def consent():
         db.session.rollback()
         return _result_page("Already handled",
                             "This request was already approved, denied, or has expired.")
+    record_audit(g.entity, "oauth_consent", None, "denied", note=f"{req.flow}, {req.client_id}")
     db.session.commit()
     if req.flow == "code":
         query = {"error": "access_denied"}
@@ -657,11 +664,16 @@ def _token_code():
         # RFC 6749 §4.1.2: a redeemed authorization code presented twice means
         # the code leaked; revoke the key minted from it. Keys are soft deleted
         # so their usage history is kept.
+        # Guarded on revoked_at, so a key revoked concurrently keeps its revoker and time.
         if req.api_key_id is not None:
-            key = db.session.get(APIKey, req.api_key_id)
-            if key is not None and key.revoked_at is None:
-                key.revoked_at = now
-                db.session.commit()
+            revoked = db.session.execute(
+                update(APIKey).where(APIKey.id == req.api_key_id, APIKey.revoked_at.is_(None))
+                .values(revoked_at=now)
+            ).rowcount
+            if revoked:
+                key = db.session.get(APIKey, req.api_key_id)
+                record_audit(key, "revoked_at", None, now, note="OAuth code replay", actor=SYSTEM)
+            db.session.commit()
         return _oauth_error("invalid_grant", "authorization code replay detected; key revoked")
     if req.status != "approved":
         return _oauth_error("invalid_grant")
@@ -718,9 +730,22 @@ def _mint(req: AuthRequest, polled_at=None):
     # consent page showed), keeping its id and usage stats. If it was revoked
     # meanwhile, mint a new row instead. Unlike rotate_key_secret, no
     # IntegrityError handling: a fresh token_urlsafe(32) secret cannot collide.
+    # No session user here (the CLI polls the token endpoint), so the approver is the actor.
+    approver = db.session.get(Entity, req.entity_id)
     target, duplicates = (existing[0], existing[1:]) if existing else (None, [])
+    # The expiry it replaces is read again under a row lock: the key was read before
+    # the approved TTL was resolved, and a TTL edit committed since must show up as
+    # the old value, so the key's audit rows chain. The lock holds a later edit off
+    # until this commit.
+    old_expires_at = db.session.scalar(
+        select(APIKey.expires_at).where(APIKey.id == target.id).with_for_update(key_share=True)
+    ) if target is not None else None
     if target is not None and set_key_secret(target.id, key, expires_at=expires_at, **provenance):
         req.api_key_id = target.id
+        # A "rotated" parent with the expiry change as its child, or one "rotated" row.
+        if not record_changes(target, {"expires_at": (old_expires_at, expires_at)}, action="rotated",
+                              note="via OAuth", actor=approver):
+            record_audit(target, "rotated", note="via OAuth", actor=approver)
     else:
         api_key = APIKey(
             entity_id=key_entity_id,
@@ -734,13 +759,17 @@ def _mint(req: AuthRequest, polled_at=None):
         db.session.add(api_key)
         db.session.flush()
         req.api_key_id = api_key.id
+        record_key_created(api_key, project or approver, note="via OAuth", actor=approver)
     # Manual duplicates with the same name are revoked, leaving one active key.
     for stale in duplicates:
-        stale.revoked_at = utcnow()
-        stale.revoked_by_entity_id = req.entity_id
-    approver_email = db.session.execute(
-        select(Entity.email).where(Entity.id == req.entity_id)
-    ).scalar_one_or_none()
+        # Guarded on revoked_at: a key revoked concurrently keeps its revoker, time and audit row.
+        now = utcnow()
+        if db.session.execute(
+            update(APIKey).where(APIKey.id == stale.id, APIKey.revoked_at.is_(None))
+            .values(revoked_at=now, revoked_by_entity_id=req.entity_id)
+        ).rowcount:
+            record_audit(stale, "revoked_at", None, now, note="via OAuth", actor=approver)
+    approver_email = approver.email if approver is not None else None
     db.session.commit()
     # approved_by tells the CLI whose account approved, closing the "someone
     # else approved my request with their account" confusion described in the

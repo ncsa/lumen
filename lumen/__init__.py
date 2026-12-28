@@ -26,7 +26,7 @@ class _ThemeLoader(BaseLoader):
     def get_source(self, environment, template):
         try:
             theme_name = g.theme_name
-        except RuntimeError:
+        except RuntimeError:  # pragma: no cover - templates only render inside a Flask app context
             theme_name = self._app.config.get("THEME_NAME", "default")
         path = os.path.join(self._themes_root, theme_name, "templates", template)
         if not os.path.isfile(path):
@@ -40,7 +40,7 @@ class _ThemeLoader(BaseLoader):
         def uptodate():
             try:
                 current = g.theme_name
-            except RuntimeError:
+            except RuntimeError:  # pragma: no cover - templates only render inside a Flask app context
                 current = _app.config.get("THEME_NAME", "default")
             expected = os.path.join(_themes_root, current, "templates", template)
             return expected == path and mtime == os.path.getmtime(path)
@@ -103,7 +103,7 @@ def _observe_rejection_quietly(reason: str, source: str, model: str) -> None:
         return
     try:
         middleware.observe_rejection(reason, source, model)
-    except Exception:  # noqa: BLE001 - instrumentation must never escalate
+    except Exception:  # pragma: no cover - defensive guard so instrumentation errors never escalate  # noqa: BLE001
         pass
 
 
@@ -819,7 +819,7 @@ def create_app():
     app.jinja_env.filters["markdown_safe"] = _md_safe_filter
     app.jinja_env.filters["compact_number"] = compact_number
 
-    # Sync models from yaml on every startup. group_rules is never read from
+    # Sync models from yaml on every serving startup. group_rules is never read from
     # config.yaml: auto-join rules are database rows managed on each group's
     # Rules tab.
     if yaml_data.get("group_rules"):
@@ -833,16 +833,20 @@ def create_app():
     non_serving_cli = _loaded_by_non_serving_cli()
     primed = False
     with app.app_context():
-        try:
-            sync_models_from_yaml(yaml_data)
-        except Exception as e:
-            # A failed flush leaves the session in pending-rollback state; roll
-            # it back so the metrics priming below gets a usable session instead
-            # of dying with PendingRollbackError and masking this error.
-            db.session.rollback()
-            print(f"WARNING: Could not sync models from yaml: {_startup_db_hint(e)}",
-                  file=sys.stderr)
+        # Only a serving process syncs. A CLI command never serves, `flask init-db`
+        # syncs itself (and must record its own "init-db" audit rows, which a
+        # startup sync committed first would leave it nothing to record), and
+        # `flask db upgrade` may still be on a schema older than the models.
         if not non_serving_cli:
+            try:
+                sync_models_from_yaml(yaml_data, "startup")
+            except Exception as e:
+                # A failed flush leaves the session in pending-rollback state; roll
+                # it back so the metrics priming below gets a usable session instead
+                # of dying with PendingRollbackError and masking this error.
+                db.session.rollback()
+                print(f"WARNING: Could not sync models from yaml: {_startup_db_hint(e)}",
+                      file=sys.stderr)
             _warn_if_request_logs_has_retention(app)
             _log_timescale_health(app)
             try:

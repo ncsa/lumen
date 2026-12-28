@@ -318,15 +318,3 @@ def test_cached_read_is_one_select_per_ttl(ctx, monkeypatch):
     finally:
         event.remove(db.engine, "before_cursor_execute", on_execute)
     assert len(reads) == 1
-
-
-def test_cache_is_primed_here(ctx):
-    _cut_over_at(C)
-    assert cached_cutover_at() == C
-    assert stats_cutover._cached is not None
-
-
-def test_cache_starts_empty_in_every_test(ctx):
-    """The autouse ``clear_cutover_cache`` fixture: nothing survives from the test above."""
-    assert stats_cutover._cached is None
-    assert cached_cutover_at() is None

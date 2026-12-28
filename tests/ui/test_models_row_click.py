@@ -163,23 +163,3 @@ def test_a_selection_elsewhere_does_not_block_the_row(models_page):
     _click_without_mouse(page, f"{_row('beta-model')} .model-context")
     assert _open_rows(page) == ["beta-model"]
     assert errors == []
-
-
-def test_lock_and_flask_sit_inline_and_smaller_than_the_name(models_page):
-    page, errors = models_page
-    sizes = page.eval_on_selector(_row("beta-model"), """row => {
-        const name = row.querySelector('a.model-name').getBoundingClientRect();
-        return [...row.querySelectorAll('.model-flag')].map(icon => {
-            const box = icon.getBoundingClientRect();
-            return {
-                label: icon.getAttribute('aria-label'),
-                smaller: parseFloat(getComputedStyle(icon).fontSize) < parseFloat(getComputedStyle(row.querySelector('a.model-name')).fontSize),
-                inline: box.top >= name.top - 1 && box.bottom <= name.bottom + 1,
-            };
-        });
-    }""")
-    assert sizes == [
-        {"label": "Needs acknowledgment", "smaller": True, "inline": True},
-        {"label": "Early access", "smaller": True, "inline": True},
-    ]
-    assert errors == []

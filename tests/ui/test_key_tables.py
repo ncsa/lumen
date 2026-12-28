@@ -88,11 +88,6 @@ def admin_open_page(admin_client, browser):
         page.close()
 
 
-def test_base_template_loads_the_pinned_bootstrap():
-    base = (Path(__file__).parent.parent.parent / "lumen" / "templates" / "base.html").read_text()
-    assert f'src="{BOOTSTRAP_JS_URL}"' in base, "update BOOTSTRAP_JS_URL and the copy in tests/fixtures/vendor"
-
-
 def _seed_keys(app, entity_id, creator_id):
     """A live expiring key, a never-expiring key, an expired key and a manually revoked one."""
     now = utcnow().replace(microsecond=0)

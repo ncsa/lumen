@@ -18,7 +18,7 @@ from lumen.timeutils import utcnow
 
 try:
     import fcntl
-except ImportError:  # non-POSIX platform: no flock, so no election (see _elected_to_probe)
+except ImportError:  # pragma: no cover - non-POSIX platform without fcntl
     fcntl = None
 
 logger = logging.getLogger(__name__)
@@ -98,14 +98,14 @@ def _heartbeat(fd: int) -> None:
     """Mark the lock file as still being worked on. Best effort."""
     try:
         os.utime(fd)
-    except (OSError, NotImplementedError):  # a platform without futimens; staleness just degrades
+    except (OSError, NotImplementedError):  # pragma: no cover - best-effort mtime on platforms without futimens
         pass
 
 
 def _heartbeat_is_stale(fd: int) -> bool:
     try:
         return (time.time() - os.fstat(fd).st_mtime) > _HEARTBEAT_STALE_AFTER
-    except OSError:
+    except OSError:  # pragma: no cover - unreachable on a live fd just opened by _acquire
         return False
 
 
@@ -137,7 +137,7 @@ def _elected_to_probe():
     A wedged holder is therefore logged loudly and left alone.
     """
     with contextlib.ExitStack() as stack:
-        if fcntl is None:
+        if fcntl is None:  # pragma: no cover - non-POSIX platform without fcntl
             yield _no_heartbeat
             return
         path = os.environ.get(LOCK_PATH_ENV) or DEFAULT_LOCK_PATH

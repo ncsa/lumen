@@ -1,5 +1,6 @@
 from datetime import timedelta
 from http import HTTPStatus
+from urllib.parse import urlparse
 
 import pytest
 from bs4 import BeautifulSoup
@@ -13,7 +14,7 @@ def _row_for(html_bytes, model_name):
 def test_models_requires_login(client):
     resp = client.get("/models", follow_redirects=False)
     assert resp.status_code == HTTPStatus.FOUND
-    assert "/" in resp.headers["Location"]
+    assert urlparse(resp.headers["Location"]).path == "/"
 
 
 def test_models_lists_active_model(app, auth_client, test_model):

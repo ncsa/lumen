@@ -57,10 +57,6 @@ def _statements():
 # Loading and reading
 # ---------------------------------------------------------------------------
 
-def test_max_age_is_twice_the_health_interval():
-    assert model_cache.MAX_AGE == 2 * health._CHECK_INTERVAL
-
-
 def test_first_load_is_lazy_and_runs_three_queries(app, test_model, test_model_endpoint):
     with app.app_context():
         assert model_cache._snapshot is None
@@ -325,7 +321,7 @@ def test_config_watcher_refreshes_after_sync(app, test_model, tmp_path, restore_
     with app.app_context():
         assert model_cache.resolve("test-model") is not None
 
-    def fake_sync(data):
+    def fake_sync(data, parent):
         db.session.get(ModelConfig, test_model["id"]).disabled = True
         db.session.commit()
 
@@ -340,7 +336,7 @@ def test_config_watcher_refreshes_after_sync(app, test_model, tmp_path, restore_
     mtimes = iter([1.0, 2.0])
     with patch("lumen.services.config_watcher.time.sleep", side_effect=fake_sleep), \
          patch("lumen.services.config_watcher.os.path.getmtime", side_effect=lambda p: next(mtimes, 2.0)), \
-         patch("lumen.services.config_watcher.sync_models_from_yaml", side_effect=fake_sync):
+         patch("lumen.services.config_watcher.apply_models_from_yaml", side_effect=fake_sync):
         with pytest.raises(SystemExit):
             _watcher(app, str(config_file))
 
@@ -367,7 +363,7 @@ def test_config_watcher_does_not_refresh_after_failed_sync(app, test_model, tmp_
     mtimes = iter([1.0, 2.0])
     with patch("lumen.services.config_watcher.time.sleep", side_effect=fake_sleep), \
          patch("lumen.services.config_watcher.os.path.getmtime", side_effect=lambda p: next(mtimes, 2.0)), \
-         patch("lumen.services.config_watcher.sync_models_from_yaml", side_effect=RuntimeError("db down")), \
+         patch("lumen.services.config_watcher.apply_models_from_yaml", side_effect=RuntimeError("db down")), \
          patch("lumen.services.config_watcher.model_cache.refresh") as refresh:
         with pytest.raises(SystemExit):
             _watcher(app, str(config_file))

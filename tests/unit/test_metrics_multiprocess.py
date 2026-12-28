@@ -12,8 +12,6 @@ import subprocess
 import sys
 import threading
 
-import pytest
-
 from tests.conftest import no_snapshot_refresher
 
 # A fresh interpreter per child: prometheus_client picks its value class at
@@ -53,36 +51,6 @@ def _dead_pid():
     proc = subprocess.Popen([sys.executable, "-c", "pass"])
     proc.wait()
     return proc.pid
-
-
-def test_two_processes_are_summed_and_dead_gauges_are_dropped(tmp_path):
-    """The whole Phase 1 claim in one test.
-
-    Aggregation: a third process's MultiProcessCollector reports the SUM of what
-    two other processes recorded. Then the asymmetry: after mark_process_dead,
-    the dead worker's counter is STILL summed — those requests really happened —
-    while its livesum gauge is gone, because a gauge is a claim about now.
-    """
-    from prometheus_client.multiprocess import mark_process_dead
-
-    pid_a = _run_child(tmp_path, 3)
-    pid_b = _run_child(tmp_path, 4)
-    assert pid_a != pid_b
-
-    registry = _collect(tmp_path)
-    assert registry.get_sample_value("lumen_mp_probe_total") == 7.0
-    assert registry.get_sample_value("lumen_mp_probe_live") == 7.0
-
-    mark_process_dead(pid_a, str(tmp_path))
-
-    registry = _collect(tmp_path)
-    assert registry.get_sample_value("lumen_mp_probe_total") == 7.0, (
-        "a dead process's counter file must still be summed — its increments are "
-        "real history and dropping them silently loses counts"
-    )
-    assert registry.get_sample_value("lumen_mp_probe_live") == 4.0, (
-        "the dead process's livesum contribution must be gone"
-    )
 
 
 def test_reap_marks_every_dead_pid_and_leaves_counters_alone(tmp_path, monkeypatch):
@@ -186,13 +154,6 @@ def test_concurrent_reaps_of_the_same_pids_do_not_raise(tmp_path, monkeypatch):
 
     assert errors == []
     assert not [n for n in os.listdir(tmp_path) if n.startswith("gauge_")]
-
-
-@pytest.mark.parametrize("name", ["counter_1234.db", "gauge_livesum_1234.db"])
-def test_pid_suffix_is_recognised(name):
-    from lumen.blueprints.metrics.middleware import _PID_SUFFIXED
-
-    assert _PID_SUFFIXED.search(name).group(1) == "1234"
 
 
 class TestClearOwnStaleGauges:

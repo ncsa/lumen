@@ -1,5 +1,4 @@
 """Admin route tests — focus on user management happy paths."""
-import re
 import uuid
 from http import HTTPStatus
 
@@ -852,40 +851,6 @@ models:
         app.config["CONFIG_YAML"] = original
 
 
-def test_config_page_renders_auto_price_checkbox(admin_client):
-    """The model form has a labelled Automatic price checkbox wired to the price fields."""
-    html = admin_client.get("/admin/config").get_data(as_text=True)
-    assert "cbi('mdl-autoprice', !!m.auto_price, 'Automatic price (from models.dev)'" in html
-    # cbi() pairs every checkbox with a <label for=...>.
-    assert '<label class="form-check-label" for="${esc(id)}">' in html
-    assert re.search(r"m\.auto_price\s*=\s*boolVal\('mdl-autoprice'\) \|\| undefined;", html)
-    assert "function syncAutoPriceFields()" in html
-
-
-def test_add_model_starts_with_auto_price_ticked(admin_client):
-    """A model added with + New starts with Automatic price ticked (#680); a
-    model without the key still renders it unticked."""
-    html = admin_client.get("/admin/config").get_data(as_text=True)
-    assert re.search(r"state\.data\.models\.push\(\{ name: 'new-model',[^}]*auto_price: true,", html)
-    assert "!!m.auto_price" in html
-
-
-def test_sync_model_toast_offers_modelsdev_price(admin_client):
-    """With Automatic price off, Update points out an available models.dev price."""
-    html = admin_client.get("/admin/config").get_data(as_text=True)
-    assert "const { updates, removals, matched, endpoint_ok, modelsdev_price, modelsdev_ok } = result;" in html
-    assert "if (modelsdev_price && !model.auto_price)" in html
-    assert "per M), tick Automatic price to apply" in html
-
-
-def test_sync_model_toast_says_modelsdev_unreachable(admin_client):
-    """The Update toast reads modelsdev_ok; tests/ui/test_admin_config_editor.py
-    checks the visible toast in both response shapes."""
-    html = admin_client.get("/admin/config").get_data(as_text=True)
-    assert "const { updates, removals, matched, endpoint_ok, modelsdev_price, modelsdev_ok } = result;" in html
-    assert "const outage = modelsdev_ok === false ? 'models.dev unreachable' : '';" in html
-
-
 @pytest.mark.parametrize("models, ok", [([], False), ([{"id": "a/m"}], True)])
 def test_sync_model_api_returns_modelsdev_ok(admin_client, monkeypatch, models, ok):
     """/admin/api/sync_model says whether models.dev could be fetched."""
@@ -923,36 +888,10 @@ def test_sync_model_api_returns_modelsdev_price(admin_client, monkeypatch, auto_
     assert ("input_cost_per_million" in data["updates"]) is price_updated
 
 
-def test_config_page_renders_cached_input_price_box(admin_client):
-    """The model form has a Cached Input Cost box; unset rates default to the input price."""
-    html = admin_client.get("/admin/config").get_data(as_text=True)
-    assert "field('mdl-cached-in-cost','Cached Input Cost / 1M tokens ($)'," in html
-    assert "defaults to input price when unset" in html
-    assert re.search(r"m\.cached_input_cost_per_million\s*=\s*numVal\('mdl-cached-in-cost'\);", html)
-    # FIELD_LABELS covers the new key in the Update toast; audio pricing stays wired.
-    assert "cached_input_cost_per_million: 'cached input price'," in html
-    assert "syncAudioCostField()" in html
-
-
-def test_config_page_renders_cache_write_price_box(admin_client):
-    """The model form has a Cache Write Cost box, collected and labelled like its
-    cached-input twin."""
-    html = admin_client.get("/admin/config").get_data(as_text=True)
-    assert "field('mdl-cached-write-cost','Cache Write Cost / 1M tokens ($)'," in html
-    assert re.search(r"m\.cache_write_cost_per_million\s*=\s*numVal\('mdl-cached-write-cost'\);", html)
-    assert "cache_write_cost_per_million: 'cache write price'," in html
-
-
-def test_config_page_offers_cache_autofill_without_auto_price(admin_client):
-    """``auto_cache_price`` is its own opt-in: the checkbox is always offered, so
-    a model can keep hand-set plain prices while models.dev maintains the cache
-    rates, and saving cannot drop a stored ``auto_cache_price: true``."""
-    html = admin_client.get("/admin/config").get_data(as_text=True)
-    assert "cbi('mdl-autocacheprice', !!m.auto_cache_price, 'Automatic cache pricing (from models.dev)'" in html
-    assert re.search(r"m\.auto_cache_price\s*=\s*boolVal\('mdl-autocacheprice'\)", html)
-    # No wrapper that hides it, and no code that clears it when auto_price is off.
-    assert "mdl-autocacheprice-wrap" not in html
-    assert "cb.checked = false" not in html
+def test_admin_analytics_redirects_to_usage(admin_client):
+    resp = admin_client.get("/admin/analytics", follow_redirects=False)
+    assert resp.status_code == HTTPStatus.FOUND
+    assert resp.headers["Location"].endswith("/usage")
 
 
 def test_config_post_round_trips_auto_cache_price(app, admin_client, tmp_path):
@@ -1095,68 +1034,6 @@ def test_config_post_rejects_bad_api_key_ttl(app, admin_client, tmp_path):
         app.config["CONFIG_YAML"] = original
 
 
-def test_config_post_re_enables_legacy_disabled_model(app, admin_client, tmp_path):
-    """Clearing the editor's Disabled checkbox re-enables a model that was disabled
-    via the legacy ``active: false`` key.
-
-    The editor ``collectCurrentModel`` copies the on-disk model (which still carries
-    ``active: false``) into the save payload. Clear Disabled -> ``disabled`` is
-    ``undefined`` and omitted on serialization, so without stripping the stale
-    ``active`` field the next config sync would fall back to ``active: false`` and
-    keep the model disabled. The payload after collection must carry neither ``active``
-    nor ``disabled``, and the sync must turn the model on again while preserving aliases.
-    """
-    config = """\
-version: 3
-app:
-  name: Lumen
-  secret_key: real-secret
-models:
-  - name: glm-5.3-flash
-    input_cost_per_million: 1
-    output_cost_per_million: 1
-    active: false
-    aliases:
-      - glm-5.2
-    endpoints:
-      - url: https://api.example.com/v1
-        api_key: sk-real
-"""
-    original, cfg = _use_config(app, tmp_path, config)
-    try:
-        # The config editor loads the on-disk model, which still has `active: false`.
-        data = admin_client.get("/admin/api/config").get_json()
-        model = data["models"][0]
-        assert model["active"] is False
-        # The operator clears the Disabled checkbox and saves. collectCurrentModel
-        # seeds from the existing model then (after the fix) strips the legacy
-        # `active` field, setting `disabled` to undefined (omitted on serialization).
-        model.pop("active", None)
-        model.pop("disabled", None)
-        model["input_cost_per_million"] = 2
-        resp = admin_client.post("/admin/api/config", json=data)
-        assert resp.status_code == HTTPStatus.OK
-        saved = yaml.safe_load(cfg.read_text())
-        saved_model = saved["models"][0]
-        assert "active" not in saved_model
-        assert "disabled" not in saved_model
-        assert saved_model["aliases"] == ["glm-5.2"]
-
-        # Config sync must re-enable the model, not treat it as disabled via the
-        # legacy `active: false` bridging, and must preserve the aliases.
-        with app.app_context():
-            from lumen.commands import sync_models_from_yaml
-            from lumen.extensions import db
-            from lumen.models.model_config import ModelConfig
-            sync_models_from_yaml(saved)
-            mc = db.session.execute(
-                select(ModelConfig).where(ModelConfig.model_name == "glm-5.3-flash")
-            ).scalar_one()
-            assert mc.disabled is False
-    finally:
-        app.config["CONFIG_YAML"] = original
-
-
 def test_config_post_edits_model_aliases(app, admin_client, tmp_path):
     """The editor's Aliases field adds, changes, and removes aliases on save.
 
@@ -1228,7 +1105,7 @@ models:
         # Baseline: the running config is synced into the database (startup).
         with app.app_context():
             from lumen.commands import sync_models_from_yaml
-            sync_models_from_yaml(yaml.safe_load(cfg.read_text()))
+            sync_models_from_yaml(yaml.safe_load(cfg.read_text()), "reload")
 
         # The admin edits the alias set in the editor and saves.
         data = admin_client.get("/admin/api/config").get_json()
@@ -1242,7 +1119,7 @@ models:
             from lumen.extensions import db
             from lumen.models.model_alias import ModelAlias
             from lumen.models.model_config import ModelConfig
-            sync_models_from_yaml(yaml.safe_load(cfg.read_text()))
+            sync_models_from_yaml(yaml.safe_load(cfg.read_text()), "reload")
             mc = db.session.execute(
                 select(ModelConfig).where(ModelConfig.model_name == "glm-5.3-flash")
             ).scalar_one()

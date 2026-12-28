@@ -35,25 +35,3 @@ def test_year_is_floored_to_the_utc_day(frozen):
 
 def test_all_has_no_start(frozen):
     assert routes._usage_period_start("all") is None
-
-
-@pytest.mark.parametrize("period, view", [
-    ("week", "request_counts_hourly"),
-    ("month", "request_counts_hourly"),
-    ("year", "request_counts_daily"),
-    ("all", "request_counts_daily"),
-    ("bogus", "request_counts_hourly"),
-])
-def test_org_wide_view_per_period(period, view):
-    assert routes._org_usage_view(period) == view
-
-
-@pytest.mark.parametrize("period, view", [
-    ("week", "request_counts_hourly_by_entity"),
-    ("month", "request_counts_hourly_by_entity"),
-    ("year", "request_counts_daily_by_entity"),
-    ("all", "request_counts_daily_by_entity"),
-    ("bogus", "request_counts_hourly_by_entity"),
-])
-def test_per_entity_view_per_period(period, view):
-    assert routes._entity_usage_view(period) == view

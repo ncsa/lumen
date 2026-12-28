@@ -79,10 +79,6 @@ def _local_hrefs(theme):
 LOCAL_FAVICON_THEMES = sorted(theme for theme in EXPECTED_LINKS if _local_hrefs(theme))
 
 
-def test_some_themes_serve_local_favicons():
-    assert LOCAL_FAVICON_THEMES
-
-
 @pytest.mark.parametrize("theme", LOCAL_FAVICON_THEMES)
 def test_local_favicon_files_are_served_as_images(app, client, theme):
     local = _local_hrefs(theme)
@@ -118,16 +114,6 @@ def test_protocol_relative_values_are_used_as_is(app, client):
     assert _favicon_links(html) == [
         ("icon", "//cdn.example.org/favicon.ico"),
         ("apple-touch-icon", "//cdn.example.org/touch.png"),
-    ]
-
-
-def test_illinois_links_are_brand_cdn(app, client):
-    with _theme(app, "illinois"):
-        html = client.get("/").get_data(as_text=True)
-    assert [href for _, href in _favicon_links(html)] == [
-        f"{ILLINOIS_CDN}/favicon.ico",
-        f"{ILLINOIS_CDN}/icon.svg",
-        f"{ILLINOIS_CDN}/touch-icon.png",
     ]
 
 

@@ -1,8 +1,6 @@
 """Tests for YAML sync functions in lumen/commands.py."""
-import sys
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from pathlib import Path
 
 import psycopg.errors
 import pytest
@@ -10,7 +8,6 @@ from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
 
 from lumen import commands
-from lumen.commands import __file__ as commands_file
 from lumen.commands import backfill_aggregate_cmd, check_aggregate_cmd, reassign_model_cmd, sync_models_from_yaml
 
 
@@ -28,7 +25,7 @@ def test_sync_models_creates_model_config(app):
                 }
             ]
         }
-        sync_models_from_yaml(yaml_data)
+        sync_models_from_yaml(yaml_data, "reload")
         mc = db.session.execute(select(ModelConfig).filter_by(model_name="synced-model")).scalar_one_or_none()
         assert mc is not None
         assert mc.active is True
@@ -52,7 +49,7 @@ def test_sync_models_normalizes_bare_hf_repo_id(app):
                 {"name": "no-url", "input_cost_per_million": 1.0, "output_cost_per_million": 1.0},
             ]
         }
-        sync_models_from_yaml(yaml_data)
+        sync_models_from_yaml(yaml_data, "reload")
         by_name = {m.model_name: m for m in db.session.execute(select(ModelConfig)).scalars().all()}
         assert by_name["bare-id"].url == "https://huggingface.co/meta-models/Muse-Glimmer-30B"
         assert by_name["full-url"].url == "https://example.com/docs/model"
@@ -70,9 +67,9 @@ def test_sync_models_updates_existing(app):
                 {"name": "update-model", "active": True, "input_cost_per_million": 1.0, "output_cost_per_million": 1.0}
             ]
         }
-        sync_models_from_yaml(yaml_data)
+        sync_models_from_yaml(yaml_data, "reload")
         yaml_data["models"][0]["input_cost_per_million"] = 5.0
-        sync_models_from_yaml(yaml_data)
+        sync_models_from_yaml(yaml_data, "reload")
         mc = db.session.execute(select(ModelConfig).filter_by(model_name="update-model")).scalar_one_or_none()
         assert float(mc.input_cost_per_million) == 5.0
 
@@ -82,9 +79,9 @@ def test_sync_models_deactivates_removed(app):
         from lumen.extensions import db
         from lumen.models.model_config import ModelConfig
         yaml1 = {"models": [{"name": "will-be-removed", "active": True, "input_cost_per_million": 1.0, "output_cost_per_million": 1.0}]}
-        sync_models_from_yaml(yaml1)
+        sync_models_from_yaml(yaml1, "reload")
         # Sync with empty models list — should deactivate
-        sync_models_from_yaml({"models": []})
+        sync_models_from_yaml({"models": []}, "reload")
         mc = db.session.execute(select(ModelConfig).filter_by(model_name="will-be-removed")).scalar_one_or_none()
         assert mc is not None
         assert mc.active is False
@@ -105,25 +102,12 @@ def test_sync_models_with_endpoints(app):
                 }
             ]
         }
-        sync_models_from_yaml(yaml_data)
+        sync_models_from_yaml(yaml_data, "reload")
         mc = db.session.execute(select(ModelConfig).filter_by(model_name="ep-model")).scalar_one_or_none()
         assert mc is not None
         eps = list(mc.endpoints)
         assert len(eps) == 1
         assert eps[0].url == "http://ep1/v1"
-
-
-def test_no_runtime_group_rules_import():
-    """Rules an admin deletes must stay deleted: config.yaml group_rules is not
-    read at all (Lumen 2.0 removed the section — rules are database rows managed
-    on each group's Rules tab). If this fails, someone reintroduced a
-    startup/reload import — which resurrected deleted rules and re-enabled
-    auto_join every restart."""
-    assert not hasattr(sys.modules["lumen.commands"], "import_group_rules_from_yaml")
-    root = Path(commands_file).resolve().parent
-    for rel in ("__init__.py", "services/config_watcher.py", "commands.py"):
-        source = (root / rel).read_text()
-        assert "import_group_rules_from_yaml" not in source, rel
 
 
 # ---------------------------------------------------------------------------
@@ -239,11 +223,11 @@ def test_sync_models_resets_output_cost_when_model_becomes_embedding(app):
     with app.app_context():
         yaml_data = {"models": [{"name": "switch-model", "input_cost_per_million": 1.0,
                                  "output_cost_per_million": 2.0, "output_modalities": ["text"]}]}
-        sync_models_from_yaml(yaml_data)
+        sync_models_from_yaml(yaml_data, "reload")
         mc = db.session.execute(select(ModelConfig).filter_by(model_name="switch-model")).scalar_one()
         assert float(mc.output_cost_per_million) == 2.0
         yaml_data["models"][0]["output_modalities"] = ["embedding"]
-        sync_models_from_yaml(yaml_data)
+        sync_models_from_yaml(yaml_data, "reload")
         db.session.expire_all()
         mc = db.session.execute(select(ModelConfig).filter_by(model_name="switch-model")).scalar_one()
         assert float(mc.output_cost_per_million) == 0

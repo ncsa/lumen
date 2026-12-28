@@ -465,17 +465,16 @@ def test_chat_completions_ack_with_consent_passes_access(
     """needs_ack + consent clears the access gate (fails later at endpoint, not at 403)."""
     token, _ = api_key
     with app.app_context():
-        from datetime import datetime, timezone
-
         from lumen.extensions import db
         from lumen.models.entity_model_consent import EntityModelConsent
         from lumen.models.model_config import ModelConfig
+        from lumen.timeutils import utcnow
         _grant_unlimited_pool(app, test_user["id"])
         db.session.get(ModelConfig, test_model["id"]).needs_ack = True
         db.session.add(EntityModelConsent(
             entity_id=test_user["id"],
             model_config_id=test_model["id"],
-            consented_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            consented_at=utcnow(),
         ))
         db.session.commit()
 
@@ -485,7 +484,7 @@ def test_chat_completions_ack_with_consent_passes_access(
         json={"model": test_model["model_name"],
               "messages": [{"role": "user", "content": "hi"}]},
     )
-    assert resp.status_code != HTTPStatus.FORBIDDEN
+    assert resp.status_code == HTTPStatus.SERVICE_UNAVAILABLE
 
 
 def test_chat_completions_missing_messages_400(client, api_key):
@@ -3191,11 +3190,13 @@ def test_expired_model_get_404(
 def test_list_models_is_not_rate_limited(app, client, test_user, test_model, api_key, fresh_rate_limit):
     """/v1/models is a read-only lookup that clients call before every
     completion; it must not consume the per-key completion budget."""
+    with app.app_context():
+        _grant_unlimited_pool(app, test_user["id"])
     token, _ = api_key
     headers = {"Authorization": f"Bearer {token}"}
     for _ in range(40):
         assert client.get("/v1/models", headers=headers).status_code == HTTPStatus.OK
-        assert client.get(f"/v1/models/{test_model['model_name']}", headers=headers).status_code != HTTPStatus.TOO_MANY_REQUESTS
+        assert client.get(f"/v1/models/{test_model['model_name']}", headers=headers).status_code == HTTPStatus.OK
 
 
 # ---------------------------------------------------------------------------

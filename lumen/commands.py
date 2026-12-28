@@ -22,17 +22,38 @@ from flask.cli import with_appcontext
 from flask_migrate import upgrade as migrate_upgrade
 from sqlalchemy import create_engine, delete, func, select, text, update
 from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.orm import selectinload
 from sqlalchemy.pool import NullPool
 
 from lumen.models.api_key import APIKey
 from lumen.models.entity import Entity
 from lumen.models.entity_stat import EntityStat
+from lumen.models.group import Group
+from lumen.models.group_member import GroupMember
 from lumen.models.model_alias import ModelAlias
 from lumen.models.model_config import ModelConfig, bills_input_only
 from lumen.models.model_endpoint import ModelEndpoint
 from lumen.models.model_stat import ModelStat
 from lumen.models.request_log import RequestLog
-from lumen.services.erasure import _erase_dependents, _ghost_keys, get_or_create_ghost, groups_losing_owner, merge_stats_into
+from lumen.services.audit import (
+    ERASED_USER_TOKEN,
+    SYSTEM,
+    _list_key,
+    audit_action,
+    record_audit,
+    record_changes,
+    text_change,
+)
+from lumen.services.erasure import (
+    _erase_dependents,
+    _ghost_keys,
+    audit_leftovers,
+    erase_audit_trail,
+    get_or_create_ghost,
+    groups_losing_owner,
+    merge_stats_into,
+    own_key_refs,
+)
 from lumen.services.llm import _bump
 from lumen.services.stats_cutover import lock_fold_state
 from lumen.services.stats_fold import TOTALS, fold_increments, window_sums
@@ -239,8 +260,10 @@ def _apply_model_access(config, model_def):
 
 
 def _reconcile_endpoints(config, model_def):
+    """Make config's active endpoints those of model_def; returns them in model_def's order."""
     # Keep every row, including duplicate URLs. Prefer a currently active row
     # before reusing a retired one, preserving IDs and historical references.
+    in_order = []
     existing_by_url = {}
     for ep in sorted(config.endpoints, key=lambda ep: (not ep.active, ep.id)):
         existing_by_url.setdefault(ep.url, []).append(ep)
@@ -248,14 +271,16 @@ def _reconcile_endpoints(config, model_def):
     for ep_def in model_def.get("endpoints", []):
         candidates = existing_by_url.get(ep_def["url"], [])
         if not candidates:
-            db.session.add(ModelEndpoint(
+            new_ep = ModelEndpoint(
                 model_config_id=config.id,
                 url=ep_def["url"],
                 api_key=ep_def["api_key"],
                 model_name=ep_def.get("model") or None,
                 active=True,
                 healthy=False,
-            ))
+            )
+            db.session.add(new_ep)
+            in_order.append(new_ep)
         else:
             existing_ep = candidates.pop(0)
             if not existing_ep.active:
@@ -263,11 +288,13 @@ def _reconcile_endpoints(config, model_def):
             existing_ep.active = True
             existing_ep.api_key = ep_def["api_key"]
             existing_ep.model_name = ep_def.get("model") or None
+            in_order.append(existing_ep)
 
     for remaining in existing_by_url.values():
         for ep in remaining:
             ep.active = False
             ep.healthy = False  # retired rows are never probed again; drop stale health
+    return in_order
 
 
 def _deactivate_removed_models(yaml_model_names):
@@ -378,9 +405,129 @@ def _reconcile_aliases(config, model_def):
             row.model_config_id = config.id
 
 
-def sync_models_from_yaml(yaml_data):
-    """Upsert ModelConfig and ModelEndpoint rows from yaml_data. Must run inside an app context."""
+#: What started a model sync; the note of its audit rows.
+SYNC_SOURCES = ("startup", "reload", "init-db")
+
+#: PostgreSQL advisory lock key held by a model sync until its transaction ends, so
+#: replicas starting or reloading at once sync one after another, and each later one
+#: finds the models already changed and records nothing. Any fixed bigint no other
+#: code in the database uses (see STATS_WALK_LOCK_KEY).
+MODEL_SYNC_LOCK_KEY = 7_172_093_405_174
+
+# The model_configs columns a sync sets, named as in config.yaml, and the free-text
+# ones among them, which are audited only as (set) / (changed) / (cleared) (see text_change).
+_SYNCED_FIELDS = (
+    "input_cost_per_million", "cached_input_cost_per_million", "cache_write_cost_per_million",
+    "output_cost_per_million", "audio_cost_per_hour", "needs_ack", "early_access", "disabled",
+    "end_date", "url", "supports_function_calling", "input_modalities", "output_modalities",
+    "context_window", "max_output_tokens", "supports_reasoning", "knowledge_cutoff",
+)
+_SYNCED_TEXT = ("description", "notice", "ack_message")
+
+
+def _plain(value):
+    """A Numeric column's Decimal as plain text without trailing zeros ("2", not "2.000000")."""
+    return format(value.normalize(), "f") if isinstance(value, Decimal) else value
+
+
+def _model_snapshot(config, order=None):
+    """What a sync can change on a model, as loaded from the database, for _model_changes.
+
+    Its active endpoints are ``[(url, api_key, model)]`` in the order of ``order``
+    (endpoint ids in config.yaml order, as the sync wrote them), or else of their ids,
+    the order the earlier syncs added them in.
+    """
+    rank = {ep_id: n for n, ep_id in enumerate(order or [])}
+    active = sorted((ep for ep in config.endpoints if ep.active), key=lambda ep: (rank.get(ep.id, len(rank)), ep.id))
+    endpoints = [(ep.url, ep.api_key, ep.model_name) for ep in active]
+    return {
+        "fields": {f: _plain(getattr(config, f)) for f in _SYNCED_FIELDS},
+        "text": {f: getattr(config, f) for f in _SYNCED_TEXT},
+        "endpoints": endpoints,
+        "aliases": {a.alias for a in config.aliases},
+    }
+
+
+def _model_snapshots(orders=None):
+    """``{model_name: (ModelConfig, _model_snapshot)}`` for every model in the database.
+
+    ``orders`` maps a model name to its endpoint ids in config.yaml order.
+    """
+    orders = orders or {}
+    configs = db.session.execute(
+        select(ModelConfig).options(selectinload(ModelConfig.endpoints), selectinload(ModelConfig.aliases))
+    ).scalars().all()
+    return {config.model_name: (config, _model_snapshot(config, orders.get(config.model_name))) for config in configs}
+
+
+def _numbered(endpoints):
+    """``{(url, n): (position, api_key, model)}`` for a snapshot's endpoints, the nth on each URL.
+
+    The position is named as config_changes names list items (see audit._list_key):
+    the URL as scheme, host, port and path, or the position itself when any URL does
+    not parse cleanly, holds an email address or is shared. User info, query and
+    fragment can carry a credential, and a ``?`` or ``#`` in a key would cut it short.
+    """
+    names = _list_key([{"url": url} for url, _, _ in endpoints])
+    seen, numbered = {}, {}
+    for name, (url, api_key, model) in zip(names, endpoints):
+        n = seen[url] = seen.get(url, -1) + 1
+        numbered[url, n] = (name, api_key, model)
+    return numbered
+
+
+def _model_changes(before, after):
+    """``[(key, (old, new))]`` for one model's sync, for record_changes.
+
+    Fields are keyed by their config.yaml name, free text is masked (see text_change),
+    an endpoint added or removed is an ``endpoints[<name>].url`` change to or from its
+    URL, a changed endpoint key or upstream model is ``endpoints[<name>].api_key``
+    (secret, so only "(changed)") or ``endpoints[<name>].model`` (see _numbered), and
+    an alias moved in or out is an ``alias`` change. The nth endpoint on a URL is
+    paired with the nth one before, as the sync reuses them. A kept or added endpoint
+    is named by its place in config.yaml, a removed one by its place before. Unchanged
+    pairs are left for record_changes to drop.
+    """
+    changes = [(f, (before["fields"][f], after["fields"][f])) for f in _SYNCED_FIELDS]
+    changes += [(f, text_change(before["text"][f], after["text"][f])) for f in _SYNCED_TEXT]
+    old_eps, new_eps = _numbered(before["endpoints"]), _numbered(after["endpoints"])
+    endpoint_fields = []
+    for (url, n), (name, new_key, new_model) in new_eps.items():
+        if (url, n) not in old_eps:
+            changes.append((f"endpoints[{name}].url", (None, url)))
+            continue
+        _, old_key, old_model = old_eps[url, n]
+        endpoint_fields += [(f"endpoints[{name}].api_key", (old_key, new_key)),
+                            (f"endpoints[{name}].model", (old_model, new_model))]
+    changes += [(f"endpoints[{name}].url", (url, None))
+                for (url, n), (name, _, _) in old_eps.items() if (url, n) not in new_eps]
+    changes += endpoint_fields
+    old_aliases, new_aliases = before["aliases"], after["aliases"]
+    changes += [("alias", (None, a)) for a in sorted(new_aliases - old_aliases)]
+    changes += [("alias", (a, None)) for a in sorted(old_aliases - new_aliases)]
+    return changes
+
+
+def apply_models_from_yaml(yaml_data, parent):
+    """Upsert ModelConfig and ModelEndpoint rows from yaml_data and audit them under ``parent``.
+
+    ``parent`` is an audit_action collector. On PostgreSQL the sync holds
+    MODEL_SYNC_LOCK_KEY until the caller's transaction ends. Every changed
+    model field, endpoint and alias becomes one ``model`` child of it; a model the
+    sync creates is a single ``created`` child, since its fields are in config.yaml.
+    Only flushes, never commits: the caller commits once, after its audit_action
+    block. Must run inside an app context.
+    """
     validate_model_aliases(yaml_data)
+    if db.engine.dialect.name == "postgresql":
+        db.session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": MODEL_SYNC_LOCK_KEY})
+    # Every model as it was before anything changed: reconciling one model can take an
+    # alias from another, so a snapshot taken when a model's turn comes could miss it.
+    before = _model_snapshots()
+    # Drop the loaded endpoints and aliases: reconciliation must read them as they are
+    # when each model's turn comes, after an earlier model may have moved an alias.
+    db.session.expire_all()
+    in_order = {}
     for model_def in yaml_data.get("models", []):
         config = db.session.execute(select(ModelConfig).filter_by(model_name=model_def["name"])).scalar_one_or_none()
         if not config:
@@ -388,10 +535,37 @@ def sync_models_from_yaml(yaml_data):
             db.session.add(config)
         _apply_model_fields(config, model_def)
         db.session.flush()  # ensure config.id exists before reconciling endpoints
-        _reconcile_endpoints(config, model_def)
+        in_order[config.model_name] = _reconcile_endpoints(config, model_def)
         _reconcile_aliases(config, model_def)
 
-    _deactivate_removed_models({m["name"] for m in yaml_data.get("models", [])})
+    yaml_names = list(dict.fromkeys(m["name"] for m in yaml_data.get("models", [])))
+    _deactivate_removed_models(set(yaml_names))
+    # Reload what was written, so values compare in their stored form (a YAML float
+    # against a Numeric column) and new endpoints and moved aliases show up.
+    db.session.flush()
+    orders = {name: [ep.id for ep in eps] for name, eps in in_order.items()}
+    db.session.expire_all()
+    after = _model_snapshots(orders)
+    for name in yaml_names + sorted(n for n in after if n not in yaml_names):
+        config, snapshot = after[name]
+        if name not in before:
+            record_audit(config, "created", part_of=parent)
+        else:
+            record_changes(config, _model_changes(before[name][1], snapshot), parent=parent)
+
+
+def sync_models_from_yaml(yaml_data, source):
+    """Upsert ModelConfig and ModelEndpoint rows from yaml_data and commit. Must run inside an app context.
+
+    ``source`` is what started the sync, one of SYNC_SOURCES, and becomes the note
+    of its audit rows: a ``config.yaml sync`` parent with one ``model`` child per
+    change (see apply_models_from_yaml), a single plain row for one change, nothing
+    for none. Commits once, after the audit action.
+    """
+    if source not in SYNC_SOURCES:
+        raise ValueError(f"unknown sync source {source!r}")
+    with audit_action("config", "config.yaml sync", note=source, actor=SYSTEM) as parent:
+        apply_models_from_yaml(yaml_data, parent)
     db.session.commit()
 
 
@@ -400,13 +574,14 @@ def sync_models_from_yaml(yaml_data):
 def init_db_cmd():
     """Sync ModelConfig and ModelEndpoint from config.yaml."""
     yaml_data = current_app.config["YAML_DATA"]
-    sync_models_from_yaml(yaml_data)
+    sync_models_from_yaml(yaml_data, "init-db")
     click.echo("Database synced from config.yaml.")
 
 
 #: PostgreSQL advisory lock key shared by reassign-model, erase-entity and
 #: check-stats, so none of them runs while another one does. Any fixed bigint no
-#: other code in the database uses (token_refill uses 7_172_093_405_172).
+#: other code in the database uses (token_refill uses 7_172_093_405_172, the model
+#: sync MODEL_SYNC_LOCK_KEY and the key clamp 7_172_093_405_175).
 STATS_WALK_LOCK_KEY = 7_172_093_405_173
 
 #: What reassign-model and erase-entity print when the lock is taken.
@@ -513,72 +688,88 @@ def _reassign_model(from_name, to_name):
     click.echo(f"Reassigning from '{from_name}' to '{to_name}'")
 
     postgres = db.engine.dialect.name == "postgresql"
-    if postgres:
-        with db.engine.connect() as conn:
-            retention = _retention_job(conn)
-            if retention is not None:
-                click.echo(f"Error: request_logs has a retention policy (job {retention[0]}, "
-                           f"config {retention[1]}).\n"
-                           f"  Refreshing the aggregates over windows whose raw chunks were\n"
-                           f"  dropped would erase their history. Run 'flask check-aggregate'.")
-                raise SystemExit(1)
-            # request_counts_hourly_total has neither model_config_id nor entity_id, so
-            # neither this walk nor erase-entity's returns it. That is correct: moving
-            # rows to another model or entity leaves every hour's totals unchanged.
-            boundaries = {name: _retention_boundary(conn, name)
-                          for name in _aggregates_with_column(conn, "model_config_id")}
-            # Read before anything moves: afterwards FROM has no raw rows left to date it.
-            start = _reassign_start(conn, "model_config_id", from_id, boundaries)
-        log_count = _move_request_logs("model_config_id", from_id, to_id)
+    moved_logs = 0
+    conv_count = 0
 
-    result = db.session.execute(update(Conversation).where(Conversation.model == from_name).values(model=to_name))
-    conv_count = result.rowcount
-    click.echo(f"  conversations updated: {conv_count}")
-    db.session.commit()
+    def _note_moved(count):
+        nonlocal moved_logs
+        moved_logs += count
 
-    # The fold state is held only around the model_stats merge, from here to the
-    # commit: a fold pass in between could add FROM's request_logs to a FROM row
-    # this has already merged away. The chunk walk above runs without it (it can
-    # take hours); a pass during the walk folds each row under whichever model it
-    # has at that moment, and FROM's rows are merged below. FROM's remaining
-    # request_logs move under the lock too, so no pass folds them into FROM after
-    # the merge: all of them on SQLite, which has no chunk walk, and on
-    # PostgreSQL the few logged while the walk ran. Taken first in the
-    # transaction (see lock_fold_state).
-    lock_fold_state()
-    if postgres:
-        db.session.execute(text("SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 0"))
-    moved = db.session.execute(
-        update(RequestLog).where(RequestLog.model_config_id == from_id).values(model_config_id=to_id)
-    ).rowcount
-    log_count = log_count + moved if postgres else moved
+    try:
+        if postgres:
+            with db.engine.connect() as conn:
+                retention = _retention_job(conn)
+                if retention is not None:
+                    click.echo(f"Error: request_logs has a retention policy (job {retention[0]}, "
+                               f"config {retention[1]}).\n"
+                               f"  Refreshing the aggregates over windows whose raw chunks were\n"
+                               f"  dropped would erase their history. Run 'flask check-aggregate'.")
+                    raise SystemExit(1)
+                # request_counts_hourly_total has neither model_config_id nor entity_id, so
+                # neither this walk nor erase-entity's returns it. That is correct: moving
+                # rows to another model or entity leaves every hour's totals unchanged.
+                boundaries = {name: _retention_boundary(conn, name)
+                              for name in _aggregates_with_column(conn, "model_config_id")}
+                # Read before anything moves: afterwards FROM has no raw rows left to date it.
+                start = _reassign_start(conn, "model_config_id", from_id, boundaries)
+            log_count = _move_request_logs("model_config_id", from_id, to_id, on_moved=_note_moved)
 
-    # For model_stats, merge rows that might collide on the unique constraint
-    existing_dst_stats = {
-        (s.entity_id, s.source): s
-        for s in db.session.execute(select(ModelStat).filter_by(model_config_id=to_id)).scalars().all()
-    }
-    src_stats = db.session.execute(select(ModelStat).filter_by(model_config_id=from_id)).scalars().all()
-    stats_merged = 0
-    stats_moved = 0
-    for stat in src_stats:
-        key = (stat.entity_id, stat.source)
-        if key in existing_dst_stats:
-            dst_stat = existing_dst_stats[key]
-            for name in TOTALS:
-                for column in (name, f"folded_{name}"):
-                    setattr(dst_stat, column, getattr(dst_stat, column) + getattr(stat, column))
-            if stat.last_used_at and (not dst_stat.last_used_at or stat.last_used_at > dst_stat.last_used_at):
-                dst_stat.last_used_at = stat.last_used_at
-            db.session.delete(stat)
-            stats_merged += 1
-        else:
-            stat.model_config_id = to_id
-            stats_moved += 1
-    click.echo(f"  model_stats moved: {stats_moved}, merged: {stats_merged}")
-    click.echo(f"  request_logs updated: {log_count}")
+        result = db.session.execute(update(Conversation).where(Conversation.model == from_name).values(model=to_name))
+        conv_count = result.rowcount
+        click.echo(f"  conversations updated: {conv_count}")
+        db.session.commit()
 
-    db.session.commit()
+        # The fold state is held only around the model_stats merge, from here to the
+        # commit: a fold pass in between could add FROM's request_logs to a FROM row
+        # this has already merged away. The chunk walk above runs without it (it can
+        # take hours); a pass during the walk folds each row under whichever model it
+        # has at that moment, and FROM's rows are merged below. FROM's remaining
+        # request_logs move under the lock too, so no pass folds them into FROM after
+        # the merge: all of them on SQLite, which has no chunk walk, and on
+        # PostgreSQL the few logged while the walk ran. Taken first in the
+        # transaction (see lock_fold_state).
+        lock_fold_state()
+        if postgres:
+            db.session.execute(text("SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 0"))
+        moved = db.session.execute(
+            update(RequestLog).where(RequestLog.model_config_id == from_id).values(model_config_id=to_id)
+        ).rowcount
+        log_count = log_count + moved if postgres else moved
+
+        # For model_stats, merge rows that might collide on the unique constraint
+        existing_dst_stats = {
+            (s.entity_id, s.source): s
+            for s in db.session.execute(select(ModelStat).filter_by(model_config_id=to_id)).scalars().all()
+        }
+        src_stats = db.session.execute(select(ModelStat).filter_by(model_config_id=from_id)).scalars().all()
+        stats_merged = 0
+        stats_moved = 0
+        for stat in src_stats:
+            key = (stat.entity_id, stat.source)
+            if key in existing_dst_stats:
+                dst_stat = existing_dst_stats[key]
+                for name in TOTALS:
+                    for column in (name, f"folded_{name}"):
+                        setattr(dst_stat, column, getattr(dst_stat, column) + getattr(stat, column))
+                if stat.last_used_at and (not dst_stat.last_used_at or stat.last_used_at > dst_stat.last_used_at):
+                    dst_stat.last_used_at = stat.last_used_at
+                db.session.delete(stat)
+                stats_merged += 1
+            else:
+                stat.model_config_id = to_id
+                stats_moved += 1
+        click.echo(f"  model_stats moved: {stats_moved}, merged: {stats_merged}")
+        click.echo(f"  request_logs updated: {log_count}")
+        if conv_count or log_count or stats_moved or stats_merged:
+            record_audit(("model", from_name), "reassigned to", new=to_name, actor=SYSTEM)
+
+        db.session.commit()
+    except BaseException:
+        if moved_logs or conv_count:
+            db.session.rollback()
+            record_audit(("model", from_name), "reassigned to", new=to_name, note="partial", actor=SYSTEM)
+            db.session.commit()
+        raise
 
     if postgres:
         if start is None:
@@ -594,12 +785,13 @@ def _check_column(column):
         raise ValueError(f"request_logs rows cannot be moved along column {column!r}")
 
 
-def _move_request_logs(column, from_id, to_id):
+def _move_request_logs(column, from_id, to_id, on_moved=None):
     """Move request_logs rows with ``column = FROM`` to TO one chunk per transaction, oldest first.
 
     Also recompresses every chunk that is flagged compressed but has rows in its
     uncompressed heap, whether this run moved rows in it or not, so a re-run repairs
-    a chunk left half-done by an interrupted run. Returns the number of rows moved.
+    a chunk left half-done by an interrupted run. Calls ``on_moved(moved)`` after each
+    chunk that moves rows. Returns the number of rows moved.
     """
     _check_column(column)
     done = []
@@ -621,6 +813,8 @@ def _move_request_logs(column, from_id, to_id):
                 raise SystemExit(1)
             if moved:
                 moved_total += moved
+                if on_moved is not None:
+                    on_moved(moved)
                 click.echo(f"  {chunk}: {moved} request_logs rows moved")
             if compressed:
                 try:
@@ -862,6 +1056,8 @@ def _check_stats(fix):
         db.session.rollback()
         click.echo("model_stats and entity_stats match request_logs.")
     elif fix:
+        record_audit(("system", "stats"), "check-stats --fix", None,
+                     f"{len(drift)} row{'' if len(drift) == 1 else 's'} repaired", actor=SYSTEM)
         db.session.commit()
         click.echo(f"Fixed {len(drift)} row(s).")
     else:
@@ -999,7 +1195,11 @@ def _erase_entity(entity_uuid, yes):
 
     # No new request is logged against the user from here on, and existing sessions
     # and keys stop working (login_required and api_key_required reject inactive users).
-    user.active = False
+    # Record the deactivation in this same commit so an interrupted erasure still
+    # explains why the user is inactive; a completed erasure deletes it with the user's trail.
+    if user.active:
+        user.active = False
+        record_audit(user, "active", True, False, note="user erased", actor=SYSTEM)
     db.session.commit()
     ghost_id = get_or_create_ghost().id
     # End the read transaction before the chunk walk, as reassign-model does.
@@ -1034,15 +1234,37 @@ def _erase_entity(entity_uuid, yes):
     models = db.session.execute(
         select(ModelConfig).where(ModelConfig.owner_entity_id == entity_id).order_by(ModelConfig.model_name)
     ).scalars().all()
+    owned_groups = db.session.execute(
+        select(Group).join(GroupMember, GroupMember.group_id == Group.id)
+        .where(GroupMember.entity_id == entity_id, GroupMember.is_owner.is_(True))
+        .order_by(Group.name)
+    ).scalars().all()
     in_yaml = {m.get("name") for m in current_app.config.get("YAML_DATA", {}).get("models", [])}
+    model_was_disabled = {}
     for model in models:
         # Re-own rather than leave to ON DELETE SET NULL, which would make a private model public.
+        model_was_disabled[model.id] = bool(model.disabled)
         model.disabled = True
         model.owner_entity_id = ghost_id
         click.echo(f"  model disabled and moved to the ghost: {model.model_name}")
         if model.model_name in in_yaml:
             click.echo(f"  Warning: '{model.model_name}' is still in config.yaml; the next sync re-enables it.\n"
                        f"    Only its owner, the inactive ghost, can use it. Remove it from config.yaml.")
+
+    key_refs = own_key_refs(entity_id)
+    deleted, moved, scrubbed = erase_audit_trail(user, ghost_id, key_refs)
+    click.echo(f"  audit_logs deleted: {deleted}, moved to the ghost: {moved}, scrubbed: {scrubbed}")
+
+    # Record ownership changes on surviving models and groups using the anonymous
+    # erased-user token so no trace of the user's UUID is written.
+    ghost = db.session.get(Entity, ghost_id)
+    for model in models:
+        with audit_action(model, "updated", note="user erased", actor=SYSTEM) as action:
+            record_audit(model, "owner", ERASED_USER_TOKEN, ghost, part_of=action)
+            if not model_was_disabled[model.id]:
+                record_audit(model, "disabled", False, True, part_of=action)
+    for group in owned_groups:
+        record_audit(group, "owner", ERASED_USER_TOKEN, None, note="user erased", actor=SYSTEM)
 
     click.echo(f"  api_keys revoked, anonymised and moved to the ghost: {_ghost_keys(entity_id, ghost_id)}")
 
@@ -1052,18 +1274,18 @@ def _erase_entity(entity_uuid, yes):
     for name in orphaned:
         click.echo(f"  group left without an owner: {name}")
 
+    # An audit row's target_ref and value columns are not foreign keys, so they are checked on both dialects.
+    left = {"audit_logs": audit_leftovers(entity_id, user.uuid, key_refs)}
     if not postgres:
         # SQLite enforces no foreign keys here: a leftover row would point at a deleted id.
-        left = {
-            "request_logs": db.session.scalar(select(func.count()).select_from(RequestLog)
-                                              .where(RequestLog.entity_id == entity_id)),
-            "api_keys": db.session.scalar(select(func.count()).select_from(APIKey)
-                                          .where(APIKey.entity_id == entity_id)),
-        }
-        if any(left.values()):
-            db.session.rollback()
-            click.echo(f"Error: rows still reference user {entity_uuid}: {left}. Nothing was deleted.")
-            raise SystemExit(1)
+        left["request_logs"] = db.session.scalar(select(func.count()).select_from(RequestLog)
+                                                 .where(RequestLog.entity_id == entity_id))
+        left["api_keys"] = db.session.scalar(select(func.count()).select_from(APIKey)
+                                             .where(APIKey.entity_id == entity_id))
+    if any(left.values()):
+        db.session.rollback()
+        click.echo(f"Error: rows still reference user {entity_uuid}: {left}. Nothing was deleted.")
+        raise SystemExit(1)
 
     try:
         db.session.execute(delete(Entity).where(Entity.id == entity_id))
@@ -1421,6 +1643,17 @@ def _missing_months(conn, name, now):
     return missing
 
 
+def _format_month_range(months):
+    """Short summary of refreshed YYYY-MM strings for audit_logs."""
+    return months[0] if len(months) == 1 else f"{months[0]} .. {months[-1]} ({len(months)} months)"
+
+
+def _current_revisions():
+    """Current Alembic head revision(s) in the database, sorted; empty before the first migration."""
+    with db.engine.connect() as conn:
+        return tuple(sorted(MigrationContext.configure(conn).get_current_heads()))
+
+
 @click.command("backfill-aggregate")
 @click.option("--name", default=ENTITY_AGGREGATE, show_default=True,
               help="Continuous aggregate to materialise. Refresh bottom-up: an aggregate "
@@ -1509,6 +1742,11 @@ def backfill_aggregate_cmd(name, from_month, force):
         try:
             refreshed = _refresh_months(conn, name, start, now)
         except _RefreshFailed as failed:
+            if failed.refreshed:
+                record_audit(("system", name), "backfill-aggregate", None,
+                             _format_month_range(failed.refreshed),
+                             note="force, partial" if force else "partial", actor=SYSTEM)
+                db.session.commit()
             click.echo(f"Error: refreshing {failed.month:%Y-%m} failed: {failed.error.orig}")
             if failed.refreshed:
                 click.echo(f"  Refreshed OK: {failed.refreshed[0]} .. {failed.refreshed[-1]} "
@@ -1520,6 +1758,9 @@ def backfill_aggregate_cmd(name, from_month, force):
             raise SystemExit(1)
 
     if refreshed:
+        record_audit(("system", name), "backfill-aggregate", None,
+                     _format_month_range(refreshed), note="force" if force else None, actor=SYSTEM)
+        db.session.commit()
         click.echo(f"Backfill complete: {len(refreshed)} months refreshed "
                    f"({refreshed[0]} .. {refreshed[-1]}).")
     else:
@@ -1821,7 +2062,7 @@ REQUEST_LOGS_RETENTION_ERROR = (
 )
 
 
-def _backfill_missing_months():
+def _backfill_missing_months(refreshed=None):
     """Refresh every month of the usage aggregates that ``_missing_months`` reports.
 
     Covers ``USAGE_AGGREGATES`` in refresh order, so the entity aggregate is filled
@@ -1829,7 +2070,8 @@ def _backfill_missing_months():
     from the database is skipped. Oldest month first, each over its whole month up to
     now. Safe to re-run: it probes again and resumes at the first month still missing,
     and re-refreshing a month recomputes it from its source. Exits 1 when a month still
-    fails after the lock retries.
+    fails after the lock retries. When ``refreshed`` (a list) is given, appends
+    ``(name, months, partial)`` for each aggregate that had at least one month refreshed.
     """
     if db.engine.dialect.name != "postgresql":
         click.echo(f"Aggregate backfill: skipped, needs PostgreSQL/TimescaleDB "
@@ -1861,14 +2103,20 @@ def _backfill_missing_months():
             click.echo(f"Aggregate backfill: refreshing {len(missing)} missing or partly "
                        f"covered months of '{name}'.")
             bucket = _bucket_column(conn, name)
+            months = []
             for start, _, _ in missing:
                 try:
                     _refresh_month(conn, name, bucket, start, now)
                 except DBAPIError as exc:
+                    if months and refreshed is not None:
+                        refreshed.append((name, months, True))
                     click.echo(f"Error: refreshing {start:%Y-%m} of '{name}' failed: {exc.orig}")
                     click.echo("  Re-run 'flask upgrade' to resume at the first month still "
                                "missing.")
                     raise SystemExit(1)
+                months.append(f"{start:%Y-%m}")
+            if months and refreshed is not None:
+                refreshed.append((name, months, False))
 
 
 _EXTENSION_OWNER_SQL = text(
@@ -1932,9 +2180,27 @@ def upgrade_cmd():
     missing months. Stops at the first failure with exit 1; running it again
     resumes. This is the one-shot upgrade step that runs before the app starts.
     """
+    before = _current_revisions()
     click.echo("Applying migrations ...")
     migrate_upgrade()
+    after = _current_revisions()
     _warn_if_timescaledb_behind()
-    for step in POST_MIGRATION_STEPS:
-        step()
+    backfilled = []
+    try:
+        for step in POST_MIGRATION_STEPS:
+            if step is _backfill_missing_months:
+                step(backfilled)
+            else:
+                step()
+    finally:
+        if before != after or backfilled:
+            with audit_action(("system", "database"), "upgrade", note="upgrade", actor=SYSTEM) as action:
+                if before != after:
+                    record_audit(("system", "database"), "schema",
+                                 ", ".join(before) or None, ", ".join(after) or None, part_of=action)
+                for name, months, partial in backfilled:
+                    note = "upgrade, partial" if partial else "upgrade"
+                    record_audit(("system", name), "backfill-aggregate", None,
+                                 _format_month_range(months), note=note, part_of=action)
+            db.session.commit()
     click.echo("Upgrade complete.")

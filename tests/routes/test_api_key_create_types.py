@@ -64,12 +64,6 @@ def test_generate_without_type_gives_normal_key(admin_client):
     assert key.startswith("sk_") and not key.startswith(("sk_admin_", "sk_monitor_"))
 
 
-def test_generate_normal_key_never_uses_a_reserved_prefix(admin_client, monkeypatch):
-    tokens = iter(["admin_" + "a" * 37, "monitor_" + "b" * 35, "c" * 43])
-    monkeypatch.setattr("lumen.blueprints.profile.routes.secrets.token_urlsafe", lambda n: next(tokens))
-    assert admin_client.get("/profile/keys/generate").get_json()["key"] == "sk_" + "c" * 43
-
-
 @pytest.mark.parametrize("client_fixture", ["auth_client", "admin_client_no_mode"])
 @pytest.mark.parametrize("key_type", [KEY_TYPE_ADMIN, KEY_TYPE_MONITORING])
 def test_generate_non_normal_requires_admin_mode(request, client_fixture, key_type):

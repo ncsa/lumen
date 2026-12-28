@@ -1,4 +1,5 @@
 from http import HTTPStatus
+from urllib.parse import urlparse
 
 
 def test_admin_required_returns_403_for_non_admin(app, auth_client, test_user):
@@ -16,15 +17,12 @@ def test_admin_required_redirects_unauthenticated(client):
 def test_login_required_redirects_unauthenticated(client):
     resp = client.get("/chat", follow_redirects=False)
     assert resp.status_code == HTTPStatus.FOUND
-    assert "/" in resp.headers["Location"]
+    assert urlparse(resp.headers["Location"]).path == "/"
 
 
 def test_login_required_allows_authenticated(auth_client):
     resp = auth_client.get("/chat", follow_redirects=False)
-    # Should reach the chat page (200) or redirect within the app — not to landing
-    assert resp.status_code in (HTTPStatus.OK, HTTPStatus.FOUND)
-    if resp.status_code == HTTPStatus.FOUND:
-        assert "/chat" in resp.headers["Location"] or "chat" in resp.headers["Location"]
+    assert resp.status_code == HTTPStatus.OK
 
 
 def test_inactive_user_redirected(app, client):
@@ -73,3 +71,37 @@ def test_admin_required_rejects_inactive_admin(app, admin_client, admin_user):
     with admin_client.session_transaction() as sess:
         assert "entity_uuid" not in sess
         assert "admin_mode" not in sess
+
+
+def test_admin_required_rejects_admin_mode_without_eligibility(auth_client):
+    """Admin mode alone does not grant admin access without config eligibility.
+
+    A user outside the YAML admins list whose session carries admin_mode is
+    still forbidden, for both HTML and JSON clients.
+    """
+    with auth_client.session_transaction() as sess:
+        sess["admin_mode"] = True
+
+    resp = auth_client.get("/admin/users")
+    assert resp.status_code == HTTPStatus.FORBIDDEN
+
+    resp = auth_client.get("/admin/users", headers={"Accept": "application/json"})
+    assert resp.status_code == HTTPStatus.FORBIDDEN
+    assert resp.get_json() == {"error": "Forbidden"}
+
+
+def test_admin_removed_from_admins_loses_access_next_request(app, admin_client, monkeypatch):
+    """Removing an admin from the config revokes access on the next request.
+
+    The admin_mode flag stays in the session, so access must hinge on the
+    config eligibility check, not on the session flag alone.
+    """
+    assert admin_client.get("/admin/users").status_code == HTTPStatus.OK
+
+    monkeypatch.setitem(app.config, "YAML_DATA", {**app.config["YAML_DATA"], "admins": []})
+
+    resp = admin_client.get("/admin/users")
+    assert resp.status_code == HTTPStatus.FORBIDDEN
+
+    with admin_client.session_transaction() as sess:
+        assert sess.get("admin_mode") is True

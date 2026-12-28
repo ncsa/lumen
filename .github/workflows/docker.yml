@@ -7,22 +7,49 @@ on:
     tags:
       - 'v*.*.*'
   pull_request:
+  # Run by hand to test a branch; never publishes.
+  workflow_dispatch:
+    inputs:
+      hardened:
+        description: Build on Docker Hardened Images (dhi.io) instead of python:3.14-slim
+        type: boolean
+        default: false
+
+# Base image pairs, passed to the Dockerfiles as BUILD_BASE/RUNTIME_BASE. A pair always
+# goes together: the venv links to the builder's interpreter path. "Check Dockerfile
+# Python" in test.yml keeps the Python version in step with the Dockerfiles.
+# The DHI pair is referenced by tag, not digest, so every build from main or a tag
+# picks up the base images Docker republishes with security fixes; the smoke test
+# and the no-shell check below gate each one before it is pushed.
+env:
+  SLIM_BUILD_BASE: python:3.14-slim
+  SLIM_RUNTIME_BASE: python:3.14-slim
+  DHI_BUILD_BASE: dhi.io/python:3.14-debian13-dev
+  DHI_RUNTIME_BASE: dhi.io/python:3.14-debian13
 
 jobs:
   docker:
     name: Docker (${{ matrix.project.name }})
     runs-on: ubuntu-latest
+    env:
+      # Pushes to main and tags (published images) and hardened manual runs build on
+      # Docker Hardened Images; pull requests and other manual runs on python:3.14-slim,
+      # so they need no dhi.io login.
+      HARDENED: ${{ github.event_name == 'push' || inputs.hardened == true }}
     strategy:
       fail-fast: false
       matrix:
         project:
+          # no_shell: the Dockerfile takes the base args, so a hardened build has no shell.
           - name: lumen
             context: .
             image: lumen
+            no_shell: true
           - name: monitor
             context: scripts/monitor
             image: lumen-monitor
             compose: scripts/monitor/compose.yaml
+            no_shell: true
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -31,10 +58,40 @@ jobs:
         if: matrix.project.compose
         run: docker compose -f ${{ matrix.project.compose }} config --quiet
 
+      - name: Select base images
+        id: base
+        run: |
+          # Every published image (main and release tags) is built on DHI.
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$HARDENED" != true ]; then
+            echo "::error::push builds publish images and must be hardened"
+            exit 1
+          fi
+          if [ "$HARDENED" = true ]; then
+            build_base=$DHI_BUILD_BASE
+            runtime_base=$DHI_RUNTIME_BASE
+          else
+            build_base=$SLIM_BUILD_BASE
+            runtime_base=$SLIM_RUNTIME_BASE
+          fi
+          echo "Hardened: $HARDENED; builder: $build_base; runtime: $runtime_base"
+          echo "build_base=$build_base" >> "$GITHUB_OUTPUT"
+          echo "runtime_base=$runtime_base" >> "$GITHUB_OUTPUT"
+          test -n "$build_base"
+          test -n "$runtime_base"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      # Pull requests only build the images; pushes to main and tags also publish them.
+      # Docker Hardened Images are pulled from dhi.io with the Docker Hub account.
+      - name: Log in to dhi.io
+        if: env.HARDENED == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: dhi.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # Only pushes to main and tags publish the images.
       - name: Log in to Docker Hub
         if: github.event_name == 'push'
         uses: docker/login-action@v4
@@ -63,14 +120,164 @@ jobs:
             type=semver,pattern={{major}}
             type=raw,value=latest
 
-      - name: Build and push
+      # Build once and load it for the smoke tests. Push publishes this same image ID;
+      # it never rebuilds, so a DHI tag republished mid-run cannot slip past the gates.
+      - name: Build
         uses: docker/build-push-action@v7
         with:
           context: ${{ matrix.project.context }}
           platforms: linux/amd64
-          push: ${{ github.event_name == 'push' }}
-          tags: ${{ steps.meta.outputs.tags }}
+          load: true
+          tags: smoke/${{ matrix.project.image }}:ci
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
+            BUILD_BASE=${{ steps.base.outputs.build_base }}
+            RUNTIME_BASE=${{ steps.base.outputs.runtime_base }}
             APP_VERSION=${{ github.ref_name }}
             GIT_COMMIT=${{ github.sha }}
+
+      # upgrade, then serve against a throwaway TimescaleDB, as the Compose example does.
+      - name: Smoke test (lumen)
+        if: matrix.project.name == 'lumen'
+        run: |
+          set -euo pipefail
+          image=smoke/lumen:ci
+          config=$RUNNER_TEMP/lumen-smoke
+          mkdir -p "$config"
+          cat > "$config/config.yaml" <<'EOF'
+          version: 3
+          oauth2:
+            client_id: smoke
+            client_secret: smoke
+            server_metadata_url: http://127.0.0.1:9/.well-known/openid-configuration
+          models:
+            - name: smoke
+              input_cost_per_million: 0
+              output_cost_per_million: 0
+              endpoints:
+                - url: http://127.0.0.1:9/v1
+                  api_key: smoke
+          EOF
+          run_args=(
+            --network lumen-smoke
+            -v "$config:/app/instance:ro"
+            -e CONFIG_YAML=/app/instance/config.yaml
+            -e DATABASE_URL=postgresql://lumen:lumen@lumen-smoke-db/lumen
+            -e LUMEN_SECRET_KEY="$(openssl rand -hex 32)"
+            -e LUMEN_ENCRYPTION_KEY="$(openssl rand -hex 32)"
+          )
+
+          docker network create lumen-smoke
+          docker run -d --name lumen-smoke-db --network lumen-smoke \
+            -e POSTGRES_USER=lumen -e POSTGRES_PASSWORD=lumen -e POSTGRES_DB=lumen \
+            timescale/timescaledb:2.31.0-pg17
+          # TCP only answers once the init scripts are done and the final server is up.
+          for _ in $(seq 60); do
+            docker exec lumen-smoke-db pg_isready -h 127.0.0.1 -U lumen && break
+            sleep 2
+          done
+          docker exec lumen-smoke-db pg_isready -h 127.0.0.1 -U lumen
+
+          docker run --rm "${run_args[@]}" "$image" upgrade
+
+          docker run -d --name lumen-smoke "${run_args[@]}" -p 127.0.0.1:5001:5001 "$image"
+          for _ in $(seq 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:5001/healthz && break
+            sleep 2
+          done
+          curl -fsS -o /dev/null http://127.0.0.1:5001/healthz
+          echo "/healthz answers"
+
+          # docker top reads the host's process table, so it needs nothing in the image.
+          # It refuses ps options without a pid column, so pid comes first and is dropped.
+          ids=$(docker top lumen-smoke -eo pid,uid,gid | tail -n +2 | awk '{print $2 ":" $3}' | sort -u)
+          echo "Serving processes run as: $ids"
+          test "$ids" = "65532:65532"
+
+          # Escape hatch for deployments that keep the old identity.
+          docker run --rm --user 1000:1000 "${run_args[@]}" "$image" upgrade
+
+      - name: Smoke test logs
+        if: failure() && matrix.project.name == 'lumen'
+        run: |
+          docker logs lumen-smoke || true
+          docker logs lumen-smoke-db || true
+
+      # The Compose example runs the loaded image (--no-build fails instead of building
+      # another one); migrate, then serve. Lumen's address refuses connections, so the
+      # probes fail and the dashboard still answers.
+      - name: Smoke test (monitor)
+        if: matrix.project.name == 'monitor'
+        env:
+          MONITOR_IMAGE: smoke/lumen-monitor:ci
+          MONITOR_LUMEN_API_KEY: smoke
+        run: |
+          set -euo pipefail
+          compose=${{ matrix.project.compose }}
+          config=$(dirname "$compose")/config.yaml
+          sed 's|^  url: https://lumen.example.edu$|  url: http://127.0.0.1:9|' \
+            "$(dirname "$compose")/config.yaml.example" > "$config"
+          grep -qx '  url: http://127.0.0.1:9' "$config"
+
+          docker compose -f "$compose" up -d --no-build
+          ctr=$(docker compose -f "$compose" ps -q monitor)
+          test -n "$ctr"
+          running=$(docker inspect --format '{{.Image}}' "$ctr")
+          loaded=$(docker image inspect --format '{{.Id}}' "$MONITOR_IMAGE")
+          echo "Running $running; loaded $MONITOR_IMAGE is $loaded"
+          test "$running" = "$loaded"
+
+          for _ in $(seq 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:5002/ && break
+            sleep 2
+          done
+          curl -fsS -o /dev/null http://127.0.0.1:5002/
+          echo "Port 5002 answers"
+
+          # As in the lumen smoke test: pid first, because docker top needs a pid column.
+          ids=$(docker top "$ctr" -eo pid,uid,gid | tail -n +2 | awk '{print $2 ":" $3}' | sort -u)
+          echo "Monitor processes run as: $ids"
+          test "$ids" = "65532:65532"
+
+      - name: Smoke test logs (monitor)
+        if: failure() && matrix.project.name == 'monitor'
+        env:
+          MONITOR_IMAGE: smoke/lumen-monitor:ci
+        run: docker compose -f ${{ matrix.project.compose }} logs || true
+
+      - name: Stop the monitor smoke test
+        if: always() && matrix.project.name == 'monitor'
+        env:
+          MONITOR_IMAGE: smoke/lumen-monitor:ci
+        run: docker compose -f ${{ matrix.project.compose }} down -v || true
+
+      # The hardened runtime image has no shell; slim has one. Only the runtime's
+      # "sh not found" (exit 127) passes: a shell, a missing image or a Docker error
+      # all fail, so a transient error can never let Push run unchecked.
+      - name: Check the image has no shell
+        if: env.HARDENED == 'true' && matrix.project.no_shell
+        run: |
+          image=smoke/${{ matrix.project.image }}:ci
+          status=0
+          out=$(docker run --rm --entrypoint sh "$image" -c true 2>&1) || status=$?
+          printf '%s\n' "$out"
+          if [ "$status" -eq 127 ] && grep -qF 'exec: "sh": executable file not found in $PATH' <<<"$out"; then
+            echo "$image has no shell"
+          else
+            echo "::error::expected $image to have no shell (exit 127, sh not found); docker run exited $status"
+            exit 1
+          fi
+
+      - name: Push
+        if: github.event_name == 'push'
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          id=$(docker image inspect --format '{{.Id}}' smoke/${{ matrix.project.image }}:ci)
+          echo "Publishing tested image $id"
+          while read -r tag; do
+            [ -n "$tag" ] || continue
+            docker tag "$id" "$tag"
+            docker push "$tag"
+          done <<<"$TAGS"

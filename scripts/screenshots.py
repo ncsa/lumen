@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """Regenerate the help-doc screenshots in docs/img/ from a running dev instance.
 
-Captures Chat, Models, Usage, Projects, Project detail, Profile, and Model detail with the
+Captures Chat, Models, Usage, Projects, Project detail, Profile, Model detail and the
+admin Audit log with the
 footer and skip-to-content link cropped out. The chat shot opens a seeded conversation so
 the copy buttons show; the model-detail shot is taken as a non-admin user so
 admin-only endpoint URLs are not exposed.
@@ -30,9 +31,12 @@ from lumen import create_app
 from lumen.blueprints.profile.routes import key_secret_fields
 from lumen.extensions import db
 from lumen.models.api_key import KEY_TYPE_MONITORING, KEY_TYPE_NORMAL, APIKey
+from lumen.models.audit_log import AuditLog
 from lumen.models.entity import Entity
 from lumen.models.entity_manager import EntityManager
+from lumen.models.group import Group
 from lumen.models.model_config import ModelConfig
+from lumen.services.audit import ERASED_USER_TOKEN, group_ref, project_ref, record_audit, user_ref
 from lumen.services.crypto import hash_api_key
 from lumen.timeutils import utcnow
 
@@ -175,6 +179,48 @@ def ensure_demo_data(app):
         return model, cookie, owned_name
 
 
+def ensure_audit_demo(app):
+    """Seed a few audit log actions, once, so audit-log.png shows each kind of actor, target and action."""
+    with app.app_context():
+        if db.session.execute(select(AuditLog).where(AuditLog.key == "erased").limit(1)).first():
+            return
+        dev = db.session.execute(
+            select(Entity).filter_by(email=app.config.get("DEV_USER"), entity_type="user")).scalar_one()
+        user = db.session.execute(select(Entity).filter_by(email=DEMO_USER, entity_type="user")).scalar_one()
+        manager = db.session.execute(select(Entity).filter_by(email=DEMO_MANAGER, entity_type="user")).scalar_one()
+        project = db.session.execute(select(Entity).filter_by(name="example-bot", entity_type="project")).scalar_one()
+        key = db.session.execute(select(APIKey).filter_by(entity_id=project.id, name="example-key")).scalar_one()
+        model = db.session.execute(
+            select(ModelConfig).where(ModelConfig.active).order_by(ModelConfig.model_name)).scalars().first()
+        groups = []
+        for name in ("demo-members", "demo-staff"):
+            group = db.session.execute(select(Group).filter_by(name=name)).scalar_one_or_none()
+            if not group:
+                group = Group(name=name, active=True)
+                db.session.add(group)
+                db.session.flush()
+            groups.append(group)
+        start = utcnow() - timedelta(hours=6)
+
+        def at(hours):
+            return start + timedelta(hours=hours)
+
+        signup = record_audit(user, "signup", actor=user, created_at=at(0))
+        for group in groups:
+            record_audit(user, "group", None, group_ref(group), note="auto-join", part_of=signup)
+        record_audit(manager, "role", None, "manager", note=project_ref(project), actor=dev, created_at=at(1))
+        created = record_audit(key, "created", actor=manager, created_at=at(2))
+        record_audit(key, "owner", None, project_ref(project), part_of=created)
+        record_audit(key, "key_type", None, "normal", part_of=created)
+        reload = record_audit("config", "config.yaml reload", note="reload", created_at=at(3))
+        record_audit(("config", "rate_limiting"), "rate_limiting.chat", "60/minute", "120/minute", part_of=reload)
+        if model:
+            record_audit(model, "input_cost_per_million", "0.054335", "0.056721", part_of=reload)
+        record_audit(project, "owner", ERASED_USER_TOKEN, user_ref(dev), actor=dev, created_at=at(4))
+        record_audit("user", "erased", created_at=at(5))
+        db.session.commit()
+
+
 def launch(pw):
     try:
         return pw.chromium.launch()
@@ -194,6 +240,7 @@ def hide_chrome(page):
 def main():
     app = create_app()
     model, cookie, owned_name = ensure_demo_data(app)
+    ensure_audit_demo(app)
     os.makedirs(OUT, exist_ok=True)
 
     with sync_playwright() as pw:
@@ -214,11 +261,16 @@ def main():
         page.screenshot(path=f"{OUT}/chat.png")
         print("chat.png")
 
-        def shot(path, name, full=False, check=None):
+        def shot(path, name, full=False, check=None, click=None):
+            """``click``: (row selector, text in the row, selector within it) of a control to click first."""
             page.goto(BASE + path, wait_until="networkidle")
             if check:
                 page.check(check)
                 page.evaluate("document.activeElement.blur()")
+            if click:
+                page.locator(click[0]).filter(has_text=click[1]).locator(click[2]).click()
+                page.evaluate("document.activeElement.blur()")
+                page.mouse.move(0, 0)  # no hover style on the clicked control
             page.wait_for_timeout(1200)
             hide_chrome(page)
             page.screenshot(path=f"{OUT}/{name}.png", full_page=full)
@@ -232,18 +284,22 @@ def main():
         shot(href, "project-detail", full=True)
         shot("/profile", "profile", full=True, check="#show-revoked-cb")
 
-        # Admin-only Access card on an owned model's detail page (cropped to the
-        # card). The card renders only in admin mode, so flip the toggle first.
+        # The admin-only shots below need admin mode, so flip the toggle first.
+        page.goto(BASE + "/profile", wait_until="networkidle")
+        page.evaluate("""async () => {
+            const token = document.querySelector('meta[name="csrf-token"]').content;
+            await fetch('/profile/settings/admin-mode', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json', 'X-CSRFToken': token},
+                body: JSON.stringify({enabled: true}),
+            });
+        }""")
+        # One action expanded: the config.yaml reload with its config and model changes.
+        shot("/admin/audit", "audit-log", full=True,
+             click=("#auditBody tr.audit-action", "Config reloaded", ".audit-toggle"))
+
+        # Admin-only Access card on an owned model's detail page (cropped to the card).
         if owned_name:
-            page.goto(BASE + "/profile", wait_until="networkidle")
-            page.evaluate("""async () => {
-                const token = document.querySelector('meta[name="csrf-token"]').content;
-                await fetch('/profile/settings/admin-mode', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json', 'X-CSRFToken': token},
-                    body: JSON.stringify({enabled: true}),
-                });
-            }""")
             page.goto(f"{BASE}/models/{owned_name}", wait_until="networkidle")
             page.wait_for_timeout(1200)
             hide_chrome(page)

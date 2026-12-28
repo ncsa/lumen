@@ -120,15 +120,6 @@ def test_lumen_card_bucket_takes_the_worst_probe_and_max_response_time(env):
     assert card["state"] == "UP"  # 1 failure of 2 probes is not DOWN
 
 
-def test_lumen_card_empty(env):
-    store, sf = env
-    with sf() as session:
-        card = lumen_card(session, store.current, RANGES["7d"], NOW)
-    assert card["state"] == "UNKNOWN"
-    assert card["uptime"] is None and card["last_ms"] is None and card["avg_ms"] is None
-    assert {b["status"] for b in card["buckets"]} == {"unknown"}
-
-
 def test_lumen_card_1y_uses_daily_availability(env):
     store, sf = env
     two_days_ago = [probe(60 * 37 + i) for i in range(99)] + [probe(60 * 37 + 99, success=False)]  # 99% ok

@@ -57,19 +57,6 @@ def test_patch_sets_owner_case_insensitive(app, admin_client, test_model, test_u
     assert _owner_id(app, test_model["id"]) == test_user["id"]
 
 
-def test_patch_ignores_group_ids(app, admin_client, test_model, test_user, group_id):
-    """group_ids is retired: a request that still sends it succeeds and the field is ignored."""
-    resp = admin_client.patch(
-        f"/admin/api/models/{test_model['model_name']}/access",
-        json={"owner_email": "testuser@example.com", "group_ids": [group_id, 99999]},
-    )
-    assert resp.status_code == HTTPStatus.OK
-    assert resp.get_json() == {
-        "owner": {"name": test_user["name"], "email": "testuser@example.com"},
-    }
-    assert _owner_id(app, test_model["id"]) == test_user["id"]
-
-
 def test_patch_without_owner_email_leaves_owner(app, admin_client, test_model, test_user):
     with app.app_context():
         from tests.conftest import set_model_owner

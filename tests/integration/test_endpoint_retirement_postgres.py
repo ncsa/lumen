@@ -142,7 +142,7 @@ def test_retirement_preserves_compressed_history(pg_app):
         from lumen.services.health import check_all_endpoints
         from lumen.services.llm import get_next_endpoint
 
-        sync_models_from_yaml(_SYNC_ALL)
+        sync_models_from_yaml(_SYNC_ALL, "reload")
         config = db.session.execute(select(ModelConfig).filter_by(model_name="retirement-model")).scalar_one()
         endpoint_a, endpoint_b = sorted(config.endpoints, key=lambda ep: ep.url)
         a_id, b_id, mcid = endpoint_a.id, endpoint_b.id, config.id
@@ -158,7 +158,7 @@ def test_retirement_preserves_compressed_history(pg_app):
         # The production action: a validated config that dropped one of two
         # distinct-URL endpoints. Under the old delete-based sync this is the
         # statement sequence that aborted against compressed chunks.
-        sync_models_from_yaml(_SYNC_B_ONLY)
+        sync_models_from_yaml(_SYNC_B_ONLY, "reload")
 
         retired = db.session.get(ModelEndpoint, a_id)
         assert retired is not None, "the retired row was deleted, not retained"

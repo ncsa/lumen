@@ -25,9 +25,10 @@ uv run monitor migrate               # create or upgrade the schema (to head)
 uv run monitor collect --probe       # probe GET /v1/models once: health, response time, samples
 uv run monitor collect --price       # record today's Lumen, models.dev and hardware prices once
 uv run monitor serve                 # the loops plus the dashboard on :5002 until SIGTERM/SIGINT
+uv run monitor start                 # migrate to head, then serve (the image's command)
 ```
 
-`lumen.url` (Lumen's `http(s)://` address) is required for `collect` and `serve`, which exit 2 without it.
+`lumen.url` (Lumen's `http(s)://` address) is required for `collect`, `serve` and `start`, which exit 2 without it.
 
 `uv run monitor migrate [revision]` upgrades the schema to that Alembic revision instead; the
 default target is `head`.
@@ -148,7 +149,7 @@ docker build -t lumen-monitor scripts/monitor
 docker run -p 5002:5002 -v $PWD/config.yaml:/app/config.yaml lumen-monitor
 ```
 
-The container runs `monitor migrate && monitor serve`.
+The container runs `monitor start`: it upgrades the schema to head, then serves.
 
 `compose.yaml` is an example with the service and its own PostgreSQL:
 

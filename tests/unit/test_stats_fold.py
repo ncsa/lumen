@@ -105,26 +105,8 @@ def test_fold_sums_exactly_the_half_open_window_and_creates_rows(app, ids):
     assert get_fold_state().folded_until == HI
 
 
-def test_fold_sums_cached_input_tokens_and_skips_unknown_rows(app, ids):
-    """A NULL count adds nothing; the folded_ part mirrors the total."""
-    (e1, _), (m1, _) = ids
-    _state()
-    _log(LO, e1, m1, input_tokens=1_000, cached_input_tokens=250)
-    _log(LO + timedelta(minutes=1), e1, m1, input_tokens=10, cached_input_tokens=0)
-    _log(LO + timedelta(minutes=2), e1, m1, input_tokens=10)  # unknown: no upstream usage
-
-    assert _fold_to(app, HI) == HI
-
-    s = _model_stats()[(e1, m1, "api")]
-    assert (s.input_tokens, s.cached_input_tokens) == (1_020, 250)
-    assert (s.folded_input_tokens, s.folded_cached_input_tokens) == (1_020, 250)
-    es = _entity_stat(e1)
-    assert (es.input_tokens, es.cached_input_tokens) == (1_020, 250)
-    assert (es.folded_input_tokens, es.folded_cached_input_tokens) == (1_020, 250)
-
-
-def test_fold_sums_cache_write_tokens_and_skips_unknown_rows(app, ids):
-    """A NULL write count adds nothing; the folded_ part mirrors the total."""
+def test_fold_sums_cache_tokens_and_skips_unknown_rows(app, ids):
+    """NULL cached_input/cache_write counts add nothing; folded_ mirrors the total."""
     (e1, _), (m1, _) = ids
     _state()
     _log(LO, e1, m1, input_tokens=1_000, cached_input_tokens=250, cache_write_tokens=125)
@@ -332,13 +314,6 @@ def test_fold_leaves_the_callers_session_alone(app, ids):
     db.session.rollback()
     assert db.session.execute(select(Entity).filter_by(email="pending@example.com")).scalar_one_or_none() is None
     assert _entity_stat(e1).requests == 1
-
-
-def test_bump_rejects_last_used_at_given_twice(ids):
-    from lumen.services.llm import _bump
-    (e1, _), _ = ids
-    with pytest.raises(AssertionError):
-        _bump(EntityStat, {"entity_id": e1}, {"last_used_at": LO}, {}, last_used_at=LO)
 
 
 # ---------------------------------------------------------------------------

@@ -28,13 +28,8 @@ def test_auto_size_divides_by_workers_and_replicas():
 
 
 def test_pre_ping_always_on_and_not_configurable():
-    opts = _build({"max_connections": 100})
+    opts = _build({"max_connections": 100, "pool_pre_ping": False})
     assert opts["pool_pre_ping"] is True
-    assert "pool_pre_ping" not in _passthrough_keys_in(opts) or opts["pool_pre_ping"] is True
-
-
-def _passthrough_keys_in(opts):
-    return {k for k in opts if k.startswith("pool_")}
 
 
 def test_passthrough_timeout_and_recycle():

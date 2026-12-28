@@ -7,11 +7,11 @@ creates the ``request_logs`` hypertable, its continuous aggregate, or any of the
 reaching a query. Anything Timescale-shaped is untested without this.
 
 Migrations run through ``flask db upgrade`` in a subprocess rather than through
-Alembic's Python API, because that is verbatim what ``entrypoint.sh`` does in
-production: the thing under test is the command the container actually runs.
-Tests that step a database down and back up use ``migrate_db`` instead, which
-runs the same Alembic commands in-process, as ``flask upgrade`` does, and so
-skips a CLI start-up per step.
+Alembic's Python API, because the deploy's upgrade step (the ``upgrade`` mode
+of the image entrypoint, ``lumen/entrypoint.py``) also migrates from a CLI
+process: the thing under test is a command the container actually runs. Tests that step a database down and back
+up use ``migrate_db`` instead, which runs the same Alembic commands in-process,
+as ``flask upgrade`` does, and so skips a CLI start-up per step.
 """
 
 import io
@@ -122,53 +122,39 @@ def _admin_engine(url: str):
 
 
 @pytest.fixture(scope="session")
-def pg_url():
-    """A freshly created, disposable database on the CI PostgreSQL service."""
-    base = os.environ.get(PG_URL_ENV)
-    if not base:
-        pytest.skip(f"{PG_URL_ENV} is not set; skipping PostgreSQL/TimescaleDB tests")
+def pg_migrated(_pg_template):
+    """A session-shared database cloned from ``_pg_template``.
 
-    # A per-run database so a failed run never poisons the next one, and so
-    # these tests cannot touch anything a developer pointed the variable at.
+    Clones the template that already ran ``flask db upgrade`` once per session
+    instead of running the full migration chain twice.
+    """
+    base = os.environ[PG_URL_ENV]
     name = f"lumen_test_{uuid.uuid4().hex[:12]}"
     admin = _admin_engine(base)
     with admin.connect() as conn:
-        conn.execute(text(f'CREATE DATABASE "{name}"'))
+        conn.execute(text(f'CREATE DATABASE "{name}" TEMPLATE "{_pg_template}"'))
     admin.dispose()
-
     url = base.rsplit("/", 1)[0] + "/" + name
-    yield url
 
-    admin = _admin_engine(base)
-    with admin.connect() as conn:
-        # Terminate stragglers first; DROP DATABASE fails while anything is connected.
-        conn.execute(text(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :n"
-        ), {"n": name})
-        conn.execute(text(f'DROP DATABASE IF EXISTS "{name}"'))
-    admin.dispose()
+    engine = create_engine(url)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+        admin = _admin_engine(base)
+        with admin.connect() as conn:
+            # Terminate stragglers first; DROP DATABASE fails while anything is connected.
+            conn.execute(text(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :n"
+            ), {"n": name})
+            conn.execute(text(f'DROP DATABASE IF EXISTS "{name}"'))
+        admin.dispose()
 
 
 @pytest.fixture(scope="session")
-def pg_migrated(pg_url):
-    """Run the real migration chain against the disposable database.
-
-    Returns an engine bound to it. The migration is the artifact under test, so
-    a failure here is a test failure, not a fixture error — hence the explicit
-    check on the return code with the output attached.
-    """
-    env = {**os.environ, "DATABASE_URL": pg_url}
-    result = subprocess.run(
-        ["uv", "run", "flask", "--app", "run", "db", "upgrade"],
-        capture_output=True, text=True, env=env, timeout=300,
-    )
-    assert result.returncode == 0, (
-        f"flask db upgrade failed against PostgreSQL:\n"
-        f"--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}"
-    )
-    engine = create_engine(pg_url)
-    yield engine
-    engine.dispose()
+def pg_url(pg_migrated):
+    """Connection URL for the session-shared ``pg_migrated`` database."""
+    return pg_migrated.url.render_as_string(hide_password=False)
 
 
 @pytest.fixture(scope="session")

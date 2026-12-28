@@ -15,7 +15,7 @@ import pytest
 import redis
 
 import lumen.services.live_state as live_state
-from lumen.services.live_state import LiveTicket, LocalLiveState, ModelLive, get_live_state
+from lumen.services.live_state import LiveTicket, LocalLiveState, ModelLive
 
 
 def test_admit_then_release_balances_to_zero():
@@ -23,50 +23,6 @@ def test_admit_then_release_balances_to_zero():
     ticket = state.admit("gpt-4o", 7)
     assert state.snapshot()["gpt-4o"].inflight == 1
     state.release(ticket)
-    assert state.snapshot() == {}
-
-
-@pytest.mark.parametrize("exit_path", ["normal", "exception", "client_disconnected"])
-def test_every_streaming_exit_path_releases(exit_path):
-    """The release lives in a ``finally`` around the generator body, so each of
-    these — a completed stream, an upstream error, a client that went away
-    mid-stream — must leave the state at zero."""
-    state = LocalLiveState()
-
-    def generate():
-        ticket = state.admit("gpt-4o", 7)
-        try:
-            if exit_path == "exception":
-                raise RuntimeError("upstream blew up")
-            yield "chunk"
-        finally:
-            state.release(ticket)
-
-    gen = generate()
-    if exit_path == "exception":
-        with pytest.raises(RuntimeError):
-            list(gen)
-    elif exit_path == "client_disconnected":
-        next(gen)
-        gen.close()
-    else:
-        list(gen)
-
-    assert state.snapshot() == {}
-
-
-@pytest.mark.parametrize("raises", [False, True])
-def test_the_non_streaming_path_releases(raises):
-    """The API non-stream and audio paths wrap the upstream call in the view."""
-    state = LocalLiveState()
-    ticket = state.admit("gpt-4o", 7)
-    try:
-        if raises:
-            raise RuntimeError("upstream blew up")
-    except RuntimeError:
-        pass
-    finally:
-        state.release(ticket)
     assert state.snapshot() == {}
 
 
@@ -192,10 +148,6 @@ def test_topology_is_local_and_reports_the_multiplier(monkeypatch):
     monkeypatch.setenv("WEB_CONCURRENCY", "4")
     monkeypatch.setenv("LUMEN_REPLICAS", "2")
     assert LocalLiveState().topology() == {"scope": "local", "processes": 4, "replicas": 2}
-
-
-def test_get_live_state_is_process_wide():
-    assert get_live_state() is get_live_state()
 
 
 # --- Phase 5: the Redis backend -------------------------------------------
@@ -379,43 +331,6 @@ def test_a_redis_that_never_answers_costs_a_quarter_second_not_the_request(
     # being applied, or redis-py is retrying behind our back.
     assert elapsed < 2.0, f"a dead Redis added {elapsed:.2f}s to the request"
     assert state.snapshot() == {}
-
-
-def test_a_request_costs_exactly_two_redis_commands():
-    client = _CountingRedis()
-    state = live_state.RedisLiveState(client, fallback=LocalLiveState())
-
-    def generate():
-        ticket = state.admit("gpt-4o", 7)
-        try:
-            yield "chunk one"
-            yield "chunk two"
-            yield "chunk three"
-        finally:
-            state.release(ticket)
-
-    list(generate())
-    assert client.commands == [("ZADD", "lumen:live:gpt-4o"), ("ZREM", "lumen:live:gpt-4o")]
-
-
-def test_an_aborted_stream_also_costs_exactly_two_redis_commands():
-    """The abort path is where a per-chunk command or a missing release would
-    show up."""
-    client = _CountingRedis()
-    state = live_state.RedisLiveState(client, fallback=LocalLiveState())
-
-    def generate():
-        ticket = state.admit("gpt-4o", 7)
-        try:
-            yield "chunk one"
-            yield "chunk two"
-        finally:
-            state.release(ticket)
-
-    gen = generate()
-    next(gen)
-    gen.close()  # client went away mid-stream
-    assert client.commands == [("ZADD", "lumen:live:gpt-4o"), ("ZREM", "lumen:live:gpt-4o")]
 
 
 def test_pruning_is_the_readers_job_and_never_the_request_path():

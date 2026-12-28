@@ -147,12 +147,3 @@ def test_zero_price_sorts_as_free(app, auth_client, direction, order):
     _add_model(app, "a-paid", input_cost_per_million=1, output_cost_per_million=1)
     _add_model(app, "b-free", input_cost_per_million=0, output_cost_per_million=0)
     assert _order(auth_client, f"?sort=price&dir={direction}") == order
-
-
-def test_name_order_by_code_point(app, auth_client):
-    # U+FF41 (full-width a) is one UTF-16 unit above U+D801 (the lead surrogate of
-    # U+10428), so JavaScript would order them the other way round.
-    for name in ("\U00010428-model", "\uff41-model", "a-model"):
-        _add_model(app, name)
-    assert _order(auth_client) == ["a-model", "\uff41-model", "\U00010428-model"]
-    assert _order(auth_client, "?sort=name&dir=desc") == ["\U00010428-model", "\uff41-model", "a-model"]

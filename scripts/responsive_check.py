@@ -67,6 +67,7 @@ ROUTES = [
     ("help", "/help/", BOTH),
     ("admin-users", "/admin/users", ("admin",)),
     ("admin-config", "/admin/config", ("admin",)),
+    ("admin-audit", "/admin/audit", ("admin",)),
     ("admin-analytics", "/admin/analytics", ("admin",)),
     ("oauth-device", "/device", BOTH),
     ("oauth-consent", None, BOTH),

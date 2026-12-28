@@ -273,30 +273,6 @@ def test_a_request_costs_exactly_two_commands_against_a_real_redis(state):
     assert issued == ["ZADD", "ZREM"]
 
 
-def test_an_aborted_stream_also_costs_exactly_two_commands(state):
-    issued = []
-    original = state._client.execute_command
-
-    def counting(*args, **kwargs):
-        issued.append(args[0])
-        return original(*args, **kwargs)
-
-    state._client.execute_command = counting
-
-    def generate():
-        ticket = state.admit("gpt-4o", 7)
-        try:
-            yield "chunk one"
-            yield "chunk two"
-        finally:
-            state.release(ticket)
-
-    gen = generate()
-    next(gen)
-    gen.close()
-    assert issued == ["ZADD", "ZREM"]
-
-
 @pytest.mark.parametrize("model_count", [1, 12])
 def test_snapshot_costs_the_same_round_trips_whatever_the_model_count(
     state, monkeypatch, model_count

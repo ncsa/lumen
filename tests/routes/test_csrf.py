@@ -135,8 +135,10 @@ def test_api_blueprint_exempt_from_csrf(csrf_client):
         json={"model": "test", "messages": [{"role": "user", "content": "hi"}]},
         content_type="application/json",
     )
-    # Auth fails (401) — CSRF must not be the reason (400 + CSRF body)
-    assert resp.status_code != HTTPStatus.BAD_REQUEST or b"CSRF" not in resp.data
+    # Auth fails (400 missing Authorization header) — not a CSRF rejection or 500
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    assert b"CSRF" not in resp.data
+    assert b"Authorization" in resp.data
 
 
 def test_stream_rejected_without_csrf_token(csrf_client, test_model):
@@ -168,5 +170,5 @@ def test_stream_not_rejected_with_csrf_token(app, csrf_client, test_model, test_
         content_type="application/json",
         headers={"X-CSRFToken": token},
     )
-    # CSRF passes; fails for another reason (no healthy endpoint), not a CSRF 400
-    assert not (resp.status_code == HTTPStatus.BAD_REQUEST and b"CSRF" in resp.data)
+    # CSRF passes; fails downstream (no healthy endpoint -> 503), not CSRF 400 or 500
+    assert resp.status_code == HTTPStatus.SERVICE_UNAVAILABLE

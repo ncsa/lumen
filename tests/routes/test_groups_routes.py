@@ -127,7 +127,7 @@ def _summary_cards(client):
 # ---------------------------------------------------------------------------
 
 def test_index_requires_login(client):
-    assert client.get("/groups").status_code in (HTTPStatus.FOUND, HTTPStatus.UNAUTHORIZED)
+    assert client.get("/groups").status_code == HTTPStatus.FOUND
 
 
 def test_index_renders_for_plain_user(auth_client):
@@ -255,15 +255,6 @@ def test_data_search_filters_by_name(auth_client, app, test_user):
     _make_group(app, name="beta", owner_id=test_user["id"])
     data = auth_client.get("/groups/data?search=alp").get_json()
     assert [g["name"] for g in data["groups"]] == ["alpha"]
-
-
-def test_index_omits_usage_cards_and_columns(admin_client, owned_group):
-    html = admin_client.get("/groups").data.decode()
-    for label in ("Total Requests", "Total Tokens Used", 'data-col="models"', 'data-col="last_used"',
-                  'data-col="requests"', 'data-col="tokens"', 'data-col="cost"'):
-        assert label not in html
-    row = admin_client.get("/groups/data").get_json()["groups"][0]
-    assert not {"models", "last_used", "requests", "tokens", "cost"} & row.keys()
 
 
 @pytest.mark.parametrize("sort", ["name", "members", "active", "max_coins", "refresh_coins", "created"])
@@ -888,18 +879,6 @@ def test_transfer_forbidden_for_plain_member(auth_client, member_group, test_use
 
 
 # ---------------------------------------------------------------------------
-# Model grant endpoints are gone
-# ---------------------------------------------------------------------------
-
-def test_group_model_endpoints_removed(admin_client, owned_group, test_model):
-    assert admin_client.get(f"/groups/{owned_group.uuid}/models").status_code == HTTPStatus.NOT_FOUND
-    resp = admin_client.post(f"/groups/{owned_group.uuid}/models", json={"model_config_id": test_model["id"]})
-    assert resp.status_code == HTTPStatus.NOT_FOUND
-    resp = admin_client.delete(f"/groups/{owned_group.uuid}/models/{test_model['id']}")
-    assert resp.status_code == HTTPStatus.NOT_FOUND
-
-
-# ---------------------------------------------------------------------------
 # End to end: a group's coin pool reaches its members
 # ---------------------------------------------------------------------------
 
@@ -928,7 +907,7 @@ def test_project_member_gets_pool_through_group(auth_client, app, owned_group, t
 ])
 def test_auto_join_group_profile_editable_by_admin(admin_client, config_group, method, path, payload):
     resp = admin_client.open(f"/groups/{config_group.uuid}{path}", method=method, json=payload)
-    assert resp.status_code in (HTTPStatus.OK, HTTPStatus.NO_CONTENT), resp.get_json()
+    assert resp.status_code == HTTPStatus.OK, resp.get_json()
 
 
 @pytest.mark.parametrize("method,path,payload", [

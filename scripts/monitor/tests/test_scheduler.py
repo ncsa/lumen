@@ -12,6 +12,7 @@ import pytest
 import requests
 from flask import Flask
 from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
 from werkzeug.serving import make_server
 
 from monitor import migrate
@@ -133,9 +134,12 @@ def _closed_port():
         return sock.getsockname()[1]
 
 
-def test_monitor_serve_runs_the_loops_and_exits_on_sigterm(tmp_path):
+@pytest.mark.parametrize("command", ["serve", "start"])
+def test_monitor_serve_runs_the_loops_and_exits_on_sigterm(tmp_path, command):
     url = f"sqlite:///{tmp_path / 'monitor.db'}"
-    migrate.upgrade(url)
+    if command == "serve":
+        migrate.upgrade(url)
+    # start migrates the fresh database itself, then serves with the same logging.
     config = tmp_path / "config.yaml"
     # Lumen refuses connections: probes fail fast, models skips, price fails on Lumen.
     config.write_text(
@@ -146,16 +150,19 @@ def test_monitor_serve_runs_the_loops_and_exits_on_sigterm(tmp_path):
     env = {k: v for k, v in os.environ.items() if not k.startswith("MONITOR_")}
     port = _closed_port()
     proc = subprocess.Popen(
-        [sys.executable, "-m", "monitor.cli", "--config", str(config), "serve", "--host", "127.0.0.1", "--port", str(port)],
+        [sys.executable, "-m", "monitor.cli", "--config", str(config), command, "--host", "127.0.0.1", "--port", str(port)],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     engine = make_engine(url)
     try:
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
-            with make_session_factory(engine)() as session:
-                if session.execute(select(func.count()).select_from(Probe)).scalar_one() >= 3:
-                    break
+            try:
+                with make_session_factory(engine)() as session:
+                    if session.execute(select(func.count()).select_from(Probe)).scalar_one() >= 3:
+                        break
+            except OperationalError:
+                pass  # start has not created the schema yet
             time.sleep(0.2)
         # The dashboard runs in the same process and reads the same database.
         page = requests.get(f"http://127.0.0.1:{port}/", timeout=5)
@@ -174,6 +181,8 @@ def test_monitor_serve_runs_the_loops_and_exits_on_sigterm(tmp_path):
     assert page.status_code == HTTPStatus.OK and "Lumen Monitor" in page.text
     assert lumen["state"] == "DOWN"
     assert f"dashboard listening on http://127.0.0.1:{port}" in output
+    if command == "start":
+        assert "Running upgrade" in output
 
 
 def test_serve_shuts_the_http_server_down_with_the_scheduler():

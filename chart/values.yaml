@@ -400,7 +400,7 @@ affinity: {}
 podAnnotations: {}
 # -- Pod securityContext of the app pods (Deployment, migration Job and stats-check
 # CronJob). Empty uses the chart default below. Keys you set are merged over that
-# default, so e.g. `fsGroup: 1000` keeps the seccomp profile; set
+# default, so e.g. `fsGroup: 65532` keeps the seccomp profile; set
 # `seccompProfile.type` explicitly to change it.
 #  seccompProfile:
 #    type: RuntimeDefault
@@ -411,7 +411,8 @@ podSecurityContext: {}
 # e.g. `readOnlyRootFilesystem: true` keeps the rest; set a key explicitly to turn a
 # default off (e.g. `runAsNonRoot: false`).
 #  runAsNonRoot: true
-#  runAsUser: 1000
+#  runAsUser: 65532
+#  runAsGroup: 65532
 #  allowPrivilegeEscalation: false
 #  capabilities:
 #    drop: [ALL]
