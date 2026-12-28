@@ -31,7 +31,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 from flask import current_app
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, text, update
 
 from lumen.extensions import db
 from lumen.models.api_key import KEY_TYPE_ADMIN, KEY_TYPE_MONITORING, KEY_TYPE_NORMAL, APIKey
@@ -45,6 +45,9 @@ EXPIRE_INTERVAL = 60
 MAX_KEY_TTL = 100 * 365 * 86400
 # Default of api.keys.max_admin_ttl: the longest TTL of an admin key when unset.
 ADMIN_KEY_MAX_TTL = 7 * 86400
+# PostgreSQL advisory lock key clamp_key_expiry holds until it commits. Any fixed
+# bigint no other code in the database uses (see commands.STATS_WALK_LOCK_KEY).
+CLAMP_LOCK_KEY = 7_172_093_405_175
 
 _TTL_RE = re.compile(r"(0|([0-9]+)([hdw]))")
 _TTL_UNIT_SECONDS = {"h": 3600, "d": 86400, "w": 7 * 86400}
@@ -207,7 +210,14 @@ def clamp_key_expiry() -> dict[str, int]:
     Never keys count as later than any maximum. Guarded, so a second or a
     concurrent run changes nothing more. Logs one warning when keys change;
     always commits. Returns the number of keys shortened per type.
+
+    On PostgreSQL concurrent runs (one per replica) take CLAMP_LOCK_KEY first and
+    read the time only once they hold it: a run that read it before waiting would
+    find the keys the other run clamped a moment later still over its own, earlier
+    limit, and clamp and audit them a second time.
     """
+    if db.engine.dialect.name == "postgresql":
+        db.session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": CLAMP_LOCK_KEY})
     now = utcnow()
     shortened = {}
     # One action per run: a parent with one expires_at child per shortened key, a
@@ -220,7 +230,7 @@ def clamp_key_expiry() -> dict[str, int]:
             # Locked, so a concurrent run waits and then finds them no longer over the cap;
             # the guarded UPDATE returns only the keys this run shortened, one audit row each.
             keys = db.session.execute(
-                select(APIKey).where(*_over_cap(key_type, limit)).with_for_update()
+                select(APIKey).where(*_over_cap(key_type, limit)).order_by(APIKey.id).with_for_update()
             ).scalars().all()
             if not keys:
                 continue

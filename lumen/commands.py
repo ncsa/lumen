@@ -392,6 +392,12 @@ def _reconcile_aliases(config, model_def):
 #: What started a model sync; the note of its audit rows.
 SYNC_SOURCES = ("startup", "reload", "init-db")
 
+#: PostgreSQL advisory lock key held by a model sync until its transaction ends, so
+#: replicas starting or reloading at once sync one after another, and each later one
+#: finds the models already changed and records nothing. Any fixed bigint no other
+#: code in the database uses (see STATS_WALK_LOCK_KEY).
+MODEL_SYNC_LOCK_KEY = 7_172_093_405_174
+
 # The model_configs columns a sync sets, named as in config.yaml, and the free-text
 # ones among them, which are audited only as (set) / (changed) / (cleared) (see text_change).
 _SYNCED_FIELDS = (
@@ -474,13 +480,16 @@ def _model_changes(before, after):
 def apply_models_from_yaml(yaml_data, parent):
     """Upsert ModelConfig and ModelEndpoint rows from yaml_data and audit them under ``parent``.
 
-    ``parent`` is an audit_action collector. Every changed
+    ``parent`` is an audit_action collector. On PostgreSQL the sync holds
+    MODEL_SYNC_LOCK_KEY until the caller's transaction ends. Every changed
     model field, endpoint and alias becomes one ``model`` child of it; a model the
     sync creates is a single ``created`` child, since its fields are in config.yaml.
     Only flushes, never commits: the caller commits once, after its audit_action
     block. Must run inside an app context.
     """
     validate_model_aliases(yaml_data)
+    if db.engine.dialect.name == "postgresql":
+        db.session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": MODEL_SYNC_LOCK_KEY})
     # Every model as it was before anything changed: reconciling one model can take an
     # alias from another, so a snapshot taken when a model's turn comes could miss it.
     before = _model_snapshots()
@@ -538,7 +547,8 @@ def init_db_cmd():
 
 #: PostgreSQL advisory lock key shared by reassign-model, erase-entity and
 #: check-stats, so none of them runs while another one does. Any fixed bigint no
-#: other code in the database uses (token_refill uses 7_172_093_405_172).
+#: other code in the database uses (token_refill uses 7_172_093_405_172, the model
+#: sync MODEL_SYNC_LOCK_KEY and the key clamp 7_172_093_405_175).
 STATS_WALK_LOCK_KEY = 7_172_093_405_173
 
 #: What reassign-model and erase-entity print when the lock is taken.
