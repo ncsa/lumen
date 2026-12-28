@@ -116,8 +116,8 @@ def test_two_concurrent_syncs_record_a_model_change_once(pg_app, monkeypatch):
     real_snapshots = commands._model_snapshots
     taken = threading.local()
 
-    def snapshots():
-        result = real_snapshots()
+    def snapshots(*args):
+        result = real_snapshots(*args)
         if not getattr(taken, "before", False):
             taken.before = True
             if threading.current_thread().name == "first":

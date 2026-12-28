@@ -250,8 +250,10 @@ def _apply_model_access(config, model_def):
 
 
 def _reconcile_endpoints(config, model_def):
+    """Make config's active endpoints those of model_def; returns them in model_def's order."""
     # Keep every row, including duplicate URLs. Prefer a currently active row
     # before reusing a retired one, preserving IDs and historical references.
+    in_order = []
     existing_by_url = {}
     for ep in sorted(config.endpoints, key=lambda ep: (not ep.active, ep.id)):
         existing_by_url.setdefault(ep.url, []).append(ep)
@@ -259,14 +261,16 @@ def _reconcile_endpoints(config, model_def):
     for ep_def in model_def.get("endpoints", []):
         candidates = existing_by_url.get(ep_def["url"], [])
         if not candidates:
-            db.session.add(ModelEndpoint(
+            new_ep = ModelEndpoint(
                 model_config_id=config.id,
                 url=ep_def["url"],
                 api_key=ep_def["api_key"],
                 model_name=ep_def.get("model") or None,
                 active=True,
                 healthy=False,
-            ))
+            )
+            db.session.add(new_ep)
+            in_order.append(new_ep)
         else:
             existing_ep = candidates.pop(0)
             if not existing_ep.active:
@@ -274,11 +278,13 @@ def _reconcile_endpoints(config, model_def):
             existing_ep.active = True
             existing_ep.api_key = ep_def["api_key"]
             existing_ep.model_name = ep_def.get("model") or None
+            in_order.append(existing_ep)
 
     for remaining in existing_by_url.values():
         for ep in remaining:
             ep.active = False
             ep.healthy = False  # retired rows are never probed again; drop stale health
+    return in_order
 
 
 def _deactivate_removed_models(yaml_model_names):
@@ -414,11 +420,16 @@ def _plain(value):
     return format(value.normalize(), "f") if isinstance(value, Decimal) else value
 
 
-def _model_snapshot(config):
-    """What a sync can change on a model, as loaded from the database, for _model_changes."""
-    endpoints = {}
-    for ep in sorted((ep for ep in config.endpoints if ep.active), key=lambda ep: ep.id):
-        endpoints.setdefault(ep.url, []).append((ep.api_key, ep.model_name))
+def _model_snapshot(config, order=None):
+    """What a sync can change on a model, as loaded from the database, for _model_changes.
+
+    Its active endpoints are ``[(url, api_key, model)]`` in the order of ``order``
+    (endpoint ids in config.yaml order, as the sync wrote them), or else of their ids,
+    the order the earlier syncs added them in.
+    """
+    rank = {ep_id: n for n, ep_id in enumerate(order or [])}
+    active = sorted((ep for ep in config.endpoints if ep.active), key=lambda ep: (rank.get(ep.id, len(rank)), ep.id))
+    endpoints = [(ep.url, ep.api_key, ep.model_name) for ep in active]
     return {
         "fields": {f: _plain(getattr(config, f)) for f in _SYNCED_FIELDS},
         "text": {f: getattr(config, f) for f in _SYNCED_TEXT},
@@ -427,24 +438,32 @@ def _model_snapshot(config):
     }
 
 
-def _model_snapshots():
-    """``{model_name: (ModelConfig, _model_snapshot)}`` for every model in the database."""
+def _model_snapshots(orders=None):
+    """``{model_name: (ModelConfig, _model_snapshot)}`` for every model in the database.
+
+    ``orders`` maps a model name to its endpoint ids in config.yaml order.
+    """
+    orders = orders or {}
     configs = db.session.execute(
         select(ModelConfig).options(selectinload(ModelConfig.endpoints), selectinload(ModelConfig.aliases))
     ).scalars().all()
-    return {config.model_name: (config, _model_snapshot(config)) for config in configs}
+    return {config.model_name: (config, _model_snapshot(config, orders.get(config.model_name))) for config in configs}
 
 
-def _endpoint_names(endpoints):
-    """``{(url, n): name}`` for a snapshot's endpoints, the nth on each URL, named as config_changes names them.
+def _numbered(endpoints):
+    """``{(url, n): (position, api_key, model)}`` for a snapshot's endpoints, the nth on each URL.
 
-    The name is the URL as scheme, host, port and path (see audit._list_key), or the
-    endpoint's position when any URL does not parse cleanly, holds an email address
-    or is shared: user info, query and fragment can carry a credential, and a ``?``
-    or ``#`` in a key would cut it short.
+    The position is named as config_changes names list items (see audit._list_key):
+    the URL as scheme, host, port and path, or the position itself when any URL does
+    not parse cleanly, holds an email address or is shared. User info, query and
+    fragment can carry a credential, and a ``?`` or ``#`` in a key would cut it short.
     """
-    flat = [(url, n) for url, pairs in endpoints.items() for n in range(len(pairs))]
-    return dict(zip(flat, _list_key([{"url": url} for url, _ in flat])))
+    names = _list_key([{"url": url} for url, _, _ in endpoints])
+    seen, numbered = {}, {}
+    for name, (url, api_key, model) in zip(names, endpoints):
+        n = seen[url] = seen.get(url, -1) + 1
+        numbered[url, n] = (name, api_key, model)
+    return numbered
 
 
 def _model_changes(before, after):
@@ -453,23 +472,25 @@ def _model_changes(before, after):
     Fields are keyed by their config.yaml name, free text is masked (see text_change),
     an endpoint added or removed is an ``endpoints[<name>].url`` change to or from its
     URL, a changed endpoint key or upstream model is ``endpoints[<name>].api_key``
-    (secret, so only "(changed)") or ``endpoints[<name>].model`` (see _endpoint_names),
-    and an alias moved in or out is an ``alias`` change. Endpoints sharing a URL are
-    paired in order. Unchanged pairs are left for record_changes to drop.
+    (secret, so only "(changed)") or ``endpoints[<name>].model`` (see _numbered), and
+    an alias moved in or out is an ``alias`` change. The nth endpoint on a URL is
+    paired with the nth one before, as the sync reuses them. A kept or added endpoint
+    is named by its place in config.yaml, a removed one by its place before. Unchanged
+    pairs are left for record_changes to drop.
     """
     changes = [(f, (before["fields"][f], after["fields"][f])) for f in _SYNCED_FIELDS]
     changes += [(f, text_change(before["text"][f], after["text"][f])) for f in _SYNCED_TEXT]
-    old_eps, new_eps = before["endpoints"], after["endpoints"]
-    old_names, new_names = _endpoint_names(old_eps), _endpoint_names(new_eps)
+    old_eps, new_eps = _numbered(before["endpoints"]), _numbered(after["endpoints"])
     endpoint_fields = []
-    for url in list(new_eps) + [u for u in old_eps if u not in new_eps]:
-        old, new = old_eps.get(url, []), new_eps.get(url, [])
-        changes += [(f"endpoints[{new_names[url, n]}].url", (None, url)) for n in range(len(old), len(new))]
-        changes += [(f"endpoints[{old_names[url, n]}].url", (url, None)) for n in range(len(new), len(old))]
-        for n, ((old_key, old_model), (new_key, new_model)) in enumerate(zip(old, new)):
-            name = new_names[url, n]
-            endpoint_fields += [(f"endpoints[{name}].api_key", (old_key, new_key)),
-                                (f"endpoints[{name}].model", (old_model, new_model))]
+    for (url, n), (name, new_key, new_model) in new_eps.items():
+        if (url, n) not in old_eps:
+            changes.append((f"endpoints[{name}].url", (None, url)))
+            continue
+        _, old_key, old_model = old_eps[url, n]
+        endpoint_fields += [(f"endpoints[{name}].api_key", (old_key, new_key)),
+                            (f"endpoints[{name}].model", (old_model, new_model))]
+    changes += [(f"endpoints[{name}].url", (url, None))
+                for (url, n), (name, _, _) in old_eps.items() if (url, n) not in new_eps]
     changes += endpoint_fields
     old_aliases, new_aliases = before["aliases"], after["aliases"]
     changes += [("alias", (None, a)) for a in sorted(new_aliases - old_aliases)]
@@ -496,6 +517,7 @@ def apply_models_from_yaml(yaml_data, parent):
     # Drop the loaded endpoints and aliases: reconciliation must read them as they are
     # when each model's turn comes, after an earlier model may have moved an alias.
     db.session.expire_all()
+    in_order = {}
     for model_def in yaml_data.get("models", []):
         config = db.session.execute(select(ModelConfig).filter_by(model_name=model_def["name"])).scalar_one_or_none()
         if not config:
@@ -503,7 +525,7 @@ def apply_models_from_yaml(yaml_data, parent):
             db.session.add(config)
         _apply_model_fields(config, model_def)
         db.session.flush()  # ensure config.id exists before reconciling endpoints
-        _reconcile_endpoints(config, model_def)
+        in_order[config.model_name] = _reconcile_endpoints(config, model_def)
         _reconcile_aliases(config, model_def)
 
     yaml_names = list(dict.fromkeys(m["name"] for m in yaml_data.get("models", [])))
@@ -511,8 +533,9 @@ def apply_models_from_yaml(yaml_data, parent):
     # Reload what was written, so values compare in their stored form (a YAML float
     # against a Numeric column) and new endpoints and moved aliases show up.
     db.session.flush()
+    orders = {name: [ep.id for ep in eps] for name, eps in in_order.items()}
     db.session.expire_all()
-    after = _model_snapshots()
+    after = _model_snapshots(orders)
     for name in yaml_names + sorted(n for n in after if n not in yaml_names):
         config, snapshot = after[name]
         if name not in before:

@@ -27,6 +27,7 @@ from lumen.models.audit_log import AuditLog
 from lumen.models.entity import Entity
 from lumen.models.model_config import ModelConfig
 from lumen.services import key_expiry
+from lumen.services.audit import config_changes
 from tests.conftest import assert_audit_free_of, assert_no_childless_parents, audit_rows, audit_tree
 from tests.unit.test_commands import reassign_data  # noqa: F401 (fixture)
 
@@ -157,6 +158,32 @@ def test_endpoints_sharing_a_url_each_record_their_key_rotation(app):
     with app.app_context():
         assert_audit_free_of(KEY_A + "-2", KEY_B + "-2")
     assert _sync(app, rotated) == []
+
+
+def _interleaved(*models_and_keys):
+    """m1 with endpoints A, B, A (A's URL used twice), each ``(api_key, upstream model)``."""
+    urls = ["http://a/v1", "http://b/v1", "http://a/v1"]
+    return _model(endpoints=[{"url": url, "api_key": key, "model": name}
+                             for url, (key, name) in zip(urls, models_and_keys)])
+
+
+@pytest.mark.parametrize(("changed", "keys"), [
+    # Only B's upstream model: B is the second endpoint, whatever A's URL does.
+    (((KEY_A, "one"), (KEY_A, "new-two"), (KEY_A + "-2", "three")), ["endpoints[1].model"]),
+    # Both of A's keys rotate: the first and the third endpoint.
+    (((KEY_B, "one"), (KEY_A, "two"), (KEY_B + "-2", "three")), ["endpoints[0].api_key", "endpoints[2].api_key"]),
+])
+def test_interleaved_endpoints_on_one_url_are_named_as_the_editor_names_them(app, changed, keys):
+    before = _interleaved((KEY_A, "one"), (KEY_A, "two"), (KEY_A + "-2", "three"))
+    after = _interleaved(*changed)
+    editor = [key.removeprefix("models[m1].") for key in config_changes({"models": [before]}, {"models": [after]})]
+    _sync(app, before)
+    tree = _sync(app, after)
+    synced = [row[3] for row, _ in tree] if len(keys) == 1 else [child[3] for child in tree[0][1]]
+    assert synced == editor == keys
+    with app.app_context():
+        assert_audit_free_of(KEY_A + "-2", KEY_B + "-2")
+    assert _sync(app, after) == []
 
 
 def test_an_endpoint_url_with_a_query_names_its_changes_without_it(app):
