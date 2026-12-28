@@ -1,0 +1,642 @@
+{% extends "base.html" %}
+{% block title %}Audit log{% endblock %}
+{% block content %}
+<ilw-content>
+<h1>Audit log</h1>
+
+<form id="auditFilters" class="card card-body mb-3" role="search" aria-label="Filter the audit log" novalidate>
+  <div class="row g-2">
+    <div class="col-sm-6 col-lg-3">
+      <label for="f-target" class="form-label small mb-1">Target</label>
+      <select id="f-target" class="form-select form-select-sm">
+        <option value="">Any target</option>
+        {% for t in targets %}<option value="{{ t }}">{{ t }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="col-sm-6 col-lg-3" id="f-id-box" hidden>
+      <label for="f-id" class="form-label small mb-1" id="f-id-label">ID</label>
+      <div class="position-relative">
+        <input type="text" id="f-id" class="form-control form-control-sm"
+               role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="f-id-list" autocomplete="off">
+        <ul id="f-id-list" role="listbox" aria-label="Matching targets" class="dropdown-menu w-100 mb-0 p-0"></ul>
+      </div>
+    </div>
+    <div class="col-sm-6 col-lg-3" id="f-model-box" hidden>
+      <label for="f-model" class="form-label small mb-1">Model</label>
+      <select id="f-model" class="form-select form-select-sm">
+        <option value="">Any model</option>
+        {% for name in model_names %}<option value="{{ name }}">{{ name }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="col-sm-6 col-lg-3">
+      <label for="f-actor-mode" class="form-label small mb-1">Who</label>
+      <select id="f-actor-mode" class="form-select form-select-sm">
+        <option value="">Anyone</option>
+        <option value="system">System</option>
+        <option value="user">A user…</option>
+      </select>
+    </div>
+    <div class="col-sm-6 col-lg-3" id="f-actor-box" hidden>
+      <label for="f-actor" class="form-label small mb-1">User who made the change</label>
+      <div class="position-relative">
+        <input type="text" id="f-actor" class="form-control form-control-sm" placeholder="Type a name or email…"
+               role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="f-actor-list" autocomplete="off">
+        <ul id="f-actor-list" role="listbox" aria-label="Matching users" class="dropdown-menu w-100 mb-0 p-0"></ul>
+      </div>
+    </div>
+    <div class="col-sm-6 col-lg-3">
+      <label for="f-key" class="form-label small mb-1">Key</label>
+      <input type="text" id="f-key" class="form-control form-control-sm" list="f-key-options" autocomplete="off">
+      <datalist id="f-key-options">
+        {% for k in keys %}<option value="{{ k }}"></option>{% endfor %}
+      </datalist>
+    </div>
+    <div class="col-sm-6 col-lg-3">
+      <label for="f-involves" class="form-label small mb-1">Value names user</label>
+      <div class="position-relative">
+        <input type="text" id="f-involves" class="form-control form-control-sm" placeholder="Type a name or email…"
+               role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="f-involves-list" autocomplete="off">
+        <ul id="f-involves-list" role="listbox" aria-label="Matching users" class="dropdown-menu w-100 mb-0 p-0"></ul>
+      </div>
+    </div>
+    <div class="col-sm-6 col-lg-3">
+      <label for="f-q" class="form-label small mb-1">Key or value contains</label>
+      <input type="search" id="f-q" class="form-control form-control-sm">
+    </div>
+    <div class="col-6 col-lg-3">
+      <label for="f-from" class="form-label small mb-1">From</label>
+      <input type="date" id="f-from" class="form-control form-control-sm">
+    </div>
+    <div class="col-6 col-lg-3">
+      <label for="f-to" class="form-label small mb-1">To</label>
+      <input type="date" id="f-to" class="form-control form-control-sm">
+    </div>
+  </div>
+  <div id="f-error" class="text-danger small mt-2" role="alert" aria-live="assertive" hidden></div>
+  <div class="d-flex gap-2 mt-3">
+    <button type="submit" class="btn btn-sm btn-primary">Apply</button>
+    <button type="button" id="f-clear" class="btn btn-sm btn-outline-secondary">Clear filters</button>
+  </div>
+</form>
+
+<div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
+  <div class="d-flex align-items-center gap-2">
+    <label for="perPage" class="text-muted small mb-0">Display</label>
+    <select id="perPage" class="form-select form-select-sm" style="width:auto">
+      <option value="25">25</option>
+      <option value="50">50</option>
+      <option value="100">100</option>
+      <option value="200">200</option>
+    </select>
+    <span class="text-muted small mb-0">actions</span>
+    <button type="button" id="expandAll" class="btn btn-sm btn-outline-secondary">Expand all</button>
+    <button type="button" id="collapseAll" class="btn btn-sm btn-outline-secondary">Collapse all</button>
+    <button type="button" id="sortToggle" class="btn btn-sm btn-outline-secondary">Newest first</button>
+  </div>
+  <span id="rangeLabel" class="text-muted small" aria-live="polite"></span>
+</div>
+<span id="copyStatus" class="visually-hidden" role="status" aria-live="polite"></span>
+<div id="loadError" class="alert alert-danger py-2 small" role="alert" aria-live="assertive" hidden></div>
+
+<div class="table-responsive">
+<table class="table table-bordered table-sm align-middle mb-0" id="auditTable" tabindex="-1">
+  <caption class="visually-hidden">Audit log, <span id="captionOrder">newest action first</span>: time, who made the change, its target and ID, the key, the old and new value and a note. An action with several changes lists them below it when expanded.</caption>
+  <thead class="table-light">
+    <tr>
+      <th scope="col" class="sort-header text-nowrap" id="timeHeader" tabindex="0" aria-sort="descending">Time <span class="sort-arrows" aria-hidden="true"><span class="sa-up">▲</span><span class="sa-dn">▼</span></span></th>
+      <th scope="col">Who</th>
+      <th scope="col">Target</th>
+      <th scope="col">ID</th>
+      <th scope="col">Key</th>
+      <th scope="col">Old value</th>
+      <th scope="col">New value</th>
+      <th scope="col">Note</th>
+    </tr>
+  </thead>
+  <tbody id="auditBody">
+    <tr><td colspan="8" class="text-center text-muted py-3">Loading…</td></tr>
+  </tbody>
+</table>
+</div>
+
+<div class="d-flex justify-content-end mt-2">
+  <nav aria-label="Audit log pages"><div id="pagination" class="d-flex gap-1 flex-wrap"></div></nav>
+</div>
+</ilw-content>
+
+<style>
+.sort-header { cursor: pointer; user-select: none; }
+.sort-arrows { display: inline-flex; flex-direction: column; font-size: 0.6em; line-height: 1.1; float: right; margin-left: 6px; margin-top: 2px; }
+.sa-up, .sa-dn { color: #adb5bd; }
+.sort-asc .sa-up { color: #212529; font-weight: 700; }
+.sort-desc .sa-dn { color: #212529; font-weight: 700; }
+#auditBody .audit-value { min-width: 8rem; overflow-wrap: anywhere; }
+#auditBody .btn-link { padding: 0; vertical-align: baseline; text-align: start; }
+#auditBody .audit-child > td:first-child { padding-left: 1.5rem; }
+#auditBody .audit-child { --bs-table-bg: #f8f9fa; background: #f8f9fa; }
+/* A child that matched the filters is marked by a badge and a bold key; the others recede. */
+#auditBody .audit-match .audit-key { font-weight: 700; }
+#auditBody .audit-dim td { color: #5c636a; font-size: 0.875em; }
+/* The header sorts on wider screens; on a phone, where it is hidden, this button does. */
+#sortToggle { display: none; }
+@media (max-width: 767.98px) {
+  #sortToggle { display: inline-block; }
+  #auditTable thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  #auditTable, #auditTable tbody, #auditTable tr:not([hidden]), #auditTable td { display: block; }
+  #auditTable tr { border-bottom: 2px solid #dee2e6; padding: .25rem 0; }
+  #auditTable td { border: 0; overflow-wrap: anywhere; }
+  #auditTable td.audit-empty { display: none; }
+  #auditTable td[data-label]::before { content: attr(data-label) ": "; font-weight: 600; }
+  /* The indent of a change within its action: a left border, not colour alone. */
+  #auditBody .audit-child { border-left: 4px solid var(--lumen-primary); margin-left: .75rem; }
+  #auditBody .audit-child > td:first-child { padding-left: .25rem; }
+}
+</style>
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/user-search.js') }}"></script>
+<script>
+(function () {
+  // Filters, paging and order all live in the query string, which is also what the API takes.
+  const FILTERS = ['target', 'id', 'actor', 'key', 'involves', 'q', 'from', 'to'];
+  const PICKED = ['user', 'project', 'group'];  // targets whose id is chosen from a typeahead
+  const params = new URLSearchParams(location.search);
+  const state = {};
+  FILTERS.forEach(k => { state[k] = params.get(k) || ''; });
+  let page = Math.max(1, parseInt(params.get('page') || '1', 10) || 1);
+  let perPage = parseInt(params.get('per_page') || '25') || 25;
+  let order = params.get('order') === 'asc' ? 'asc' : 'desc';
+  let labelsFilled = false;
+  // Only the newest request may draw the table: an older one that answers late is dropped.
+  let loadSeq = 0;
+
+  const $ = id => document.getElementById(id);
+  const tbody = $('auditBody');
+  const rangeLabel = $('rangeLabel');
+  const paginationEl = $('pagination');
+  const timeHeader = $('timeHeader');
+  const errEl = $('f-error');
+  const loadError = $('loadError');
+
+  // The picked uuid of each typeahead; typing again clears it.
+  const picked = { actor: '', involves: '', id: '' };
+  // The visible label of each applied uuid (state.actor, state.involves, state.id), so
+  // that redrawing the controls from the applied filters shows what they really hold.
+  const applied = { actor: '', involves: '', id: '' };
+  const PICKERS = ['actor', 'involves', 'id'];
+
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  // ── Filter controls ────────────────────────────────────────────────────
+  function pickerSetup(name, searchUrl) {
+    const input = $('f-' + name);
+    const opts = { inputId: 'f-' + name, listId: 'f-' + name + '-list', searchUrl,
+                   onChoose: (email, item) => { picked[name] = item.id; } };
+    opts.search = initUserSearch(opts);
+    input.addEventListener('input', () => { picked[name] = ''; });
+    return opts;
+  }
+  const pickers = {};
+  PICKERS.forEach(name => { pickers[name] = pickerSetup(name, '/admin/api/users/search?q='); });
+  const idSearch = pickers.id;
+
+  function showIdControls() {
+    const target = $('f-target').value;
+    $('f-model-box').hidden = target !== 'model';
+    $('f-id-box').hidden = !target || target === 'model';
+    const labels = { user: 'User', project: 'Project', group: 'Group', key: 'Key ID', config: 'Config section' };
+    $('f-id-label').textContent = labels[target] || 'ID';
+    $('f-id').placeholder = PICKED.includes(target) ? 'Type a name…' : '';
+    // A key id or config section is typed, not picked: then the field is a plain text box.
+    const combo = { role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': 'false', 'aria-controls': 'f-id-list' };
+    Object.entries(combo).forEach(([name, value]) => {
+      if (PICKED.includes(target)) $('f-id').setAttribute(name, value);
+      else $('f-id').removeAttribute(name);
+    });
+    // A search still pending for the previous target must not offer its results for this one.
+    idSearch.search.reset();
+    idSearch.searchUrl = target === 'user' ? '/admin/api/users/search?q='
+      : PICKED.includes(target) ? `/admin/api/audit/targets?type=${target}&q=`
+      : '';
+  }
+  function showActorControls() { $('f-actor-box').hidden = $('f-actor-mode').value !== 'user'; }
+
+  // Redraw every control from the applied filters: each picker's uuid with its label.
+  function setControls() {
+    PICKERS.forEach(name => pickers[name].search.reset());
+    $('f-target').value = state.target;
+    $('f-actor-mode').value = state.actor === 'system' ? 'system' : state.actor ? 'user' : '';
+    picked.actor = state.actor === 'system' ? '' : state.actor;
+    $('f-actor').value = picked.actor ? applied.actor : '';
+    picked.involves = state.involves;
+    $('f-involves').value = picked.involves ? applied.involves : '';
+    picked.id = PICKED.includes(state.target) ? state.id : '';
+    $('f-id').value = PICKED.includes(state.target) ? (picked.id ? applied.id : '') : state.id;
+    const model = state.target === 'model' ? state.id : '';
+    // A bookmarked model that is gone from the list keeps its option, so Apply still sends it.
+    if (model && ![...$('f-model').options].some(o => o.value === model)) $('f-model').add(new Option(model, model));
+    $('f-model').value = model;
+    $('f-key').value = state.key;
+    $('f-q').value = state.q;
+    $('f-from').value = state.from;
+    $('f-to').value = state.to;
+    showActorControls();
+    showIdControls();
+  }
+
+  // After a load, name the users, projects and groups the filters hold (they are uuids in the URL).
+  function fillPickerLabels(refs) {
+    if (labelsFilled) return;
+    labelsFilled = true;
+    const label = ref => ref ? (ref.email || ref.name) : '';
+    applied.actor = state.actor && state.actor !== 'system' ? label(refs['user:' + state.actor]) : '';
+    applied.involves = state.involves ? label(refs['user:' + state.involves]) : '';
+    applied.id = PICKED.includes(state.target) && state.id ? label(refs[state.target + ':' + state.id]) : '';
+    // Only where the control still holds the applied uuid: never relabel a newer pick.
+    PICKERS.forEach(name => {
+      if (picked[name] && picked[name] === state[name]) $('f-' + name).value = applied[name];
+    });
+  }
+
+  function readControls() {
+    const target = $('f-target').value;
+    const mode = $('f-actor-mode').value;
+    const next = {
+      target,
+      id: target === 'model' ? $('f-model').value
+        : PICKED.includes(target) ? picked.id : target ? $('f-id').value.trim() : '',
+      actor: mode === 'system' ? 'system' : mode === 'user' ? picked.actor : '',
+      key: $('f-key').value.trim(),
+      involves: picked.involves,
+      q: $('f-q').value.trim(),
+      from: $('f-from').value,
+      to: $('f-to').value,
+    };
+    // Text typed into a typeahead but never picked from its list names nobody.
+    const unpicked = [
+      mode === 'user' && $('f-actor').value.trim() && !picked.actor,
+      $('f-involves').value.trim() && !picked.involves,
+      PICKED.includes(target) && $('f-id').value.trim() && !picked.id,
+    ].some(Boolean);
+    return unpicked ? null : next;
+  }
+
+  $('f-actor-mode').addEventListener('change', showActorControls);
+  $('f-target').addEventListener('change', () => {
+    $('f-id').value = ''; picked.id = ''; showIdControls();
+  });
+  $('auditFilters').addEventListener('submit', e => {
+    e.preventDefault();
+    const next = readControls();
+    if (!next) {
+      errEl.textContent = 'Choose each user, project or group from its list of suggestions.';
+      errEl.hidden = false;
+      return;
+    }
+    errEl.hidden = true;
+    Object.assign(state, next);
+    // The labels now on screen are the ones these uuids were picked with.
+    PICKERS.forEach(name => { applied[name] = picked[name] ? $('f-' + name).value : ''; });
+    page = 1;
+    load();
+  });
+  $('f-clear').addEventListener('click', () => {
+    FILTERS.forEach(k => { state[k] = ''; });
+    PICKERS.forEach(name => { applied[name] = ''; });
+    errEl.hidden = true;
+    setControls();
+    page = 1;
+    load();
+  });
+
+  // A filter clicked in the table is added to the applied filters; anything edited in the
+  // form but not applied is dropped, so every control again shows what the request sends.
+  function applyFilter(changes, focusId) {
+    Object.assign(state, changes);
+    errEl.hidden = true;
+    setControls();
+    page = 1;
+    load();
+    $(focusId).focus();
+  }
+  function applyId(target, id, ref) {
+    applied.id = PICKED.includes(target) ? (ref.email || ref.name) : '';
+    applyFilter({ target, id }, 'f-target');
+  }
+
+  // ── Rendering ──────────────────────────────────────────────────────────
+  // A reference as text, or as a link when it still resolves. Never innerHTML:
+  // names and values are user-supplied.
+  function refNode(ref) {
+    if (!ref.url) return el('span', '', ref.name);
+    const a = el('a', '', ref.name);
+    a.href = ref.url;
+    return a;
+  }
+
+  const TOKEN = /\[(user|project|group):([^\]\s]+)\]/g;
+  function valueNodes(text, refs) {
+    const nodes = [];
+    let last = 0;
+    for (const m of text.matchAll(TOKEN)) {
+      if (m.index > last) nodes.push(document.createTextNode(text.slice(last, m.index)));
+      const ref = refs[m[1] + ':' + m[2]];
+      nodes.push(ref ? refNode(ref) : document.createTextNode(m[0]));
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) nodes.push(document.createTextNode(text.slice(last)));
+    return nodes;
+  }
+
+  function cell(label, cls) {
+    const td = el('td', cls);
+    td.dataset.label = label;
+    return td;
+  }
+  // Empty cells are left out of the stacked (phone) layout.
+  function finish(td) {
+    if (!td.childNodes.length) td.classList.add('audit-empty');
+    return td;
+  }
+
+  async function copyText(text) {
+    if (navigator.clipboard) return navigator.clipboard.writeText(text);
+    const ta = el('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    if (!ok) throw new Error('copy failed');
+  }
+
+  function whoCell(entry, refs) {
+    const td = cell('Who');
+    if (!entry.actor) { td.appendChild(el('span', 'text-muted', 'System')); return td; }
+    const ref = refs[entry.actor];
+    td.appendChild(refNode(ref));
+    if (ref.email) { td.appendChild(el('br')); td.appendChild(el('span', 'text-muted small', ref.email)); }
+    return td;
+  }
+
+  // ``parentRef``: the object of the action a change belongs to; a change to that same
+  // object names it again but leaves its controls to the action's row.
+  function idCell(entry, refs, parentRef) {
+    const td = cell('ID');
+    if (!entry.ref) return finish(td);
+    const ref = refs[entry.ref];
+    td.appendChild(refNode(ref));
+    // Only what still exists can be filtered on: an erased user or a deleted thing is plain text.
+    if (!entry.id || (!ref.url && ref.type !== 'config') || entry.ref === parentRef) return td;
+    const filter = el('button', 'btn btn-link btn-sm ms-1');
+    filter.type = 'button';
+    filter.setAttribute('aria-label', `Show changes to ${entry.target} ${ref.name}`);
+    filter.appendChild(el('i', 'bi bi-funnel')).setAttribute('aria-hidden', 'true');
+    filter.addEventListener('click', () => applyId(entry.target, entry.id, ref));
+    td.appendChild(filter);
+    if (entry.target === 'config' || entry.target === 'model') return td;  // the name is the id
+    const copy = el('button', 'btn btn-link btn-sm ms-1');
+    copy.type = 'button';
+    copy.setAttribute('aria-label', `Copy ${entry.target} ID of ${ref.name}`);
+    copy.appendChild(el('i', 'bi bi-clipboard')).setAttribute('aria-hidden', 'true');
+    copy.addEventListener('click', async () => {
+      let msg = 'ID copied to clipboard';
+      let ok = true;
+      try { await copyText(entry.id); } catch (_) { msg = 'Copy failed'; ok = false; }
+      // A check (or a cross) in place of the clipboard for a moment, for sighted users.
+      copy.firstChild.className = ok ? 'bi bi-check2' : 'bi bi-x';
+      setTimeout(() => { copy.firstChild.className = 'bi bi-clipboard'; }, 2000);
+      const status = $('copyStatus');
+      status.textContent = '';
+      setTimeout(() => { status.textContent = msg; }, 50);
+    });
+    td.appendChild(copy);
+    return td;
+  }
+
+  // A key that names a user, project or group shows the names (with their links) and
+  // gets a separate filter button; the filter always sends the key as stored.
+  function keyCell(entry, refs) {
+    const td = cell('Key');
+    if (!entry.key) return finish(td);
+    const filter = () => applyFilter({ key: entry.key }, 'f-key');
+    if (!/\[(user|project|group):[^\]\s]+\]/.test(entry.key)) {
+      const btn = el('button', 'btn btn-link btn-sm audit-key', entry.key);
+      btn.type = 'button';
+      btn.setAttribute('aria-label', `Show changes with key ${entry.key}`);
+      btn.addEventListener('click', filter);
+      td.appendChild(btn);
+      return td;
+    }
+    const span = el('span', 'audit-key');
+    span.append(...valueNodes(entry.key, refs));
+    td.appendChild(span);
+    const btn = el('button', 'btn btn-link btn-sm ms-1');
+    btn.type = 'button';
+    btn.setAttribute('aria-label', `Show changes with key ${span.textContent}`);
+    btn.appendChild(el('i', 'bi bi-funnel')).setAttribute('aria-hidden', 'true');
+    btn.addEventListener('click', filter);
+    td.appendChild(btn);
+    return td;
+  }
+
+  function valueCell(label, text, refs) {
+    const td = cell(label, 'audit-value');
+    if (text) td.append(...valueNodes(text, refs));
+    return finish(td);
+  }
+
+  function rowFor(entry, refs, parent) {
+    const child = Boolean(parent);
+    const tr = el('tr', child ? 'audit-child' : 'audit-action');
+    // A change has no time of its own: its first cell carries no "Time:" label when stacked.
+    const time = child ? el('td', 'text-nowrap') : cell('Time', 'text-nowrap');
+    if (child) {
+      time.appendChild(el('span', 'text-muted', '└')).setAttribute('aria-hidden', 'true');
+      time.appendChild(el('span', 'visually-hidden', 'Change in the action above'));
+    } else {
+      const span = el('span', 'local-datetime');
+      span.dataset.utc = entry.time;
+      time.appendChild(span);
+    }
+    tr.appendChild(time);
+    tr.appendChild(child ? finish(cell('Who')) : whoCell(entry, refs));
+    tr.appendChild(cell('Target')).textContent = entry.target;
+    tr.appendChild(idCell(entry, refs, parent && parent.ref));
+    tr.appendChild(keyCell(entry, refs));
+    tr.appendChild(valueCell('Old value', entry.old_value, refs));
+    tr.appendChild(valueCell('New value', entry.new_value, refs));
+    tr.appendChild(valueCell('Note', entry.note, refs));
+    return tr;
+  }
+
+  // Every disclosure button on the page, so Expand all / Collapse all can drive them.
+  let toggles = [];
+  function setExpanded(btn, open) {
+    btn.setAttribute('aria-expanded', String(open));
+    btn.querySelector('.audit-caret').textContent = open ? '▾' : '▸';
+    btn.getAttribute('aria-controls').split(' ').forEach(id => { $(id).hidden = !open; });
+  }
+
+  function renderRows(data) {
+    tbody.replaceChildren();
+    toggles = [];
+    if (!data.actions.length) {
+      const td = el('td', 'text-center text-muted py-3', 'No audit log entries match.');
+      td.colSpan = 8;
+      tbody.appendChild(el('tr')).appendChild(td);
+      return;
+    }
+    data.actions.forEach((action, i) => {
+      const tr = rowFor(action, data.refs, null);
+      tbody.appendChild(tr);
+      if (!action.children.length) return;
+      const ids = action.children.map((_, j) => `audit-${i}-${j}`);
+      const btn = el('button', 'btn btn-sm btn-outline-secondary audit-toggle d-block mt-1');
+      btn.type = 'button';
+      btn.setAttribute('aria-controls', ids.join(' '));
+      btn.appendChild(el('span', 'audit-caret', '▸')).setAttribute('aria-hidden', 'true');
+      const n = action.children.length;
+      btn.append(` ${n} change${n === 1 ? '' : 's'}`);
+      btn.addEventListener('click', () => setExpanded(btn, btn.getAttribute('aria-expanded') !== 'true'));
+      tr.firstChild.appendChild(btn);
+      action.children.forEach((child, j) => {
+        const row = rowFor(child, data.refs, action);
+        row.id = ids[j];
+        if (data.filtered) {
+          row.classList.add(child.match ? 'audit-match' : 'audit-dim');
+          if (child.match) row.firstChild.appendChild(el('span', 'badge text-bg-dark ms-1', 'match'));
+        }
+        tbody.appendChild(row);
+      });
+      toggles.push(btn);
+      // Filtered, an action opens on the changes that matched; otherwise it starts collapsed.
+      setExpanded(btn, data.filtered && action.children.some(c => c.match));
+    });
+    window.renderLocalDatetimes(tbody);
+  }
+  $('expandAll').addEventListener('click', () => toggles.forEach(b => setExpanded(b, true)));
+  $('collapseAll').addEventListener('click', () => toggles.forEach(b => setExpanded(b, false)));
+
+  function renderPagination(total) {
+    paginationEl.replaceChildren();
+    // Past the last page of a log that now fits on one, page 1 still gets a button back.
+    const pages = Math.max(1, Math.ceil(total / perPage));
+    if (pages === 1 && page <= 1) return;
+    const btn = (p, label, disabled, active, aria) => {
+      const b = el('button', `btn btn-sm ${active ? 'btn-primary' : 'btn-outline-secondary'}`, String(label));
+      b.type = 'button';
+      b.disabled = disabled;
+      if (aria) b.setAttribute('aria-label', aria);
+      if (active) b.setAttribute('aria-current', 'page');
+      // The clicked button is about to be redrawn: keep focus on the table it pages.
+      b.addEventListener('click', () => { page = p; load(); $('auditTable').focus(); });
+      paginationEl.appendChild(b);
+    };
+    const gap = () => paginationEl.appendChild(el('span', 'px-1 text-muted', '…'));
+    btn(Math.min(page - 1, pages), '«', page <= 1, false, 'Previous page');
+    const center = Math.min(page, pages);
+    const start = Math.max(1, center - 3), end = Math.min(pages, center + 3);
+    if (start > 1) { btn(1, 1, false, false); if (start > 2) gap(); }
+    for (let p = start; p <= end; p++) btn(p, p, false, p === page);
+    if (end < pages) { if (end < pages - 1) gap(); btn(pages, pages, false, false); }
+    btn(Math.min(page + 1, pages), '»', page >= pages, false, 'Next page');
+  }
+
+  function query() {
+    const p = new URLSearchParams({ page, per_page: perPage, order });
+    FILTERS.forEach(k => { if (state[k]) p.set(k, state[k]); });
+    return p;
+  }
+
+  // A date picked in the browser covers that local day: send its bounds in UTC.
+  // null when the bound falls outside years 1 to 9999: there is nothing beyond it to leave out.
+  const DATE = /^\d{4}-\d{2}-\d{2}$/;
+  // YYYY-MM-DD and a day that exists: 2026-02-31 would otherwise roll over into March.
+  function validDay(value) {
+    if (!DATE.test(value)) return false;
+    const [y, m, d] = value.split('-').map(Number);
+    const dt = new Date(0);
+    dt.setUTCFullYear(y, m - 1, d);
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+  }
+  function localDayStart(value, plusDays) {
+    const [y, m, d] = value.split('-').map(Number);
+    const dt = new Date(2000, 0, 1);
+    dt.setFullYear(y, m - 1, d + plusDays);  // unlike new Date(y, …), keeps years 0–99 as written
+    const year = dt.getUTCFullYear();
+    return year < 1 || year > 9999 ? null : dt.toISOString();
+  }
+
+  function load() {
+    // A date that is not a real YYYY-MM-DD day (a hand-edited URL) is dropped, and the page says so.
+    const bad = ['from', 'to'].filter(k => state[k] && !validDay(state[k]));
+    bad.forEach(k => { state[k] = ''; $('f-' + k).value = ''; });
+    if (bad.length) {
+      errEl.textContent = 'Ignored a date that is not a valid day in the form YYYY-MM-DD.';
+      errEl.hidden = false;
+    }
+    const p = query();
+    history.replaceState(null, '', '?' + p.toString());
+    [['from', 0], ['to', 1]].forEach(([k, plus]) => {
+      const bound = state[k] && localDayStart(state[k], plus);
+      if (bound) p.set(k, bound); else p.delete(k);
+    });
+    timeHeader.classList.toggle('sort-asc', order === 'asc');
+    timeHeader.classList.toggle('sort-desc', order === 'desc');
+    timeHeader.setAttribute('aria-sort', order === 'asc' ? 'ascending' : 'descending');
+    $('sortToggle').textContent = order === 'asc' ? 'Oldest first' : 'Newest first';
+    $('captionOrder').textContent = order === 'asc' ? 'oldest action first' : 'newest action first';
+    const seq = ++loadSeq;
+    fetch('/admin/api/audit?' + p.toString())
+      .then(r => r.ok ? r.json() : Promise.reject(r))
+      .then(data => {
+        if (seq !== loadSeq) return;
+        loadError.hidden = true;
+        perPage = data.per_page;
+        page = data.page;
+        $('perPage').value = String(perPage);
+        const first = (data.page - 1) * data.per_page + 1;
+        const last = Math.min(data.page * data.per_page, data.total);
+        rangeLabel.textContent = !data.total ? 'No actions found'
+          : !data.actions.length ? `Page ${data.page.toLocaleString()} is past the last of ${data.total.toLocaleString()} actions`
+          : `Showing ${first.toLocaleString()} to ${last.toLocaleString()} of ${data.total.toLocaleString()} actions`;
+        fillPickerLabels(data.refs);
+        renderRows(data);
+        renderPagination(data.total);
+      })
+      .catch(() => {
+        if (seq !== loadSeq) return;
+        rangeLabel.textContent = '';
+        loadError.textContent = 'Failed to load the audit log.';
+        loadError.hidden = false;
+        tbody.replaceChildren();
+        toggles = [];
+        paginationEl.replaceChildren();
+      });
+  }
+
+  function flipOrder() { order = order === 'desc' ? 'asc' : 'desc'; page = 1; load(); }
+  timeHeader.addEventListener('click', flipOrder);
+  timeHeader.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); flipOrder(); } });
+  $('sortToggle').addEventListener('click', flipOrder);
+  // On a phone the header row is hidden and the toolbar button sorts: keep focus off the header.
+  const phone = window.matchMedia('(max-width: 767.98px)');
+  const headerFocus = () => { timeHeader.tabIndex = phone.matches ? -1 : 0; };
+  phone.addEventListener('change', headerFocus);
+  headerFocus();
+  $('perPage').addEventListener('change', () => { perPage = parseInt($('perPage').value); page = 1; load(); });
+
+  setControls();
+  load();
+})();
+</script>
+{% endblock %}
