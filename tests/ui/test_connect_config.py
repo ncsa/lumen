@@ -130,18 +130,35 @@ def test_config_fills_only_an_unset_read_rate(app, connect_page):
     )
 
 
-def test_config_leaves_out_embedding_models(app, connect_page, test_model):
-    """OpenCode chats, so an embedding model is not in its config; chat models are."""
+@pytest.mark.parametrize("kind", ["embedding", "decision"])
+def test_config_leaves_out_embedding_models(app, connect_page, test_model, kind):
+    """OpenCode chats, so an embedding or decision model is not in its config; chat models are."""
     _add_model(
         app,
         model_name="embed-model",
         input_cost_per_million=0.1,
         output_cost_per_million=0,
         input_modalities=["text"],
-        output_modalities=["embedding"],
+        output_modalities=[kind],
     )
     models, _ = _generated(connect_page)
     assert set(models) == {test_model["model_name"]}
+
+
+def test_decision_model_examples_use_systemone(app, connect_page):
+    """A decision model only answers /v1/systemone, so its examples call that
+    route instead of chat, and the R tab says it is not covered."""
+    _add_model(app, model_name="judge-model", input_cost_per_million=0.1, output_cost_per_million=0,
+               input_modalities=["text"], output_modalities=["decision"])
+    connect_page.goto(f"{ORIGIN}/connect")
+    connect_page.select_option("#connect-model", "judge-model")
+
+    curl = connect_page.text_content("#examples-curl")
+    python = connect_page.text_content("#examples-python")
+    assert "/systemone" in curl and '"model": "judge-model"' in curl
+    assert "/systemone" in python and "requests.post(" in python
+    assert "chat/completions" not in curl + python
+    assert "aren't covered by the R examples" in connect_page.text_content("#examples-r")
 
 
 def test_config_with_only_embedding_models_uses_the_placeholder(app, connect_page):
@@ -194,6 +211,14 @@ def _copilot_models(app, page):
             ModelConfig(
                 model_name="cp-audio-only", context_window=8192, max_output_tokens=1024,
                 input_modalities=["audio"], **common,
+            ),
+            ModelConfig(
+                model_name="cp-embedding", context_window=8192,
+                input_modalities=["text"], output_modalities=["embedding"], **common,
+            ),
+            ModelConfig(
+                model_name="cp-decision", context_window=16384,
+                input_modalities=["text", "image"], output_modalities=["decision"], **common,
             ),
         ])
         db.session.flush()
@@ -256,6 +281,8 @@ def test_copilot_model_without_max_output_tokens(app, connect_page):
 def test_copilot_lists_canonical_text_models_only(app, connect_page, test_model):
     _, models = _copilot_models(app, connect_page)
     assert "cp-audio-only" not in models
+    assert "cp-embedding" not in models
+    assert "cp-decision" not in models
     assert "cp-reasoning-old" not in models
     with app.app_context():
         canonical = set(db.session.execute(db.select(ModelConfig.model_name)).scalars())
@@ -264,3 +291,15 @@ def test_copilot_lists_canonical_text_models_only(app, connect_page, test_model)
                            test_model["model_name"]}
     assert all("alias of" not in m["name"] for m in models.values())
     assert all(m["provider"] == "lumen" for m in models.values())
+
+
+@pytest.mark.parametrize("kind", ["embedding", "decision"])
+def test_copilot_with_only_input_only_models_uses_the_placeholder(app, connect_page, kind):
+    _add_model(
+        app,
+        model_name="non-chat-model",
+        input_cost_per_million=0.1,
+        output_cost_per_million=0,
+        output_modalities=[kind],
+    )
+    assert [m["id"] for m in _copilot(connect_page)["models"]] == ["MODEL"]

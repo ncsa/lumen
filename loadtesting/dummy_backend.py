@@ -99,6 +99,53 @@ def embeddings():
     })
 
 
+def _uniform(labels):
+    return {str(label): round(1 / len(labels), 6) for label in labels} if labels else {}
+
+
+@app.post("/v1/systemone")
+def systemone():
+    # Every option is equally likely; dummy models make no real decisions.
+    state = request.json.get("state", "")
+    questions = request.json.get("questions") or {}
+    answers = {}
+    for qid, q in questions.items():
+        kind = q.get("type")
+        criteria = q.get("criteria") or {}
+        if kind == "choice":
+            answers[qid] = {"type": "choice", "choice": next(iter(criteria), None),
+                            "confidence": 0.0, "probabilities": _uniform(list(criteria))}
+        elif kind == "score":
+            answers[qid] = {"type": "score", "score": max(len(criteria) - 1, 0) / 2, "confidence": 0.0,
+                            "legend": {str(i): c for i, c in enumerate(criteria)},
+                            "probabilities": _uniform(range(len(criteria)))}
+        else:
+            answers[qid] = {"type": "noul", "noul": 0.5}
+    input_tokens = len(json.dumps([state, questions])) // 4 or 1
+    return jsonify({"model": "dummy", "answers": answers,
+                    "usage": {"input_tokens": input_tokens, "output_tokens": 0}})
+
+
+@app.post("/v1/decisions")
+def decisions():
+    # OpenAI Decisions API stub: answers every question deterministically.
+    inp = request.json.get("input", "")
+    questions = request.json.get("questions") or []
+    answers = []
+    for q in questions:
+        kind = q.get("type", "predicate")
+        if kind == "choice":
+            options = q.get("options") or []
+            answers.append({"type": "choice", "answer": options[0] if options else None})
+        elif kind == "score":
+            answers.append({"type": "score", "answer": 0.5})
+        else:
+            answers.append({"type": kind, "answer": False})
+    input_tokens = len(json.dumps([inp, questions])) // 4 or 1
+    return jsonify({"model": "dummy", "answers": answers,
+                    "usage": {"input_tokens": input_tokens, "output_tokens": 0}})
+
+
 def main():
     app.run(host="0.0.0.0", port=9999)
 

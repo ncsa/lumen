@@ -297,6 +297,37 @@ def test_embeddings_bills_hot_locks_last(
     assert _logged_key(app) == key_id
 
 
+@pytest.mark.parametrize("path, body", [
+    ("/v1/systemone", {"state": "hello", "questions": {"q": {"type": "noul", "instructions": "Is it a greeting?"}}}),
+    ("/v1/decisions", {"input": "hello", "questions": [{"type": "predicate", "instructions": "Is it a greeting?"}]}),
+], ids=["systemone", "decisions"])
+def test_systemone_bills_hot_locks_last(
+    app, client, monkeypatch, test_user, test_model, test_model_endpoint, api_key, fresh_rate_limit, cutover,
+    path, body,
+):
+    from lumen.services import model_cache
+    from tests.routes.test_api_auth import _set_model_flag
+    token, key_id = api_key
+    _own_limit(app, test_user["id"])
+    with app.app_context():
+        _set_model_flag(app, test_model, output_modalities=["decision"])
+    model_cache.refresh(app)
+    response = {"model": "upstream", "answers": {"q": {"type": "noul", "noul": 0.9}},
+                "usage": {"input_tokens": 3, "output_tokens": 0}}
+
+    with _writes(app) as log:
+        _capturing_openai(monkeypatch, routes, _upstream(log, response))
+        resp = client.post(
+            path,
+            headers={"Authorization": f"Bearer {token}"},
+            json={"model": test_model["model_name"], **body},
+        )
+        assert resp.status_code == HTTPStatus.OK
+    assert _billing(log) == (CUTOVER_API_BILLING if cutover else API_BILLING)
+    assert _marker(app) is (True if cutover else None)
+    assert _logged_key(app) == key_id
+
+
 def test_chat_stream_bills_hot_locks_last(app, auth_client, test_user, test_model, test_model_endpoint, cutover):
     """Billing commits before the conversation is written, in its own transaction.
 
