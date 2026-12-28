@@ -228,7 +228,7 @@
     const target = $('f-target').value;
     $('f-model-box').hidden = target !== 'model';
     $('f-id-box').hidden = !target || target === 'model';
-    const labels = { user: 'User', project: 'Project', group: 'Group', key: 'Key ID', config: 'Config section' };
+    const labels = { user: 'User', project: 'Project', group: 'Group', key: 'Key ID', config: 'Config section', system: 'Component' };
     $('f-id-label').textContent = labels[target] || 'ID';
     $('f-id').placeholder = PICKED.includes(target) ? 'Type a name…' : '';
     // A key id or config section is typed, not picked: then the field is a plain text box.
@@ -413,14 +413,14 @@
     const ref = refs[entry.ref];
     td.appendChild(refNode(ref));
     // Only what still exists can be filtered on: an erased user or a deleted thing is plain text.
-    if (!entry.id || (!ref.url && ref.type !== 'config') || entry.ref === parentRef) return td;
+    if (!entry.id || (!ref.url && ref.type !== 'config' && ref.type !== 'system') || entry.ref === parentRef) return td;
     const filter = el('button', 'btn btn-link btn-sm ms-1');
     filter.type = 'button';
     filter.setAttribute('aria-label', `Show changes to ${entry.target} ${ref.name}`);
     filter.appendChild(el('i', 'bi bi-funnel')).setAttribute('aria-hidden', 'true');
     filter.addEventListener('click', () => applyId(entry.target, entry.id, ref));
     td.appendChild(filter);
-    if (entry.target === 'config' || entry.target === 'model') return td;  // the name is the id
+    if (entry.target === 'config' || entry.target === 'model' || entry.target === 'system') return td;  // the name is the id
     const copy = el('button', 'btn btn-link btn-sm ms-1');
     copy.type = 'button';
     copy.setAttribute('aria-label', `Copy ${entry.target} ID of ${ref.name}`);

@@ -202,6 +202,9 @@ def _deny_request(req: AuthRequest, reason: str, from_status: str = "pending") -
     if result.rowcount == 0:
         db.session.rollback()
         return False
+    target = g.get("entity") or (db.session.get(Entity, req.entity_id) if req.entity_id else None)
+    if target is not None:
+        record_audit(target, "oauth_consent", None, "denied", note=f"{req.flow}, {req.client_id}")
     db.session.commit()
     return True
 
@@ -526,6 +529,8 @@ def consent():
             return _result_page("Already handled",
                                 "This request was already approved, denied, or has expired.")
 
+        record_audit(project or g.entity, "oauth_consent", None, "approved", note=f"{req.flow}, {req.client_id}")
+
         if req.flow == "code":
             auth_code = secrets.token_urlsafe(32)
             req.auth_code_hash = _token_hash(auth_code)
@@ -554,6 +559,7 @@ def consent():
         db.session.rollback()
         return _result_page("Already handled",
                             "This request was already approved, denied, or has expired.")
+    record_audit(g.entity, "oauth_consent", None, "denied", note=f"{req.flow}, {req.client_id}")
     db.session.commit()
     if req.flow == "code":
         query = {"error": "access_denied"}

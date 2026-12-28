@@ -41,6 +41,11 @@ def test_actor_and_parent_are_restrict_and_target_is_checked(pg_migrated):
         # A user who still has audit rows cannot be deleted, nor a parent that still has children.
         _refused(conn, "DELETE FROM entities WHERE id = :a", {"a": actor}, "audit_logs")
         _refused(conn, "DELETE FROM audit_logs WHERE id = :p", {"p": parent}, "audit_logs_part_of_fkey")
+        # The new system target is allowed; unknown targets are refused.
+        conn.execute(text(
+            "INSERT INTO audit_logs (created_at, target, target_ref, key)"
+            " VALUES (now() AT TIME ZONE 'utc', 'system', 'database', 'upgrade')"
+        ))
         _refused(conn, "INSERT INTO audit_logs (created_at, target, key) VALUES (now() AT TIME ZONE 'utc', 'chat', 'x')",
                  {}, "ck_audit_logs_target")
         outer.rollback()  # the database is shared by the session: leave nothing behind

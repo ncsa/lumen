@@ -87,7 +87,7 @@ def _id_clause(target, ref):
         # An id is only meaningful with its kind: a bare one would match any kind of ref,
         # including a stored uuid of a user who no longer exists.
         return false()
-    if target == "config":
+    if target in ("config", "system"):
         return AuditLog.target_ref.startswith(ref, autoescape=True)
     if target == "user":
         target_user = _user_uuid(ref)
@@ -185,6 +185,8 @@ def _resolve_refs(wanted):
             }
     for path in by_type.get("config", ()):
         found[f"config:{path}"] = {"type": "config", "name": path, "url": None}
+    for name in by_type.get("system", ()):
+        found[f"system:{name}"] = {"type": "system", "name": name, "url": None}
 
     refs = {}
     for kind, ref in wanted:
@@ -251,6 +253,7 @@ _TARGET_LABELS = {
     "key": "API key",
     "model": "Model",
     "config": "Config",
+    "system": "System",
 }
 
 
@@ -285,6 +288,8 @@ def _describe_action(action):
             return "User login"
         if key == "active":
             return "User activated" if new == "on" else "User deactivated"
+        if key == "name":
+            return "User name updated"
         if key == "groups":
             return "User groups updated"
         if key == "group":
@@ -294,11 +299,13 @@ def _describe_action(action):
                 return "Project member added"
             return "Project member removed" if new is None else "Project member role changed"
         if key == "coins_left":
-            return "User coins reset"
+            return "Initial coin balance set" if note == "initial balance" else "User coins reset"
         if key in _POOL_KEYS:
             return "User coin pool updated"
         if key in _CONSENT_KEYS:
             return "Model acknowledged"
+        if key == "oauth_consent":
+            return "OAuth request approved" if new == "approved" else "OAuth request denied"
         if key == "conversation":
             return "Conversation deleted"
         if key == "conversations":
@@ -339,6 +346,8 @@ def _describe_action(action):
             return "Project coin pool updated"
         if key in _CONSENT_KEYS:
             return "Model acknowledged"
+        if key == "oauth_consent":
+            return "OAuth request approved" if new == "approved" else "OAuth request denied"
         return "Project updated"
 
     if target == "key":
@@ -362,9 +371,19 @@ def _describe_action(action):
             return "Model deleted"
         if key == "reassigned to":
             return "Model history reassigned"
-        if key in ("owner", "access") or (key == "updated" and child_keys and child_keys <= {"owner", "access"}):
+        if key in ("owner", "access") or (key == "updated" and "owner" in child_keys
+                                          and child_keys <= {"owner", "access", "disabled"}):
             return "Model access changed"
         return "Model updated"
+
+    if target == "system":
+        if key in ("upgrade", "schema"):
+            return "Database upgraded"
+        if key == "backfill-aggregate":
+            return "Aggregate backfilled"
+        if key == "check-stats --fix":
+            return "Stats drift repaired"
+        return "System updated"
 
     return f"{_TARGET_LABELS.get(target, target.capitalize())} updated"
 

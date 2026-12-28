@@ -28,12 +28,22 @@ from sqlalchemy.pool import NullPool
 from lumen.models.api_key import APIKey
 from lumen.models.entity import Entity
 from lumen.models.entity_stat import EntityStat
+from lumen.models.group import Group
+from lumen.models.group_member import GroupMember
 from lumen.models.model_alias import ModelAlias
 from lumen.models.model_config import ModelConfig, is_embedding_model
 from lumen.models.model_endpoint import ModelEndpoint
 from lumen.models.model_stat import ModelStat
 from lumen.models.request_log import RequestLog
-from lumen.services.audit import _list_key, audit_action, record_audit, record_changes, text_change
+from lumen.services.audit import (
+    ERASED_USER_TOKEN,
+    SYSTEM,
+    _list_key,
+    audit_action,
+    record_audit,
+    record_changes,
+    text_change,
+)
 from lumen.services.erasure import (
     _erase_dependents,
     _ghost_keys,
@@ -1029,6 +1039,8 @@ def _check_stats(fix):
         db.session.rollback()
         click.echo("model_stats and entity_stats match request_logs.")
     elif fix:
+        record_audit(("system", "stats"), "check-stats --fix", None,
+                     f"{len(drift)} row{'' if len(drift) == 1 else 's'} repaired", actor=SYSTEM)
         db.session.commit()
         click.echo(f"Fixed {len(drift)} row(s).")
     else:
@@ -1201,9 +1213,16 @@ def _erase_entity(entity_uuid, yes):
     models = db.session.execute(
         select(ModelConfig).where(ModelConfig.owner_entity_id == entity_id).order_by(ModelConfig.model_name)
     ).scalars().all()
+    owned_groups = db.session.execute(
+        select(Group).join(GroupMember, GroupMember.group_id == Group.id)
+        .where(GroupMember.entity_id == entity_id, GroupMember.is_owner.is_(True))
+        .order_by(Group.name)
+    ).scalars().all()
     in_yaml = {m.get("name") for m in current_app.config.get("YAML_DATA", {}).get("models", [])}
+    model_was_disabled = {}
     for model in models:
         # Re-own rather than leave to ON DELETE SET NULL, which would make a private model public.
+        model_was_disabled[model.id] = bool(model.disabled)
         model.disabled = True
         model.owner_entity_id = ghost_id
         click.echo(f"  model disabled and moved to the ghost: {model.model_name}")
@@ -1214,6 +1233,17 @@ def _erase_entity(entity_uuid, yes):
     key_refs = own_key_refs(entity_id)
     deleted, moved, scrubbed = erase_audit_trail(user, ghost_id, key_refs)
     click.echo(f"  audit_logs deleted: {deleted}, moved to the ghost: {moved}, scrubbed: {scrubbed}")
+
+    # Record ownership changes on surviving models and groups using the anonymous
+    # erased-user token so no trace of the user's UUID is written.
+    ghost = db.session.get(Entity, ghost_id)
+    for model in models:
+        with audit_action(model, "updated", note="user erased", actor=SYSTEM) as action:
+            record_audit(model, "owner", ERASED_USER_TOKEN, ghost, part_of=action)
+            if not model_was_disabled[model.id]:
+                record_audit(model, "disabled", False, True, part_of=action)
+    for group in owned_groups:
+        record_audit(group, "owner", ERASED_USER_TOKEN, None, note="user erased", actor=SYSTEM)
 
     click.echo(f"  api_keys revoked, anonymised and moved to the ghost: {_ghost_keys(entity_id, ghost_id)}")
 
@@ -1592,6 +1622,17 @@ def _missing_months(conn, name, now):
     return missing
 
 
+def _format_month_range(months):
+    """Short summary of refreshed YYYY-MM strings for audit_logs."""
+    return months[0] if len(months) == 1 else f"{months[0]} .. {months[-1]} ({len(months)} months)"
+
+
+def _current_revisions():
+    """Current Alembic head revision(s) in the database, sorted; empty before the first migration."""
+    with db.engine.connect() as conn:
+        return tuple(sorted(MigrationContext.configure(conn).get_current_heads()))
+
+
 @click.command("backfill-aggregate")
 @click.option("--name", default=ENTITY_AGGREGATE, show_default=True,
               help="Continuous aggregate to materialise. Refresh bottom-up: an aggregate "
@@ -1680,6 +1721,11 @@ def backfill_aggregate_cmd(name, from_month, force):
         try:
             refreshed = _refresh_months(conn, name, start, now)
         except _RefreshFailed as failed:
+            if failed.refreshed:
+                record_audit(("system", name), "backfill-aggregate", None,
+                             _format_month_range(failed.refreshed),
+                             note="force, partial" if force else "partial", actor=SYSTEM)
+                db.session.commit()
             click.echo(f"Error: refreshing {failed.month:%Y-%m} failed: {failed.error.orig}")
             if failed.refreshed:
                 click.echo(f"  Refreshed OK: {failed.refreshed[0]} .. {failed.refreshed[-1]} "
@@ -1691,6 +1737,9 @@ def backfill_aggregate_cmd(name, from_month, force):
             raise SystemExit(1)
 
     if refreshed:
+        record_audit(("system", name), "backfill-aggregate", None,
+                     _format_month_range(refreshed), note="force" if force else None, actor=SYSTEM)
+        db.session.commit()
         click.echo(f"Backfill complete: {len(refreshed)} months refreshed "
                    f"({refreshed[0]} .. {refreshed[-1]}).")
     else:
@@ -1992,7 +2041,7 @@ REQUEST_LOGS_RETENTION_ERROR = (
 )
 
 
-def _backfill_missing_months():
+def _backfill_missing_months(refreshed=None):
     """Refresh every month of the usage aggregates that ``_missing_months`` reports.
 
     Covers ``USAGE_AGGREGATES`` in refresh order, so the entity aggregate is filled
@@ -2000,7 +2049,8 @@ def _backfill_missing_months():
     from the database is skipped. Oldest month first, each over its whole month up to
     now. Safe to re-run: it probes again and resumes at the first month still missing,
     and re-refreshing a month recomputes it from its source. Exits 1 when a month still
-    fails after the lock retries.
+    fails after the lock retries. When ``refreshed`` (a list) is given, appends
+    ``(name, months, partial)`` for each aggregate that had at least one month refreshed.
     """
     if db.engine.dialect.name != "postgresql":
         click.echo(f"Aggregate backfill: skipped, needs PostgreSQL/TimescaleDB "
@@ -2032,14 +2082,20 @@ def _backfill_missing_months():
             click.echo(f"Aggregate backfill: refreshing {len(missing)} missing or partly "
                        f"covered months of '{name}'.")
             bucket = _bucket_column(conn, name)
+            months = []
             for start, _, _ in missing:
                 try:
                     _refresh_month(conn, name, bucket, start, now)
                 except DBAPIError as exc:
+                    if months and refreshed is not None:
+                        refreshed.append((name, months, True))
                     click.echo(f"Error: refreshing {start:%Y-%m} of '{name}' failed: {exc.orig}")
                     click.echo("  Re-run 'flask upgrade' to resume at the first month still "
                                "missing.")
                     raise SystemExit(1)
+                months.append(f"{start:%Y-%m}")
+            if months and refreshed is not None:
+                refreshed.append((name, months, False))
 
 
 _EXTENSION_OWNER_SQL = text(
@@ -2103,9 +2159,27 @@ def upgrade_cmd():
     missing months. Stops at the first failure with exit 1; running it again
     resumes. This is the one-shot upgrade step that runs before the app starts.
     """
+    before = _current_revisions()
     click.echo("Applying migrations ...")
     migrate_upgrade()
+    after = _current_revisions()
     _warn_if_timescaledb_behind()
-    for step in POST_MIGRATION_STEPS:
-        step()
+    backfilled = []
+    try:
+        for step in POST_MIGRATION_STEPS:
+            if step is _backfill_missing_months:
+                step(backfilled)
+            else:
+                step()
+    finally:
+        if before != after or backfilled:
+            with audit_action(("system", "database"), "upgrade", note="upgrade", actor=SYSTEM) as action:
+                if before != after:
+                    record_audit(("system", "database"), "schema",
+                                 ", ".join(before) or None, ", ".join(after) or None, part_of=action)
+                for name, months, partial in backfilled:
+                    note = "upgrade, partial" if partial else "upgrade"
+                    record_audit(("system", name), "backfill-aggregate", None,
+                                 _format_month_range(months), note=note, part_of=action)
+            db.session.commit()
     click.echo("Upgrade complete.")

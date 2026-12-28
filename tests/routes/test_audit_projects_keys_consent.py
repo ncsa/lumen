@@ -577,9 +577,12 @@ def test_oauth_mint_overwrite_and_duplicate_revoke(app, auth_client, test_user):
     _device_key(app, auth_client, name=f"Test-User-{SECRET}", ttl=86400)
     new_expiry = _key(app, kid).expires_at
     revoked = _key(app, older_id).revoked_at
-    me = test_user["id"]
+    me, me_uuid = test_user["id"], test_user["uuid"]
+    consent = ((me, "user", me_uuid, "oauth_consent", None, "approved", "device, lumen-cli"), [])
     assert _actions(app) == [
-        _created_key(me, kid, f"[user:{test_user['uuid']}]", _ts(first_expiry), note="via OAuth"),
+        consent,
+        _created_key(me, kid, f"[user:{me_uuid}]", _ts(first_expiry), note="via OAuth"),
+        consent,
         ((me, "key", kid, "rotated", None, None, "via OAuth"), [
             (me, "key", kid, "expires_at", _ts(first_expiry), _ts(new_expiry), None),
         ]),
@@ -595,8 +598,11 @@ def test_oauth_overwrite_that_keeps_the_expiry_is_one_rotated_row(app, auth_clie
     # The approval resolves to the expiry the key already has.
     monkeypatch.setattr(oauth_routes, "key_expires_at", lambda ttl: expiry)
     _device_key(app, auth_client)
-    me = test_user["id"]
-    assert _actions(app)[1:] == [((me, "key", kid, "rotated", None, None, "via OAuth"), [])]
+    me, me_uuid = test_user["id"], test_user["uuid"]
+    assert _actions(app)[2:] == [
+        ((me, "user", me_uuid, "oauth_consent", None, "approved", "device, lumen-cli"), []),
+        ((me, "key", kid, "rotated", None, None, "via OAuth"), []),
+    ]
 
 
 def test_oauth_project_key_names_the_project(app, auth_client, test_user, project):
@@ -605,20 +611,52 @@ def test_oauth_project_key_names_the_project(app, auth_client, test_user, projec
         key = db.session.execute(select(APIKey)).scalar_one()
         kid, expires = str(key.uuid), key.expires_at
     assert _actions(app) == [
+        ((test_user["id"], "project", project["uuid"], "oauth_consent", None, "approved", "device, lumen-cli"), []),
         _created_key(test_user["id"], kid, f"[project:{project['uuid']}]", _ts(expires) or "never", note="via OAuth"),
     ]
 
 
-def test_oauth_approval_alone_and_a_denial_write_nothing(app, auth_client):
+def test_oauth_approval_denial_and_access_denial_are_recorded(app, auth_client, test_user):
+    # User denial on consent page
     body = auth_client.post("/oauth/device_authorization",
-                            data={"client_id": "lumen-cli", "name": "x", "author": "a"}).get_json()
+                            data={"client_id": "lumen-cli", "name": f"key-{SECRET}", "author": "a"}).get_json()
     page = auth_client.get(f"/device?code={body['user_code']}")
     with app.app_context():
-        req_uuid = db.session.execute(select(AuthRequest.uuid)).scalar_one()
+        req_uuid = db.session.execute(
+            select(AuthRequest.uuid).where(AuthRequest.user_code == body["user_code"])
+        ).scalar_one()
     resp = auth_client.post("/oauth/consent", data={"request_id": str(req_uuid), **consent_form(page),
                                                     "action": "deny"})
     assert resp.status_code == HTTPStatus.OK
-    assert _rows(app) == []
+    # Repeat denial writes nothing more.
+    assert auth_client.post("/oauth/consent", data={"request_id": str(req_uuid), **consent_form(page),
+                                                    "action": "deny"}).status_code == HTTPStatus.OK
+
+    # Unclaimed approval
+    body2 = auth_client.post("/oauth/device_authorization",
+                             data={"client_id": "lumen-cli", "name": "unclaimed", "author": "a"}).get_json()
+    page2 = auth_client.get(f"/device?code={body2['user_code']}")
+    with app.app_context():
+        req2_uuid = db.session.execute(
+            select(AuthRequest.uuid).where(AuthRequest.user_code == body2["user_code"])
+        ).scalar_one()
+    assert auth_client.post("/oauth/consent", data={
+        "request_id": str(req2_uuid), **consent_form(page2), "action": "approve",
+    }).status_code == HTTPStatus.OK
+
+    # Access denial on an unknown project
+    body3 = auth_client.post("/oauth/device_authorization",
+                             data={"client_id": "lumen-cli", "name": "k", "project": "no-such-project"}).get_json()
+    assert auth_client.get(f"/device?code={body3['user_code']}").status_code == HTTPStatus.FORBIDDEN
+
+    me, me_uuid = test_user["id"], test_user["uuid"]
+    assert _actions(app) == [
+        ((me, "user", me_uuid, "oauth_consent", None, "denied", "device, lumen-cli"), []),
+        ((me, "user", me_uuid, "oauth_consent", None, "approved", "device, lumen-cli"), []),
+        ((me, "user", me_uuid, "oauth_consent", None, "denied", "device, lumen-cli"), []),
+    ]
+    with app.app_context():
+        assert_audit_free_of(SECRET, "no-such-project")
 
 
 # ---------------------------------------------------------------------------

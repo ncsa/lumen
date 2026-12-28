@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from decimal import Decimal
 from urllib.parse import urlsplit
 
 from flask import g, has_request_context
@@ -38,6 +39,7 @@ CONTAINER_ACTIONS = frozenset({
     "updated",
     "groups",
     "consent",
+    "upgrade",
 })
 
 # config.yaml paths whose values are never written to the log, only "(changed)". Kept a
@@ -84,6 +86,16 @@ class _Literal:
 
 # A config path present on one side only; renders blank.
 _UNSET = _Literal("")
+
+
+def format_coins(value):
+    """A coin amount as short audit text: None stays None, -2 is "unlimited", any zero is "0", no trailing zeros."""
+    if value is None:
+        return None
+    value = Decimal(str(value))
+    if value.is_zero():
+        return "0"  # -0 and 0.000000 are the same stored amount
+    return "unlimited" if value == -2 else format(value.normalize(), "f")
 
 
 def user_ref(entity):
@@ -396,8 +408,14 @@ def text_change(old, new):
     return _masked(old, new)
 
 
+# Sentinel for ``actor=SYSTEM``: forces a system row (``actor_entity_id=None``) even inside a request context.
+SYSTEM = object()
+
+
 def _actor_id(actor):
-    """The actor's entity id: ``actor``, else the logged-in user of the request, else None (the system)."""
+    """The actor's entity id: None for SYSTEM, else ``actor``, else the logged-in user of the request, else None."""
+    if actor is SYSTEM:
+        return None
     if actor is None and has_request_context():
         actor = g.get("entity")
     return actor.id if actor is not None else None
