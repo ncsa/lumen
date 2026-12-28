@@ -12,7 +12,7 @@ import pytest
 from bs4 import BeautifulSoup
 
 from tests.conftest import make_project
-from tests.ui.test_chat_copy import CLIPBOARD_STUB
+from tests.ui.conftest import CLIPBOARD_STUB
 from tests.ui.test_key_tables import BOOTSTRAP_JS, BOOTSTRAP_JS_URL, ORIGIN
 
 
