@@ -351,11 +351,23 @@ def test_a_page_past_the_last_says_so(audit_page):
 
 def test_a_date_that_is_not_a_plain_day_is_dropped_and_said_so(audit_page):
     page, errors, requests, _, _ = audit_page
-    for value in ("yesterday", "2026-12-01T12:00:00Z"):
-        page.goto(f"{ORIGIN}/admin/audit?from={value}")
+    for key, value in (("from", "yesterday"), ("from", "2026-12-01T12:00:00Z"), ("from", "2026-02-31"),
+                       ("to", "2026-13-01"), ("to", "2025-02-29")):
+        page.goto(f"{ORIGIN}/admin/audit?{key}={value}")
         page.wait_for_function("document.querySelector('#rangeLabel').textContent === 'Showing 1 to 4 of 4 actions'")
-        assert "from" not in requests[-1] and "from=" not in page.url
-        assert page.locator("#f-error").inner_text() == "Ignored a date that is not in the form YYYY-MM-DD."
+        assert key not in requests[-1] and f"{key}=" not in page.url
+        assert page.locator("#f-error").inner_text() == "Ignored a date that is not a valid day in the form YYYY-MM-DD."
+    assert not errors
+
+
+def test_a_leap_day_is_a_day(audit_page):
+    page, errors, requests, _, _ = audit_page
+    page.goto(f"{ORIGIN}/admin/audit?from=2028-02-29&to=2028-02-29")
+    page.wait_for_function("document.querySelector('#rangeLabel').textContent === 'No actions found'")
+    # The browser runs in Chicago: Feb 29 local is 06:00 UTC, and the day ends at Mar 1 06:00 UTC.
+    assert requests[-1]["from"] == ["2028-02-29T06:00:00.000Z"]
+    assert requests[-1]["to"] == ["2028-03-01T06:00:00.000Z"]
+    assert "from=2028-02-29" in page.url and page.locator("#f-error").is_hidden()
     assert not errors
 
 
@@ -401,6 +413,22 @@ def test_paging_past_the_last_page_and_back(many_actions):
     assert pager.get_by_role("button", name="Previous page").is_disabled()
     assert not errors
 
+
+def test_past_the_last_page_of_a_single_page_log_leads_back_to_page_1(audit_page):
+    page, errors, requests, ids, _ = audit_page
+    page.goto(f"{ORIGIN}/admin/audit?page=3&target=user&id={ids['user']}")
+    page.wait_for_function("document.querySelector('#rangeLabel').textContent.startsWith('Page 3')")
+    pager = page.locator("#pagination")
+    assert pager.get_by_role("button", name="Next page").is_disabled()
+    with page.expect_response(lambda r: "page=1" in r.url):
+        pager.get_by_role("button", name="1", exact=True).click()
+    page.wait_for_function("document.querySelector('#rangeLabel').textContent === 'Showing 1 to 1 of 1 actions'")
+    assert requests[-1]["page"] == ["1"] and requests[-1]["id"] == [ids["user"]]
+    assert "target=user" in page.url and page.locator("#f-target").input_value() == "user"
+    assert page.evaluate("document.activeElement.id") == "auditTable"
+    # Page 1 of one page needs no pagination.
+    assert pager.locator("button").count() == 0
+    assert not errors
 
 def test_a_failed_load_is_announced_and_leaves_nothing_stale(many_actions):
     page, errors, _, _, _ = many_actions

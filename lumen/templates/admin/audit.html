@@ -528,8 +528,9 @@
 
   function renderPagination(total) {
     paginationEl.replaceChildren();
-    const pages = Math.ceil(total / perPage);
-    if (pages <= 1) return;
+    // Past the last page of a log that now fits on one, page 1 still gets a button back.
+    const pages = Math.max(1, Math.ceil(total / perPage));
+    if (pages === 1 && page <= 1) return;
     const btn = (p, label, disabled, active, aria) => {
       const b = el('button', `btn btn-sm ${active ? 'btn-primary' : 'btn-outline-secondary'}`, String(label));
       b.type = 'button';
@@ -559,6 +560,14 @@
   // A date picked in the browser covers that local day: send its bounds in UTC.
   // null when the bound falls outside years 1 to 9999: there is nothing beyond it to leave out.
   const DATE = /^\d{4}-\d{2}-\d{2}$/;
+  // YYYY-MM-DD and a day that exists: 2026-02-31 would otherwise roll over into March.
+  function validDay(value) {
+    if (!DATE.test(value)) return false;
+    const [y, m, d] = value.split('-').map(Number);
+    const dt = new Date(0);
+    dt.setUTCFullYear(y, m - 1, d);
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+  }
   function localDayStart(value, plusDays) {
     const [y, m, d] = value.split('-').map(Number);
     const dt = new Date(2000, 0, 1);
@@ -568,11 +577,11 @@
   }
 
   function load() {
-    // A date that is not YYYY-MM-DD (a hand-edited URL) is dropped, and the page says so.
-    const bad = ['from', 'to'].filter(k => state[k] && !DATE.test(state[k]));
+    // A date that is not a real YYYY-MM-DD day (a hand-edited URL) is dropped, and the page says so.
+    const bad = ['from', 'to'].filter(k => state[k] && !validDay(state[k]));
     bad.forEach(k => { state[k] = ''; $('f-' + k).value = ''; });
     if (bad.length) {
-      errEl.textContent = 'Ignored a date that is not in the form YYYY-MM-DD.';
+      errEl.textContent = 'Ignored a date that is not a valid day in the form YYYY-MM-DD.';
       errEl.hidden = false;
     }
     const p = query();
