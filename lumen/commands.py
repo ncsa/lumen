@@ -690,7 +690,6 @@ def _reassign_model(from_name, to_name):
     postgres = db.engine.dialect.name == "postgresql"
     moved_logs = 0
     conv_count = 0
-    recorded = False
 
     def _note_moved(count):
         nonlocal moved_logs
@@ -765,9 +764,8 @@ def _reassign_model(from_name, to_name):
             record_audit(("model", from_name), "reassigned to", new=to_name, actor=SYSTEM)
 
         db.session.commit()
-        recorded = True
     except BaseException:
-        if not recorded and (moved_logs or conv_count):
+        if moved_logs or conv_count:
             db.session.rollback()
             record_audit(("model", from_name), "reassigned to", new=to_name, note="partial", actor=SYSTEM)
             db.session.commit()
