@@ -4,6 +4,9 @@ Each test runs two real requests on threads against one database, so each has
 its own session and connection: the second writer's UPDATE waits on the first
 one's row lock and then runs against the row as the first one left it.
 """
+import base64
+import hashlib
+import secrets
 import threading
 import uuid
 from datetime import timedelta
@@ -11,7 +14,7 @@ from http import HTTPStatus
 
 import pytest
 from flask import request
-from sqlalchemy import select
+from sqlalchemy import event, select, update
 
 from lumen.blueprints.admin import routes as admin_routes
 from lumen.blueprints.oauth import routes as oauth_routes
@@ -358,3 +361,61 @@ def test_delete_names_the_owner_a_concurrent_transfer_installed(pg_app, monkeypa
     with pg_app.app_context():
         project = db.session.get(Entity, project_id)
         assert (project.active, project.owner_entity_id) == (False, manager_id)
+
+
+def test_a_replay_keeps_a_revocation_committed_just_before_its_own(pg_app):
+    """A manual revoke commits from another session right before the replay's key UPDATE.
+
+    The replay of a redeemed authorization code revokes the key minted from it.
+    It must not overwrite a revocation that committed after the replay started:
+    the manual revoker and time stand, and the replay writes no audit row.
+    """
+    owner_id, _, _ = _owned_project(pg_app)
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    code = secrets.token_urlsafe(32)
+    with pg_app.app_context():
+        key = APIKey(entity_id=owner_id, created_by_entity_id=owner_id, name="leaked",
+                     key_hash=hash_api_key("sk_" + secrets.token_urlsafe(32)))
+        db.session.add(key)
+        db.session.flush()
+        now = utcnow()
+        db.session.add(AuthRequest(
+            flow="code", client_id="web-portal", requested_name="leaked", status="claimed",
+            expires_at=now + timedelta(minutes=10), redirect_uri="https://portal.example.invalid/cb",
+            code_challenge=challenge, auth_code_hash=hashlib.sha256(code.encode()).hexdigest(),
+            auth_code_expires_at=now + timedelta(minutes=1), entity_id=owner_id, api_key_id=key.id,
+        ))
+        db.session.commit()
+        key_id, engine = key.id, db.engine
+    revoked_at = utcnow().replace(microsecond=0) - timedelta(minutes=5)
+    interleaved = []
+
+    def revoke_first(conn, cursor, statement, parameters, context, executemany):
+        # The replay's own write to api_keys: commit the manual revoke from a
+        # separate connection first, as a concurrent revoke landing just then would.
+        if interleaved or not statement.lstrip().upper().startswith("UPDATE API_KEYS"):
+            return
+        interleaved.append(statement)
+        with engine.begin() as other:
+            other.execute(update(APIKey).where(APIKey.id == key_id)
+                          .values(revoked_at=revoked_at, revoked_by_entity_id=owner_id))
+
+    event.listen(engine, "before_cursor_execute", revoke_first)
+    try:
+        resp = pg_app.test_client().post("/oauth/token", data={
+            "grant_type": "authorization_code", "code": code, "client_id": "web-portal",
+            "redirect_uri": "https://portal.example.invalid/cb", "code_verifier": verifier,
+        })
+    finally:
+        event.remove(engine, "before_cursor_execute", revoke_first)
+
+    assert len(interleaved) == 1, "the replay never wrote to api_keys"
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    assert resp.get_json()["error"] == "invalid_grant"
+    with pg_app.app_context():
+        key = db.session.get(APIKey, key_id)
+        assert (key.revoked_at, key.revoked_by_entity_id) == (revoked_at, owner_id)
+        assert db.session.execute(
+            select(AuditLog.id).where(AuditLog.target == "key", AuditLog.target_ref == str(key.uuid))
+        ).first() is None
