@@ -295,8 +295,8 @@ def main():
             });
         }""")
         # One action expanded: the config.yaml reload with its config and model changes.
-        shot("/admin/audit", "audit-log",
-             click=("#auditBody tr.audit-action", "config.yaml reload", ".audit-toggle"))
+        shot("/admin/audit", "audit-log", full=True,
+             click=("#auditBody tr.audit-action", "Config reloaded", ".audit-toggle"))
 
         # Admin-only Access card on an owned model's detail page (cropped to the card).
         if owned_name:

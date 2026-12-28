@@ -159,7 +159,7 @@ def test_an_action_carries_its_children_oldest_first(admin_client, log):
 def test_no_integer_ids_are_sent(admin_client, log):
     action = _by_day(_get(admin_client))[7]
     assert set(action) == {"time", "actor", "target", "id", "ref", "key", "old_value", "new_value", "note",
-                           "match", "children"}
+                           "match", "children", "summary"}
     assert action["id"] == log["key"]
 
 
@@ -539,3 +539,88 @@ def test_target_search_resolves_project_and_group_names_to_uuids(admin_client, l
 @pytest.mark.parametrize("query", ["type=group&q=a", "type=user&q=test", "type=project&q=%25%25"])
 def test_target_search_needs_a_project_or_group_and_two_characters(admin_client, log, query):
     assert admin_client.get(f"/admin/api/audit/targets?{query}").get_json()["users"] == []
+
+
+# --------------------------------------------------------------------------- #
+# Action summaries                                                             #
+# --------------------------------------------------------------------------- #
+
+def test_api_audit_includes_human_readable_summaries(admin_client, log):
+    by_day = _by_day(_get(admin_client))
+    assert by_day[0]["summary"] == "Model access changed"
+    assert by_day[1]["summary"] == "Model updated"
+    assert by_day[2]["summary"] == "User deactivated"
+    assert by_day[3]["summary"] == "Model acknowledged"
+    assert by_day[4]["summary"] == "Config reloaded"
+    assert by_day[5]["summary"] == "Group owner changed"
+    assert by_day[6]["summary"] == "Project updated"
+    assert by_day[7]["summary"] == "API key created via OAuth"
+    assert by_day[9]["summary"] == "User erased"
+    assert by_day[10]["summary"] == "Group member added"
+    assert by_day[11]["summary"] == "Project deleted"
+
+
+@pytest.mark.parametrize(("action", "expected"), [
+    ({"target": "config", "key": "config.yaml reload", "old_value": None, "new_value": None, "note": "reload", "children": []}, "Config reloaded"),
+    ({"target": "config", "key": "config.yaml sync", "old_value": None, "new_value": None, "note": "startup", "children": []}, "Models synced at startup"),
+    ({"target": "config", "key": "config.yaml sync", "old_value": None, "new_value": None, "note": "init-db", "children": []}, "Models synced via init-db"),
+    ({"target": "config", "key": "config.yaml sync", "old_value": None, "new_value": None, "note": None, "children": []}, "Models synced"),
+    ({"target": "config", "key": "config save", "old_value": None, "new_value": None, "note": None, "children": []}, "Config saved"),
+    ({"target": "config", "key": "rate_limiting.chat", "old_value": "1", "new_value": "2", "note": None, "children": []}, "Config updated"),
+    ({"target": "user", "key": "signup", "old_value": None, "new_value": None, "note": None, "children": []}, "User signed up"),
+    ({"target": "user", "key": "erased", "old_value": None, "new_value": None, "note": None, "children": []}, "User erased"),
+    ({"target": "user", "key": "auto-join", "old_value": None, "new_value": None, "note": None, "children": []}, "User login"),
+    ({"target": "user", "key": "group", "old_value": None, "new_value": "[group:g]", "note": "auto-join", "children": []}, "User login"),
+    ({"target": "user", "key": "active", "old_value": "off", "new_value": "on", "note": None, "children": []}, "User activated"),
+    ({"target": "user", "key": "active", "old_value": "on", "new_value": "off", "note": None, "children": []}, "User deactivated"),
+    ({"target": "user", "key": "groups", "old_value": None, "new_value": None, "note": None, "children": []}, "User groups updated"),
+    ({"target": "user", "key": "group", "old_value": None, "new_value": "[group:g]", "note": None, "children": []}, "Group member added"),
+    ({"target": "user", "key": "group", "old_value": "[group:g]", "new_value": None, "note": None, "children": []}, "Group member removed"),
+    ({"target": "user", "key": "role", "old_value": None, "new_value": "manager", "note": None, "children": []}, "Project member added"),
+    ({"target": "user", "key": "role", "old_value": "manager", "new_value": None, "note": None, "children": []}, "Project member removed"),
+    ({"target": "user", "key": "role", "old_value": "user", "new_value": "manager", "note": None, "children": []}, "Project member role changed"),
+    ({"target": "user", "key": "coins_left", "old_value": "5", "new_value": "100", "note": None, "children": []}, "User coins reset"),
+    ({"target": "user", "key": "max_coins", "old_value": "10", "new_value": "20", "note": None, "children": []}, "User coin pool updated"),
+    ({"target": "user", "key": "consented_at", "old_value": None, "new_value": "2026", "note": None, "children": []}, "Model acknowledged"),
+    ({"target": "user", "key": "conversation", "old_value": None, "new_value": "(deleted)", "note": None, "children": []}, "Conversation deleted"),
+    ({"target": "user", "key": "conversations", "old_value": "3", "new_value": "0", "note": None, "children": []}, "All conversations deleted"),
+    ({"target": "user", "key": "store_conversations", "old_value": "off", "new_value": "on", "note": None, "children": []}, "Conversation storage enabled"),
+    ({"target": "user", "key": "store_conversations", "old_value": "on", "new_value": "off", "note": None, "children": []}, "Conversation storage disabled"),
+    ({"target": "user", "key": "updated", "old_value": None, "new_value": None, "note": None, "children": []}, "User updated"),
+    ({"target": "group", "key": "created", "old_value": None, "new_value": None, "note": None, "children": []}, "Group created"),
+    ({"target": "group", "key": "deleted", "old_value": None, "new_value": None, "note": None, "children": []}, "Group deleted"),
+    ({"target": "group", "key": "active", "old_value": "off", "new_value": "on", "note": None, "children": []}, "Group activated"),
+    ({"target": "group", "key": "active", "old_value": "on", "new_value": "off", "note": None, "children": []}, "Group deactivated"),
+    ({"target": "group", "key": "owner", "old_value": None, "new_value": "[user:u]", "note": None, "children": []}, "Group owner changed"),
+    ({"target": "group", "key": "rules", "old_value": "0", "new_value": "2", "note": None, "children": []}, "Group rules updated"),
+    ({"target": "group", "key": "max_coins", "old_value": "10", "new_value": "20", "note": None, "children": []}, "Group coin pool updated"),
+    ({"target": "group", "key": "group", "old_value": None, "new_value": "[user:u]", "note": None, "children": []}, "Group member added"),
+    ({"target": "group", "key": "group", "old_value": "[user:u]", "new_value": None, "note": None, "children": []}, "Group member removed"),
+    ({"target": "group", "key": "name", "old_value": None, "new_value": "(changed)", "note": None, "children": []}, "Group updated"),
+    ({"target": "project", "key": "created", "old_value": None, "new_value": None, "note": None, "children": []}, "Project created"),
+    ({"target": "project", "key": "deleted", "old_value": None, "new_value": None, "note": None, "children": []}, "Project deleted"),
+    ({"target": "project", "key": "active", "old_value": "off", "new_value": "on", "note": None, "children": []}, "Project activated"),
+    ({"target": "project", "key": "active", "old_value": "on", "new_value": "off", "note": None, "children": []}, "Project deactivated"),
+    ({"target": "project", "key": "owner", "old_value": None, "new_value": "[user:u]", "note": None, "children": []}, "Project owner changed"),
+    ({"target": "project", "key": "coins_left", "old_value": "5", "new_value": "100", "note": None, "children": []}, "Project coins reset"),
+    ({"target": "project", "key": "max_coins", "old_value": "10", "new_value": "20", "note": None, "children": []}, "Project coin pool updated"),
+    ({"target": "project", "key": "consent", "old_value": None, "new_value": None, "note": None, "children": []}, "Model acknowledged"),
+    ({"target": "project", "key": "updated", "old_value": None, "new_value": None, "note": None, "children": []}, "Project updated"),
+    ({"target": "key", "key": "created", "old_value": None, "new_value": None, "note": None, "children": []}, "API key created"),
+    ({"target": "key", "key": "created", "old_value": None, "new_value": None, "note": "via OAuth", "children": []}, "API key created via OAuth"),
+    ({"target": "key", "key": "rotated", "old_value": None, "new_value": None, "note": None, "children": []}, "API key rotated"),
+    ({"target": "key", "key": "rotated", "old_value": None, "new_value": None, "note": "via OAuth", "children": []}, "API key rotated via OAuth"),
+    ({"target": "key", "key": "revoked_at", "old_value": None, "new_value": "2026", "note": None, "children": []}, "API key revoked"),
+    ({"target": "key", "key": "expires_at", "old_value": None, "new_value": "2026", "note": None, "children": []}, "API key expiry changed"),
+    ({"target": "key", "key": "max TTL clamp", "old_value": None, "new_value": None, "note": None, "children": []}, "API key expiry clamped"),
+    ({"target": "key", "key": "other", "old_value": None, "new_value": None, "note": None, "children": []}, "API key updated"),
+    ({"target": "model", "key": "created", "old_value": None, "new_value": None, "note": None, "children": []}, "Model created"),
+    ({"target": "model", "key": "deleted", "old_value": None, "new_value": None, "note": None, "children": []}, "Model deleted"),
+    ({"target": "model", "key": "reassigned to", "old_value": None, "new_value": "m2", "note": None, "children": []}, "Model history reassigned"),
+    ({"target": "model", "key": "updated", "old_value": None, "new_value": None, "note": None,
+      "children": [{"key": "owner"}, {"key": "access"}]}, "Model access changed"),
+    ({"target": "model", "key": "input_cost_per_million", "old_value": "1", "new_value": "2", "note": None, "children": []}, "Model updated"),
+    ({"target": "other", "key": "x", "old_value": None, "new_value": None, "note": None, "children": []}, "Other updated"),
+])
+def test_describe_action_covers_every_event_shape(action, expected):
+    assert audit_view._describe_action(action) == expected

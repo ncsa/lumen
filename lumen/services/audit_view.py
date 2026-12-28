@@ -242,6 +242,133 @@ def audit_keys():
     return db.session.scalars(stmt).all()
 
 
+_POOL_KEYS = frozenset({"max_coins", "refresh_coins", "starting_coins", "config_managed"})
+_CONSENT_KEYS = frozenset({"consent", "consented_at", "early_access_at"})
+_TARGET_LABELS = {
+    "user": "User",
+    "project": "Project",
+    "group": "Group",
+    "key": "API key",
+    "model": "Model",
+    "config": "Config",
+}
+
+
+def _describe_action(action):
+    """Short, human-readable summary of what happened for an audit action."""
+    target = action["target"]
+    key = action["key"] or ""
+    old = action["old_value"]
+    new = action["new_value"]
+    note = action["note"] or ""
+    child_keys = {c["key"] for c in action["children"] if c["key"]}
+
+    if target == "config":
+        if key == "config.yaml reload" or note == "reload":
+            return "Config reloaded"
+        if key == "config.yaml sync":
+            if note == "startup":
+                return "Models synced at startup"
+            if note == "init-db":
+                return "Models synced via init-db"
+            return "Models synced"
+        if key == "config save":
+            return "Config saved"
+        return "Config updated"
+
+    if target == "user":
+        if key == "signup":
+            return "User signed up"
+        if key == "erased":
+            return "User erased"
+        if key == "auto-join" or (key == "group" and note == "auto-join"):
+            return "User login"
+        if key == "active":
+            return "User activated" if new == "on" else "User deactivated"
+        if key == "groups":
+            return "User groups updated"
+        if key == "group":
+            return "Group member added" if old is None else "Group member removed"
+        if key == "role":
+            if old is None:
+                return "Project member added"
+            return "Project member removed" if new is None else "Project member role changed"
+        if key == "coins_left":
+            return "User coins reset"
+        if key in _POOL_KEYS:
+            return "User coin pool updated"
+        if key in _CONSENT_KEYS:
+            return "Model acknowledged"
+        if key == "conversation":
+            return "Conversation deleted"
+        if key == "conversations":
+            return "All conversations deleted"
+        if key == "store_conversations":
+            return "Conversation storage enabled" if new == "on" else "Conversation storage disabled"
+        return "User updated"
+
+    if target == "group":
+        if key == "created":
+            return "Group created"
+        if key == "deleted":
+            return "Group deleted"
+        if key == "active":
+            return "Group activated" if new == "on" else "Group deactivated"
+        if key == "owner":
+            return "Group owner changed"
+        if key in ("auto_join", "rules"):
+            return "Group rules updated"
+        if key in _POOL_KEYS:
+            return "Group coin pool updated"
+        if key == "group":
+            return "Group member added" if old is None else "Group member removed"
+        return "Group updated"
+
+    if target == "project":
+        if key == "created":
+            return "Project created"
+        if key == "deleted":
+            return "Project deleted"
+        if key == "active":
+            return "Project activated" if new == "on" else "Project deactivated"
+        if key == "owner":
+            return "Project owner changed"
+        if key == "coins_left":
+            return "Project coins reset"
+        if key in _POOL_KEYS:
+            return "Project coin pool updated"
+        if key in _CONSENT_KEYS:
+            return "Model acknowledged"
+        return "Project updated"
+
+    if target == "key":
+        via = " via OAuth" if note == "via OAuth" else ""
+        if key == "created":
+            return f"API key created{via}"
+        if key == "rotated":
+            return f"API key rotated{via}"
+        if key == "revoked_at":
+            return f"API key revoked{via}"
+        if key == "expires_at":
+            return "API key expiry changed"
+        if key == "max TTL clamp":
+            return "API key expiry clamped"
+        return "API key updated"
+
+    if target == "model":
+        if key == "created":
+            return "Model created"
+        if key == "deleted":
+            return "Model deleted"
+        if key == "reassigned to":
+            return "Model history reassigned"
+        if key in ("owner", "access") or (key == "updated" and child_keys and child_keys <= {"owner", "access"}):
+            return "Model access changed"
+        return "Model updated"
+
+    return f"{_TARGET_LABELS.get(target, target.capitalize())} updated"
+
+
 def audit_page(args, page, per_page, order):
     """One page of actions matching the filters in ``args``, in ``order`` ("asc" or "desc") of time.
 
@@ -249,9 +376,9 @@ def audit_page(args, page, per_page, order):
     parent or any child matches every filter, and is then returned whole; with filters
     set, each row's ``match`` says whether it matched itself. Returns ``{"actions",
     "refs", "total", "filtered"}``: ``total`` counts actions, each action is its row with
-    ``children`` (oldest first), and ``actor`` / ``ref`` are keys into ``refs``, which
-    names every user, project, group, key, model and config section on the page and in
-    the filters. Raises ValueError for a malformed from/to date.
+    ``summary`` and ``children`` (oldest first), and ``actor`` / ``ref`` are keys into
+    ``refs``, which names every user, project, group, key, model and config section on
+    the page and in the filters. Raises ValueError for a malformed from/to date.
     """
     clauses = _filters(args)
     # The action of a row is its parent, or the row itself.
@@ -288,7 +415,12 @@ def audit_page(args, page, per_page, order):
         wanted |= _wanted_refs(entry)
         if not own:
             children.setdefault(action, []).append(entry)
-    result = [{**heads[action], "children": children.get(action, [])} for action in action_ids if action in heads]
+    result = [
+        {**action_row, "summary": _describe_action(action_row)}
+        for action in action_ids
+        if action in heads
+        for action_row in ({**heads[action], "children": children.get(action, [])},)
+    ]
     # The users and the object in the filters too, so the page can show what it is filtered by.
     for name in ("actor", "involves"):
         if (value := args.get(name, "").strip()) and value != "system":

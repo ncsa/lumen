@@ -89,8 +89,6 @@
       <option value="200">200</option>
     </select>
     <span class="text-muted small mb-0">actions</span>
-    <button type="button" id="expandAll" class="btn btn-sm btn-outline-secondary">Expand all</button>
-    <button type="button" id="collapseAll" class="btn btn-sm btn-outline-secondary">Collapse all</button>
     <button type="button" id="sortToggle" class="btn btn-sm btn-outline-secondary">Newest first</button>
   </div>
   <span id="rangeLabel" class="text-muted small" aria-live="polite"></span>
@@ -100,21 +98,19 @@
 
 <div class="table-responsive">
 <table class="table table-bordered table-sm align-middle mb-0" id="auditTable" tabindex="-1">
-  <caption class="visually-hidden">Audit log, <span id="captionOrder">newest action first</span>: time, who made the change, its target and ID, the key, the old and new value and a note. An action with several changes lists them below it when expanded.</caption>
+  <caption class="visually-hidden">Audit log, <span id="captionOrder">newest action first</span>: details toggle, time, who made the change, its target and ID, and what happened. Select an action to expand its changes below it.</caption>
   <thead class="table-light">
     <tr>
+      <th scope="col" class="audit-toggle-col"><span class="visually-hidden">Details</span></th>
       <th scope="col" class="sort-header text-nowrap" id="timeHeader" tabindex="0" aria-sort="descending">Time <span class="sort-arrows" aria-hidden="true"><span class="sa-up">▲</span><span class="sa-dn">▼</span></span></th>
       <th scope="col">Who</th>
       <th scope="col">Target</th>
       <th scope="col">ID</th>
-      <th scope="col">Key</th>
-      <th scope="col">Old value</th>
-      <th scope="col">New value</th>
-      <th scope="col">Note</th>
+      <th scope="col">Action</th>
     </tr>
   </thead>
   <tbody id="auditBody">
-    <tr><td colspan="8" class="text-center text-muted py-3">Loading…</td></tr>
+    <tr><td colspan="6" class="text-center text-muted py-3">Loading…</td></tr>
   </tbody>
 </table>
 </div>
@@ -130,26 +126,48 @@
 .sa-up, .sa-dn { color: #adb5bd; }
 .sort-asc .sa-up { color: #212529; font-weight: 700; }
 .sort-desc .sa-dn { color: #212529; font-weight: 700; }
-#auditBody .audit-value { min-width: 8rem; overflow-wrap: anywhere; }
+.audit-toggle-col { width: 2rem; text-align: center; }
+#auditBody .audit-action-cell { min-width: 14rem; overflow-wrap: anywhere; }
+#auditBody .audit-value { min-width: 6rem; overflow-wrap: anywhere; }
 #auditBody .btn-link { padding: 0; vertical-align: baseline; text-align: start; }
-#auditBody .audit-child > td:first-child { padding-left: 1.5rem; }
-#auditBody .audit-child { --bs-table-bg: #f8f9fa; background: #f8f9fa; }
-/* A child that matched the filters is marked by a badge and a bold key; the others recede. */
+#auditBody tr.audit-action { cursor: pointer; }
+#auditBody tr.audit-action:hover > td { background-color: rgba(0, 0, 0, .03); }
+#auditBody tr.audit-action.is-open > td { background-color: #f0f4f8; }
+#auditBody tr.audit-action.is-open > td:first-child { box-shadow: inset 3px 0 0 var(--lumen-primary); }
+#auditBody tr.audit-action.is-open .audit-summary { font-weight: 600; }
+.audit-toggle { color: inherit; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; width: 1.5rem; height: 1.5rem; }
+.audit-toggle .bi-chevron-right { display: inline-block; transition: transform .15s ease-in-out; }
+.audit-toggle[aria-expanded="true"] .bi-chevron-right { transform: rotate(90deg); }
+@media (prefers-reduced-motion: reduce) { .audit-toggle .bi-chevron-right { transition: none; } }
+#auditBody .audit-detail-cell { --bs-table-bg: #f8f9fa; background: #f8f9fa; padding: 0.6rem 0.9rem 0.6rem 2.25rem; box-shadow: inset 3px 0 0 var(--lumen-primary); }
+.audit-detail-table { background: transparent; border: 0; border-collapse: collapse; font-size: 0.9rem; width: 100%; }
+.audit-detail-table tr { border: 0; }
+.audit-detail-table th, .audit-detail-table td { background: transparent; border: 0; border-bottom: 1px solid rgba(0, 0, 0, .08); padding: 0.3rem 0.6rem; vertical-align: top; }
+.audit-detail-table th:first-child, .audit-detail-table td:first-child { padding-left: 0.25rem; }
+.audit-detail-table thead th { font-size: 0.8rem; font-weight: 600; color: #595c5f; padding-top: 0; border-bottom: 1px solid rgba(0, 0, 0, .14); }
+.audit-detail-table tbody tr:last-child td { border-bottom: 0; }
+/* A change that matched the filters is marked by a badge and a bold key; the others recede. */
 #auditBody .audit-match .audit-key { font-weight: 700; }
+#auditBody .audit-match > td:first-child { box-shadow: inset 3px 0 0 var(--lumen-primary); }
 #auditBody .audit-dim td { color: #5c636a; font-size: 0.875em; }
 /* The header sorts on wider screens; on a phone, where it is hidden, this button does. */
 #sortToggle { display: none; }
 @media (max-width: 767.98px) {
   #sortToggle { display: inline-block; }
-  #auditTable thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
-  #auditTable, #auditTable tbody, #auditTable tr:not([hidden]), #auditTable td { display: block; }
-  #auditTable tr { border-bottom: 2px solid #dee2e6; padding: .25rem 0; }
-  #auditTable td { border: 0; overflow-wrap: anywhere; }
+  #auditTable > thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  #auditTable, #auditTable > tbody, #auditTable > tbody > tr:not([hidden]), #auditTable > tbody > tr > td { display: block; }
+  #auditTable > tbody > tr.audit-action { border-bottom: 2px solid #dee2e6; padding: .25rem 0; }
+  #auditTable > tbody > tr.audit-action.is-open { border-bottom: 0; }
+  #auditTable > tbody > tr > td { border: 0; overflow-wrap: anywhere; }
+  #auditTable > tbody > tr > td.audit-toggle-col { width: auto; text-align: left; }
   #auditTable td.audit-empty { display: none; }
   #auditTable td[data-label]::before { content: attr(data-label) ": "; font-weight: 600; }
-  /* The indent of a change within its action: a left border, not colour alone. */
-  #auditBody .audit-child { border-left: 4px solid var(--lumen-primary); margin-left: .75rem; }
-  #auditBody .audit-child > td:first-child { padding-left: .25rem; }
+  #auditBody .audit-detail-cell { padding: .35rem .5rem; border-left: 4px solid var(--lumen-primary); box-shadow: none; margin-left: .5rem; margin-bottom: .25rem; border-bottom: 2px solid #dee2e6; }
+  .audit-detail-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .audit-detail-table, .audit-detail-table tbody, .audit-detail-table tr, .audit-detail-table td { display: block; }
+  .audit-detail-table tbody tr { border-bottom: 1px solid rgba(0, 0, 0, .12); padding: .25rem 0; }
+  .audit-detail-table tbody tr:last-child { border-bottom: 0; }
+  .audit-detail-table td { border: 0; padding: .1rem .25rem; }
 }
 </style>
 {% endblock %}
@@ -454,77 +472,168 @@
     return finish(td);
   }
 
-  function rowFor(entry, refs, parent) {
-    const child = Boolean(parent);
-    const tr = el('tr', child ? 'audit-child' : 'audit-action');
-    // A change has no time of its own: its first cell carries no "Time:" label when stacked.
-    const time = child ? el('td', 'text-nowrap') : cell('Time', 'text-nowrap');
-    if (child) {
-      time.appendChild(el('span', 'text-muted', '└')).setAttribute('aria-hidden', 'true');
-      time.appendChild(el('span', 'visually-hidden', 'Change in the action above'));
-    } else {
-      const span = el('span', 'local-datetime');
-      span.dataset.utc = entry.time;
-      time.appendChild(span);
+  // At most one action row is expanded at a time.
+  let openRow = null;
+
+  function summaryIdCell(action, refs) {
+    if (action.ref) return idCell(action, refs, null);
+    const td = cell('ID');
+    const childRefs = [...new Set(action.children.map(c => c.ref).filter(Boolean))];
+    if (childRefs.length === 1) {
+      const first = action.children.find(c => c.ref === childRefs[0]);
+      return idCell(first, refs, null);
     }
-    tr.appendChild(time);
-    tr.appendChild(child ? finish(cell('Who')) : whoCell(entry, refs));
-    tr.appendChild(cell('Target')).textContent = entry.target;
-    tr.appendChild(idCell(entry, refs, parent && parent.ref));
-    tr.appendChild(keyCell(entry, refs));
-    tr.appendChild(valueCell('Old value', entry.old_value, refs));
-    tr.appendChild(valueCell('New value', entry.new_value, refs));
-    tr.appendChild(valueCell('Note', entry.note, refs));
-    return tr;
+    if (childRefs.length > 1) {
+      td.appendChild(el('span', 'text-muted small', `${childRefs.length} targets`));
+      return td;
+    }
+    return finish(td);
   }
 
-  // Every disclosure button on the page, so Expand all / Collapse all can drive them.
-  let toggles = [];
-  function setExpanded(btn, open) {
-    btn.setAttribute('aria-expanded', String(open));
-    btn.querySelector('.audit-caret').textContent = open ? '▾' : '▸';
-    btn.getAttribute('aria-controls').split(' ').forEach(id => { $(id).hidden = !open; });
+  function buildDetailRow(action, refs, filtered, detailId) {
+    const detailTr = el('tr', 'audit-detail-row');
+    detailTr.id = detailId;
+    const td = el('td', 'audit-detail-cell');
+    td.colSpan = 6;
+    const items = action.children.length ? action.children : [action];
+    const hasChildTargets = action.children.length > 0 && items.some(c => c.ref && c.ref !== action.ref);
+    const hasNotes = items.some(c => c.note) || Boolean(action.note && action.children.length === 0);
+    const hasValues = items.some(c => c.old_value || c.new_value);
+    const table = el('table', 'table table-sm table-borderless mb-0 audit-detail-table');
+    table.appendChild(el('caption', 'visually-hidden', `Changes in ${action.summary}`));
+    const thead = el('thead');
+    const hr = el('tr');
+    if (hasChildTargets) {
+      hr.appendChild(el('th', '', 'Target')).scope = 'col';
+      hr.appendChild(el('th', '', 'ID')).scope = 'col';
+    }
+    hr.appendChild(el('th', '', 'Key')).scope = 'col';
+    if (hasValues) {
+      hr.appendChild(el('th', '', 'Old value')).scope = 'col';
+      hr.appendChild(el('th', '', 'New value')).scope = 'col';
+    }
+    if (hasNotes) hr.appendChild(el('th', '', 'Note')).scope = 'col';
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    const dtbody = el('tbody');
+    const showMatch = filtered && action.children.length > 0 && items.some(c => c.match);
+    items.forEach(item => {
+      const ir = el('tr', 'audit-child');
+      if (showMatch) {
+        ir.classList.add(item.match ? 'audit-match' : 'audit-dim');
+      }
+      if (hasChildTargets) {
+        ir.appendChild(cell('Target', 'text-nowrap')).textContent = item.target;
+        ir.appendChild(idCell(item, refs, action.ref));
+      }
+      const kTd = keyCell(item, refs);
+      if (showMatch && item.match) {
+        kTd.appendChild(el('span', 'badge text-bg-dark ms-1', 'match'));
+      }
+      ir.appendChild(kTd);
+      if (hasValues) {
+        ir.appendChild(valueCell('Old value', item.old_value, refs));
+        ir.appendChild(valueCell('New value', item.new_value, refs));
+      }
+      if (hasNotes) {
+        ir.appendChild(valueCell('Note', item.note, refs));
+      }
+      dtbody.appendChild(ir);
+    });
+    table.appendChild(dtbody);
+    td.appendChild(table);
+    detailTr.appendChild(td);
+    return detailTr;
+  }
+
+  function closeOpenRow() {
+    if (!openRow) return;
+    openRow.detailTr.remove();
+    openRow.summaryTr.classList.remove('is-open');
+    openRow.button.setAttribute('aria-expanded', 'false');
+    openRow.button.removeAttribute('aria-controls');
+    openRow = null;
+  }
+
+  function toggleRow(summaryTr, button, action, refs, filtered, detailId) {
+    const wasOpen = openRow && openRow.summaryTr === summaryTr;
+    closeOpenRow();
+    if (wasOpen) return;
+    const detailTr = buildDetailRow(action, refs, filtered, detailId);
+    summaryTr.after(detailTr);
+    summaryTr.classList.add('is-open');
+    button.setAttribute('aria-expanded', 'true');
+    button.setAttribute('aria-controls', detailId);
+    openRow = { summaryTr, detailTr, button };
+  }
+
+  // On find/filter, automatically expand the first matching action whose match lives
+  // inside its details (a child matched, or a key/value/user-mention filter was used).
+  function shouldAutoExpand(action, filtered) {
+    if (!filtered) return false;
+    if (action.children.some(c => c.match)) return true;
+    return Boolean(state.q || state.involves || state.key);
   }
 
   function renderRows(data) {
+    closeOpenRow();
     tbody.replaceChildren();
-    toggles = [];
     if (!data.actions.length) {
       const td = el('td', 'text-center text-muted py-3', 'No audit log entries match.');
-      td.colSpan = 8;
+      td.colSpan = 6;
       tbody.appendChild(el('tr')).appendChild(td);
       return;
     }
+    let autoExpanded = false;
     data.actions.forEach((action, i) => {
-      const tr = rowFor(action, data.refs, null);
-      tbody.appendChild(tr);
-      if (!action.children.length) return;
-      const ids = action.children.map((_, j) => `audit-${i}-${j}`);
-      const btn = el('button', 'btn btn-sm btn-outline-secondary audit-toggle d-block mt-1');
+      const tr = el('tr', 'audit-action');
+      const detailId = `audit-detail-${i}`;
+      const toggleTd = el('td', 'audit-toggle-col');
+      const btn = el('button', 'btn btn-sm btn-link audit-toggle');
       btn.type = 'button';
-      btn.setAttribute('aria-controls', ids.join(' '));
-      btn.appendChild(el('span', 'audit-caret', '▸')).setAttribute('aria-hidden', 'true');
+      btn.setAttribute('aria-expanded', 'false');
+      btn.setAttribute('aria-label', `Toggle details for ${action.summary}`);
+      const chev = el('i', 'bi bi-chevron-right');
+      chev.setAttribute('aria-hidden', 'true');
+      btn.appendChild(chev);
+      btn.addEventListener('click', () => toggleRow(tr, btn, action, data.refs, data.filtered, detailId));
+      toggleTd.appendChild(btn);
+      tr.appendChild(toggleTd);
+
+      const time = cell('Time', 'text-nowrap');
+      const span = el('span', 'local-datetime');
+      span.dataset.utc = action.time;
+      time.appendChild(span);
+      tr.appendChild(time);
+      tr.appendChild(whoCell(action, data.refs));
+      tr.appendChild(cell('Target')).textContent = action.target;
+      tr.appendChild(summaryIdCell(action, data.refs));
+
+      const act = cell('Action', 'audit-action-cell');
+      act.appendChild(el('span', 'audit-summary', action.summary));
       const n = action.children.length;
-      btn.append(` ${n} change${n === 1 ? '' : 's'}`);
-      btn.addEventListener('click', () => setExpanded(btn, btn.getAttribute('aria-expanded') !== 'true'));
-      tr.firstChild.appendChild(btn);
-      action.children.forEach((child, j) => {
-        const row = rowFor(child, data.refs, action);
-        row.id = ids[j];
-        if (data.filtered) {
-          row.classList.add(child.match ? 'audit-match' : 'audit-dim');
-          if (child.match) row.firstChild.appendChild(el('span', 'badge text-bg-dark ms-1', 'match'));
-        }
-        tbody.appendChild(row);
+      if (n > 1) {
+        act.appendChild(document.createTextNode(' '));
+        act.appendChild(el('span', 'text-muted small text-nowrap', `(${n} changes)`));
+      }
+      tr.appendChild(act);
+
+      tr.addEventListener('click', e => {
+        if (e.target.closest('a, button')) return;
+        const selection = window.getSelection();
+        if (!selection.isCollapsed && selection.containsNode(tr, true)) return;
+        btn.click();
       });
-      toggles.push(btn);
-      // Filtered, an action opens on the changes that matched; otherwise it starts collapsed.
-      setExpanded(btn, data.filtered && action.children.some(c => c.match));
+      tbody.appendChild(tr);
+
+      if (!autoExpanded && shouldAutoExpand(action, data.filtered)) {
+        autoExpanded = true;
+        toggleRow(tr, btn, action, data.refs, data.filtered, detailId);
+      }
     });
     window.renderLocalDatetimes(tbody);
   }
-  $('expandAll').addEventListener('click', () => toggles.forEach(b => setExpanded(b, true)));
-  $('collapseAll').addEventListener('click', () => toggles.forEach(b => setExpanded(b, false)));
 
   function renderPagination(total) {
     paginationEl.replaceChildren();
@@ -615,11 +724,11 @@
       })
       .catch(() => {
         if (seq !== loadSeq) return;
+        closeOpenRow();
         rangeLabel.textContent = '';
         loadError.textContent = 'Failed to load the audit log.';
         loadError.hidden = false;
         tbody.replaceChildren();
-        toggles = [];
         paginationEl.replaceChildren();
       });
   }
