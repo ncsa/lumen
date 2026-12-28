@@ -157,14 +157,18 @@ jobs:
       - name: Check per-file coverage
         run: uv run python ${{ matrix.name == 'monitor' && '../check_coverage.py' || 'scripts/check_coverage.py' }} --min 90 coverage.json
 
-      # Skipped on experimental legs: the reporter creates its own check run,
-      # which continue-on-error does not cover. Their job log keeps the failures.
+      # Skipped on experimental legs (the reporter creates its own check run,
+      # which continue-on-error does not cover) and on fork PRs (whose read-only
+      # GITHUB_TOKEN cannot create check runs). Their job log keeps the failures.
       - name: Publish test results
         # Unreleased upstream fix (PR 867): v3.2.0 fails the job when GitHub
         # answers the check-run update with a transient 404 (issue 866).
         # Go back to a release tag once one includes it.
         uses: dorny/test-reporter@79b4b4400dc2354b89e9dd811ef9caa9bdd4f665
-        if: always() && !matrix.experimental
+        if: >-
+          always() && !matrix.experimental &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository)
         with:
           name: pytest (${{ matrix.name }}, py${{ matrix.python }})
           path: ${{ matrix.path }}/junit.xml
