@@ -92,21 +92,21 @@ def _actions(page):
 
 
 def _cells(row):
-    """Time, Who, Target, ID, Key, Old value, New value, Note."""
+    """Toggle, Time, Who, Target, ID, Action."""
     return row.locator("td")
 
 
 def _toggle(page, n=0):
-    return page.locator("#auditBody .audit-toggle").nth(n)
+    return _actions(page).nth(n).locator(".audit-toggle")
 
 
 def test_names_and_values_render_as_text_never_html(audit_page):
     page, errors, _, _, _ = audit_page
-    _toggle(page).click()
     key_action = _actions(page).nth(2)  # newest first
-    assert EVIL in _cells(key_action).nth(3).inner_text()
+    assert EVIL in _cells(key_action).nth(4).inner_text()
+    _toggle(page, 2).click()
     label = page.locator("#auditBody tr.audit-child").nth(2)
-    assert _cells(label).nth(6).inner_text() == EVIL
+    assert EVIL in label.inner_text()
     assert page.locator("#auditBody script, #auditBody img").count() == 0
     assert page.evaluate("window.pwned") is None
     assert not errors
@@ -118,55 +118,74 @@ def test_tokens_and_actors_resolve(audit_page):
     assert actions.count() == 4
     # "erased": System, and an erased user as its ID with no link.
     erased = _cells(actions.nth(0))
-    assert erased.nth(1).inner_text() == "System"
-    assert (erased.nth(2).inner_text(), erased.nth(3).inner_text(), erased.nth(4).inner_text()) == (
-        "user", "Erased user", "erased")
-    assert erased.nth(3).locator("a, button").count() == 0
+    assert erased.nth(2).inner_text() == "System"
+    assert (erased.nth(3).inner_text(), erased.nth(4).inner_text(), erased.nth(5).inner_text()) == (
+        "user", "Erased user", "User erased")
+    assert erased.nth(4).locator("a, button").count() == 0
     # The ghost actor and the [user:erased] token: "Erased user", no link; a live user links to the profile.
     ghost = _cells(actions.nth(1))
-    assert ghost.nth(1).inner_text() == "Erased user"
-    assert ghost.nth(1).locator("a").count() == 0
-    assert ghost.nth(5).inner_text() == "Erased user"
-    assert ghost.nth(5).locator("a").count() == 0
-    assert ghost.nth(6).inner_text() == "Test User"
-    assert ghost.nth(6).locator("a").get_attribute("href") == f"/admin/users/{ids['user']}/profile"
-    # The ID links to the object, and the actor shows name and email.
-    assert ghost.nth(3).locator("a").get_attribute("href") == f"/groups/{ids['group']}"
-    assert _cells(actions.nth(3)).nth(1).inner_text() == "Admin User\nadmin@example.com"
-    assert (_cells(actions.nth(3)).nth(5).inner_text(), _cells(actions.nth(3)).nth(6).inner_text()) == ("on", "off")
+    assert ghost.nth(2).inner_text() == "Erased user"
+    assert ghost.nth(2).locator("a").count() == 0
+    assert ghost.nth(4).locator("a").get_attribute("href") == f"/groups/{ids['group']}"
+    assert ghost.nth(5).inner_text() == "Group owner changed"
+    _toggle(page, 1).click()
+    detail = page.locator("#auditBody tr.audit-detail-row")
+    assert detail.count() == 1
+    row = detail.locator("tr.audit-child").nth(0)
+    assert row.locator("td").nth(1).inner_text() == "Erased user"
+    assert row.locator("td").nth(1).locator("a").count() == 0
+    assert row.locator("td").nth(2).inner_text() == "Test User"
+    assert row.locator("td").nth(2).locator("a").get_attribute("href") == f"/admin/users/{ids['user']}/profile"
+    # The actor shows name and email; expanding the last row closes the ghost row.
+    assert _cells(actions.nth(3)).nth(2).inner_text() == "Admin User\nadmin@example.com"
+    assert _cells(actions.nth(3)).nth(5).inner_text() == "User deactivated"
+    _toggle(page, 3).click()
+    assert detail.count() == 1
+    row = detail.locator("tr.audit-child").nth(0)
+    assert (row.locator("td").nth(1).inner_text(), row.locator("td").nth(2).inner_text()) == ("on", "off")
     # Times are shown in the browser's timezone.
     assert actions.nth(3).locator(".local-datetime").inner_text() == "12/01/2026, 06:00 AM"
     assert not errors
 
 
-def test_the_tree_opens_and_closes_by_mouse_and_keyboard(audit_page):
+def test_only_one_item_open_by_row_triangle_and_keyboard(audit_page):
     page, errors, *_ = audit_page
-    toggle = _toggle(page)
-    children = page.locator("#auditBody tr.audit-child")
-    assert toggle.inner_text().strip().endswith("3 changes")
+    details = page.locator("#auditBody tr.audit-detail-row")
+    assert details.count() == 0
+    key_action = _actions(page).nth(2)
+    assert "API key created" in _cells(key_action).nth(5).inner_text()
+    assert "(3 changes)" in _cells(key_action).nth(5).inner_text()
+    toggle = _toggle(page, 2)
     assert toggle.get_attribute("aria-expanded") == "false"
-    controlled = toggle.get_attribute("aria-controls").split()
-    assert controlled == [children.nth(i).get_attribute("id") for i in range(3)]
-    assert all(children.nth(i).is_hidden() for i in range(3))
+
+    # Clicking the triangle opens the key action and lists its 3 children.
     toggle.click()
+    assert details.count() == 1
     assert toggle.get_attribute("aria-expanded") == "true"
-    assert [_cells(children.nth(i)).nth(4).inner_text() for i in range(3)] == ["owner", "key_type", "label"]
-    assert _cells(children.nth(0)).nth(6).inner_text() == "Test User"
-    assert _cells(children.nth(2)).nth(7).inner_text() == "initial"
-    toggle.press("Enter")
-    assert toggle.get_attribute("aria-expanded") == "false" and children.nth(0).is_hidden()
-    toggle.focus()
-    page.keyboard.press("Space")
-    assert toggle.get_attribute("aria-expanded") == "true" and children.nth(0).is_visible()
-    page.click("#collapseAll")
-    assert toggle.get_attribute("aria-expanded") == "false" and children.nth(0).is_hidden()
-    page.click("#expandAll")
-    assert toggle.get_attribute("aria-expanded") == "true" and children.nth(2).is_visible()
-    # A change is shaded through the variable Bootstrap paints table cells with (its CSS is not loaded here).
-    assert _cells(children.nth(0)).nth(4).evaluate(
-        "e => getComputedStyle(e).getPropertyValue('--bs-table-bg').trim()") == "#f8f9fa"
+    assert toggle.get_attribute("aria-controls") == details.get_attribute("id")
+    children = details.locator("tr.audit-child")
+    assert [children.nth(i).locator("td").nth(0).inner_text() for i in range(3)] == ["owner", "key_type", "label"]
+    assert children.nth(0).locator("td").nth(2).inner_text() == "Test User"
+    assert children.nth(2).locator("td").nth(3).inner_text() == "initial"
     # Unfiltered, nothing is marked.
     assert page.locator("#auditBody .audit-match, #auditBody .audit-dim").count() == 0
+    # Detail cell carries the shading variable.
+    assert details.locator("td.audit-detail-cell").evaluate(
+        "e => getComputedStyle(e).getPropertyValue('--bs-table-bg').trim()") == "#f8f9fa"
+
+    # Clicking another row opens it and closes the previously open row (only one open item).
+    _cells(_actions(page).nth(0)).nth(5).click()
+    assert details.count() == 1
+    assert toggle.get_attribute("aria-expanded") == "false"
+    assert _toggle(page, 0).get_attribute("aria-expanded") == "true"
+
+    # Keyboard Enter and Space toggle the focused disclosure button.
+    toggle.focus()
+    toggle.press("Enter")
+    assert details.count() == 1 and toggle.get_attribute("aria-expanded") == "true"
+    assert _toggle(page, 0).get_attribute("aria-expanded") == "false"
+    page.keyboard.press("Space")
+    assert details.count() == 0 and toggle.get_attribute("aria-expanded") == "false"
     assert not errors
 
 
@@ -176,8 +195,8 @@ def test_time_header_flips_the_order(audit_page):
     assert header.get_attribute("aria-sort") == "descending"
     header.click()
     page.wait_for_function("document.querySelector('#timeHeader').getAttribute('aria-sort') === 'ascending'"
-                           " && document.querySelector('#auditBody tr.audit-action td:nth-child(5)')"
-                           ".textContent === 'active'")
+                           " && document.querySelector('#auditBody tr.audit-action .audit-summary')"
+                           ".textContent === 'User deactivated'")
     assert requests[-1]["order"] == ["asc"]
     assert "order=asc" in page.url
     assert "oldest action first" in page.locator("#auditTable caption").inner_text()
@@ -190,6 +209,8 @@ def test_clicking_an_id_filters_by_it(audit_page):
     page, errors, requests, ids, _ = audit_page
     page.get_by_role("button", name="Show changes to user Test User").click()
     page.wait_for_function("document.querySelectorAll('#auditBody tr.audit-action').length === 1")
+    # Clicking the ID filter button does not toggle the row open.
+    assert page.locator("#auditBody tr.audit-detail-row").count() == 0
     assert requests[-1]["target"] == ["user"] and requests[-1]["id"] == [ids["user"]]
     assert page.locator("#f-target").input_value() == "user"
     assert page.locator("#f-id").input_value() == "testuser@example.com"
@@ -202,22 +223,45 @@ def test_clicking_an_id_filters_by_it(audit_page):
     assert not errors
 
 
-def test_clicking_a_key_filters_by_it_and_marks_the_matching_change(audit_page):
+def test_clicking_a_key_filters_by_it_and_auto_expands_matching_change(audit_page):
     page, errors, requests, _, _ = audit_page
-    _toggle(page).click()
+    _toggle(page, 2).click()
     with page.expect_response(lambda r: "key=key_type" in r.url):
         page.get_by_role("button", name="Show changes with key key_type").click()
     page.wait_for_function("document.querySelectorAll('#auditBody tr.audit-action').length === 1")
     assert requests[-1]["key"] == ["key_type"]
     assert page.locator("#f-key").input_value() == "key_type"
-    # The whole action is listed, open, with the matching change marked and the others receding.
-    toggle = _toggle(page)
+    # The first matching action is auto-expanded, with the matching child marked and others receding.
+    toggle = _toggle(page, 0)
     assert toggle.get_attribute("aria-expanded") == "true"
     children = page.locator("#auditBody tr.audit-child")
     assert children.count() == 3 and children.nth(0).is_visible()
     assert [children.nth(i).get_attribute("class") for i in range(3)] == [
         "audit-child audit-dim", "audit-child audit-match", "audit-child audit-dim"]
     assert children.nth(1).locator(".badge").inner_text() == "match"
+    assert not errors
+
+
+def test_find_expands_only_the_first_matching_action(audit_page):
+    """When searching matches multiple actions (including sub-items), only the first expands."""
+    page, errors, _, ids, _ = audit_page
+    _pick(page, "involves", "test")
+    _submit(page)
+    # Matches 2 actions (ghost owner change, and key creation via its child owner row); only first opens.
+    assert _actions(page).count() == 2
+    assert page.locator("#auditBody tr.audit-detail-row").count() == 1
+    assert _toggle(page, 0).get_attribute("aria-expanded") == "true"
+    assert _toggle(page, 1).get_attribute("aria-expanded") == "false"
+
+    # Searching via q for a child value auto-expands the action and marks the matching child.
+    page.click("#f-clear")
+    page.wait_for_function("document.querySelectorAll('#auditBody tr.audit-detail-row').length === 0")
+    page.fill("#f-q", "NORMAL")
+    _submit(page)
+    assert _actions(page).count() == 1
+    assert page.locator("#auditBody tr.audit-detail-row").count() == 1
+    assert page.locator("#auditBody tr.audit-child.audit-match").count() == 1
+    assert "normal" in page.locator("#auditBody tr.audit-child.audit-match").inner_text()
     assert not errors
 
 
@@ -234,12 +278,16 @@ def test_a_key_naming_a_user_shows_the_name_and_filters_by_the_stored_key(audit_
         db.session.commit()
     page.reload()
     page.wait_for_function("document.querySelectorAll('#auditBody tr.audit-action').length === 6")
-    erased, live = _cells(_actions(page).nth(0)).nth(4), _cells(_actions(page).nth(1)).nth(4)
-    # A live user is a link to the profile; an erased one is plain text.
-    assert live.locator(".audit-key").inner_text() == "role Test User"
-    assert live.locator("a").get_attribute("href") == f"/admin/users/{ids['user']}/profile"
+    # Expand the erased row (nth 0): erased user in key is plain text.
+    _toggle(page, 0).click()
+    erased = page.locator("#auditBody tr.audit-child td").nth(0)
     assert erased.locator(".audit-key").inner_text() == "role Erased user"
     assert erased.locator("a").count() == 0
+    # Expand the live user row (nth 1): live user in key links to profile.
+    _toggle(page, 1).click()
+    live = page.locator("#auditBody tr.audit-child td").nth(0)
+    assert live.locator(".audit-key").inner_text() == "role Test User"
+    assert live.locator("a").get_attribute("href") == f"/admin/users/{ids['user']}/profile"
     # The filter sends the key as stored, token and all.
     stored = f"role [user:{ids['user']}]"
     with page.expect_response(lambda r: "key=role" in r.url):
@@ -327,7 +375,7 @@ def test_a_late_answer_never_replaces_newer_results(audit_page):
     with page.expect_response(lambda r: "target=key" in r.url):
         page.click("#auditFilters button[type=submit]")
     page.wait_for_function("document.querySelector('#rangeLabel').textContent === 'Showing 1 to 1 of 1 actions'")
-    assert _cells(_actions(page).nth(0)).nth(2).inner_text() == "key"
+    assert _cells(_actions(page).nth(0)).nth(3).inner_text() == "key"
     # Now the older (group) request answers.
     assert len(hold["routes"]) == 1 and requests[-2]["target"] == ["group"]
     with page.expect_response(lambda r: "target=group" in r.url):
@@ -335,7 +383,7 @@ def test_a_late_answer_never_replaces_newer_results(audit_page):
     # Give the late answer time to (wrongly) draw its group action.
     page.wait_for_timeout(500)
     assert _actions(page).count() == 1
-    assert _cells(_actions(page).nth(0)).nth(2).inner_text() == "key"
+    assert _cells(_actions(page).nth(0)).nth(3).inner_text() == "key"
     assert page.locator("#rangeLabel").inner_text() == "Showing 1 to 1 of 1 actions"
     assert "target=key" in page.url and page.locator("#f-target").input_value() == "key"
     assert not errors
@@ -440,8 +488,6 @@ def test_a_failed_load_is_announced_and_leaves_nothing_stale(many_actions):
     assert page.locator("#loadError").inner_text() == "Failed to load the audit log."
     assert page.locator("#loadError").get_attribute("role") == "alert"
     assert page.locator("#auditBody tr").count() == 0 and page.locator("#pagination button").count() == 0
-    page.click("#expandAll")
-    page.click("#collapseAll")
     page.unroute("**/admin/api/audit?**")
     _submit(page)
     assert page.locator("#loadError").is_hidden()
@@ -562,18 +608,18 @@ def test_a_late_answer_for_an_older_query_is_dropped(audit_page):
 def test_rows_stack_on_a_phone_with_a_bordered_indent(audit_page):
     page, errors, *_ = audit_page
     page.set_viewport_size({"width": 375, "height": 800})
-    _toggle(page).click()
-    child = page.locator("#auditBody tr.audit-child").nth(0)
-    style = child.evaluate("e => { const s = getComputedStyle(e);"
-                           " return [s.display, s.borderLeftStyle, s.borderLeftWidth]; }")
+    _toggle(page, 2).click()
+    detail_cell = page.locator("#auditBody td.audit-detail-cell")
+    style = detail_cell.evaluate("e => { const s = getComputedStyle(e);"
+                                 " return [s.display, s.borderLeftStyle, s.borderLeftWidth]; }")
     assert style == ["block", "solid", "4px"]
+    child = page.locator("#auditBody tr.audit-child").nth(0)
     # Each cell is labelled with its column; empty ones are left out.
-    assert _cells(child).nth(4).evaluate("e => getComputedStyle(e, '::before').content") == '"Key: "'
-    assert _cells(child).nth(7).is_hidden()
-    # A change shows no "Time:" label of its own.
-    assert _cells(child).nth(0).evaluate("e => getComputedStyle(e, '::before').content") == "none"
-    page.click("#collapseAll")
-    assert child.is_hidden()
+    assert child.locator("td").nth(0).evaluate("e => getComputedStyle(e, '::before').content") == '"Key: "'
+    assert child.locator("td").nth(3).is_hidden()
+    # Clicking the toggle again closes it cleanly.
+    _toggle(page, 2).click()
+    assert detail_cell.count() == 0
     # The stacked table needs no sideways scrolling.
     assert page.evaluate("(t => t.scrollWidth <= t.clientWidth)(document.querySelector('.table-responsive'))")
     assert not errors

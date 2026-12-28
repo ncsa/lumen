@@ -8,15 +8,16 @@ The audit log records who changed Lumen's configuration, what they changed and w
 
 ## Reading the Log
 
-Each row shows:
+Each row represents one action and shows:
 
-- **Time**: when the change was made, in your local time. The newest changes come first. Click **Time** to show the oldest first, and click it again to switch back.
+- **Details toggle (`▸`)**: click the triangle or anywhere on the row to expand and see every change made as part of that action. Only one action is open at a time; opening another closes the previous one.
+- **Time**: when the action was made, in your local time. The newest actions come first. Click **Time** to show the oldest first, and click it again to switch back.
 - **Who**: the user who made the change, linking to their profile, or **System** for changes Lumen made itself (at startup, when `config.yaml` is reloaded, in background jobs and in operator commands).
-- **Target**: the kind of thing the change affected: `user`, `project`, `group`, `key`, `model` or `config`.
-- **ID**: which one. It shows the current name, linking to its page, for example a user's name or a model's name. For a `config` change it shows the top-level section of `config.yaml`. The funnel button next to it shows only the changes to that thing, and the clipboard button copies its ID.
-- **Key**: the field that changed, for example `input_cost_per_million`, `group` or `rate_limiting.chat`. For an action with several changes it names the action, for example `signup`, `created`, `deleted`, `config save` or `config.yaml reload`. Click a key to show only the changes with that key.
-- **Old value** and **New value**: the value before and after the change. Each is blank when there was none, for example the old value of something just created. Users, projects and groups in a value link to their pages. Secrets and free text are never shown, only `(set)`, `(changed)` or `(cleared)`.
-- **Note**: extra information, for example `auto-join` for a group joined automatically, `reload` for a change that came from `config.yaml`, or `web` / `api` for consent. Usually blank.
+- **Target**: the kind of thing the action affected: `user`, `project`, `group`, `key`, `model` or `config`.
+- **ID**: which one. It shows the current name, linking to its page, for example a user's name or a model's name, or a count when an action touched several targets (each target is shown inside the expanded details). For a `config` change it shows the top-level section of `config.yaml`. The funnel button next to it shows only the changes to that thing, and the clipboard button copies its ID.
+- **Action**: a short human-readable summary of what happened (such as **User signed up**, **User login**, **Model access changed**, **API key created**, **Config saved** or **Config reloaded**), with the change count when more than one field changed.
+
+Expanding a row shows every changed field with its **Key**, **Old value**, **New value**, and **Note** (plus **Target** and **ID** when an action spans several objects). Click any **Key** to filter by that key. Each value is blank when there was none, for example the old value of something just created. Users, projects and groups in a value link to their pages. Secrets and free text are never shown, only `(set)`, `(changed)` or `(cleared)`. **Note** carries extra context when present, such as `auto-join`, `reload`, or `web` / `api` for consent.
 
 The log stores users by their ID only, never by name or email. Names are looked up when you view the page, so a renamed user shows their current name. Something deleted since then shows as **deleted project**, **deleted group**, **deleted key** or **deleted model**.
 
@@ -24,18 +25,18 @@ A save in the config editor is one `config save` action by the admin, with one c
 
 ## Actions
 
-One action can change several things. For example, a new user's first login adds them to their auto-join groups, and a `config.yaml` reload can change a rate limit and a model price at once. Such an action is listed as one row, with a **N changes** button under its time:
+One action can change several things. For example, a new user's first login adds them to their auto-join groups, and a `config.yaml` reload can change a rate limit and a model price at once. Every action is listed as one summary row:
 
-- Click the button, or press Enter or Space on it, to show the changes below the action, indented. Click it again to hide them.
-- **Expand all** and **Collapse all**, above the table, open or close every action on the page.
+- Click the triangle in front of a row (or anywhere on the row, or press Enter or Space on the triangle button) to expand its details below it. Click again to collapse it.
+- Only one action is expanded at a time: opening another row automatically closes the currently open row.
 
-An action that changes just one thing is a single row without the button. The page is paged by action: **Display 25 actions** shows 25 actions, however many changes they have.
+The page is paged by action: **Display 25 actions** shows 25 actions, however many changes they have.
 
-On a phone, each row is shown as a list of its fields, and the changes of an action are marked by a bar on their left. The column headers are hidden there, so a **Newest first** / **Oldest first** button above the log switches the order instead of **Time**.
+On a phone, each row is shown as a list of its fields, and the expanded details of an action are marked by a bar on their left. The column headers are hidden there, so a **Newest first** / **Oldest first** button above the log switches the order instead of **Time**.
 
 ## Filtering
 
-Pick filters and click **Apply**. Filters combine: a change must match all of them. An action is listed when the action itself or any of its changes matches, and it is listed whole. Its matching changes are shown open, marked **match**, and its other changes are shown greyed out.
+Pick filters and click **Apply**. Filters combine: a change must match all of them. An action is listed when the action itself or any of its changes matches, and it is listed whole. When a filter matches inside an action's details (a sub-item change, **Key**, **Value names user**, or **Key or value contains**), the first matching action expands automatically so the found item is shown in full, with matching changes marked **match** and the others greyed out.
 
 | Filter | Shows |
 |---|---|
