@@ -963,10 +963,11 @@ def test_free_text_config_fields_are_masked(app, path):
         for part in reversed(path.split(".")):
             out = {part: out}
         return out
-    _, tree = _config_rows(app, config("Ask Jane Roe first"), config("Ask jroe@example.com"))
+    # Neither text holds an email or a URL, so only the free-text rule can keep them out.
+    _, tree = _config_rows(app, config("Ask Jane Roe first"), config("Please ring twice"))
     assert [(p[4], p[5]) for p, _ in tree] == [(None, "(changed)")]
     with app.app_context():
-        assert_audit_free_of("Jane Roe", "jroe")
+        assert_audit_free_of("Jane Roe", "ring twice")
 
 
 def test_the_ghost_is_rendered_as_the_erased_token(app):
