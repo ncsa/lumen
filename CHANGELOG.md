@@ -19,6 +19,7 @@ All notable changes to Lumen will be documented in this file.
 
 ### Fixed
 - Admin coin-pool edits reject `NaN` and `Infinity` with a 400 validation error instead of raising a 500.
+- Chat no longer lets model output inject HTML through math rendering, and a literal `%%MATH_N%%` in a reply no longer breaks the message. (#893)
 
 ## [2.5.1] - 2026-12-13
 
