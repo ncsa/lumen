@@ -1,6 +1,8 @@
 {% extends "base.html" %}
 {% block title %}Approve API key request{% endblock %}
 {% block content %}
+<h1 class="h3 mt-3">Approve API key request</h1>
+
 {% if not verified_client %}
 {# Static warning, deliberately not an aria-live region: it is page content,
    read in order. Rendered server-side only when the client is unverified;
@@ -17,8 +19,6 @@
   </p>
 </div>
 {% endif %}
-
-<h1 class="h3 mt-3">Approve API key request</h1>
 
 <dl class="row mb-3">
   <dt class="col-sm-3">Application:</dt>

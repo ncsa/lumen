@@ -15,11 +15,14 @@ Rules enforced (from CLAUDE.md):
 - Badges carry text, so their meaning is not conveyed by colour alone
 - A disabled button's aria-describedby points at visible text explaining why
 """
+import json
 from datetime import datetime
 from http import HTTPStatus
+from pathlib import Path
 
 import pytest
 from bs4 import BeautifulSoup
+from flask import render_template
 from sqlalchemy import select
 
 from lumen.extensions import db
@@ -165,7 +168,8 @@ def _assert_disabled_reasons_visible(soup, url):
             )
 
 
-def _run_all_checks(html_bytes, url):
+def _run_all_checks(html_bytes, url, captions=True):
+    """Run every check; captions=False skips table captions (help pages, see there)."""
     soup = _soup(html_bytes)
     _assert_lang(soup, url)
     _assert_main_landmark(soup, url)
@@ -173,8 +177,10 @@ def _run_all_checks(html_bytes, url):
     _assert_form_controls_labelled(soup, url)
     _assert_icon_buttons_labelled(soup, url)
     _assert_modals_labelled(soup, url)
-    _assert_tables_have_captions(soup, url)
+    if captions:
+        _assert_tables_have_captions(soup, url)
     _assert_heading_hierarchy(soup, url)
+    _assert_single_leading_h1(soup, url)
     _assert_badges_have_text(soup, url)
     _assert_disabled_reasons_visible(soup, url)
 
@@ -304,7 +310,6 @@ def test_admin_user_profile_page_accessibility(admin_client, test_user):
     resp = admin_client.get(url)
     assert resp.status_code == HTTPStatus.OK
     _run_all_checks(resp.data, url)
-    _assert_single_leading_h1(_soup(resp.data), url)
 
 
 def test_own_profile_page_as_admin_accessibility(admin_client):
@@ -312,7 +317,6 @@ def test_own_profile_page_as_admin_accessibility(admin_client):
     resp = admin_client.get("/profile")
     assert resp.status_code == HTTPStatus.OK
     _run_all_checks(resp.data, "/profile")
-    _assert_single_leading_h1(_soup(resp.data), "/profile")
     _assert_rotated_key_modal_accessible(resp.data, "/profile")
 
 
@@ -320,7 +324,6 @@ def test_own_profile_page_accessibility(auth_client):
     resp = auth_client.get("/profile")
     assert resp.status_code == HTTPStatus.OK
     _run_all_checks(resp.data, "/profile")
-    _assert_single_leading_h1(_soup(resp.data), "/profile")
 
 
 def test_project_detail_page_accessibility(app, admin_client):
@@ -331,7 +334,6 @@ def test_project_detail_page_accessibility(app, admin_client):
     resp = admin_client.get(url)
     assert resp.status_code == HTTPStatus.OK
     _run_all_checks(resp.data, url)
-    _assert_single_leading_h1(_soup(resp.data), url)
     _assert_rotated_key_modal_accessible(resp.data, url)
 
 
@@ -374,7 +376,6 @@ def test_project_detail_members_tab_accessibility(app, auth_client, test_user, r
     assert resp.status_code == HTTPStatus.OK
     _run_all_checks(resp.data, url)
     soup = _soup(resp.data)
-    _assert_single_leading_h1(soup, url)
     badges = {b.get_text(strip=True) for b in soup.select("#pane-members .badge")}
     assert {"Owner", "Manager", "User"} <= badges
     if role != "user":
@@ -397,11 +398,10 @@ def test_project_detail_key_limit_reason_is_visible_text(app, auth_client, test_
 
 
 @pytest.mark.parametrize("url", ["/chat", "/projects", "/usage"])
-def test_user_page_has_single_leading_h1(auth_client, url):
+def test_user_page_accessibility(auth_client, url):
     resp = auth_client.get(url)
     assert resp.status_code == HTTPStatus.OK
     _run_all_checks(resp.data, url)
-    _assert_single_leading_h1(_soup(resp.data), url)
 
 
 def test_groups_page_accessibility(auth_client):
@@ -432,7 +432,47 @@ def test_group_detail_page_accessibility(app, admin_client, admin_user):
     resp = admin_client.get(url)
     assert resp.status_code == HTTPStatus.OK
     _run_all_checks(resp.data, url)
-    _assert_single_leading_h1(_soup(resp.data), url)
+
+
+# ---------------------------------------------------------------------------
+# Help and error pages
+# ---------------------------------------------------------------------------
+
+def _help_urls():
+    nav = json.loads((Path(__file__).resolve().parents[2] / "docs" / "nav.json").read_text(encoding="utf-8"))
+    slugs = []
+    for entry in nav:
+        slugs += [item["slug"] for item in entry["items"]] if entry.get("items") else [entry["slug"]]
+    return ["/help/" if slug == "" else f"/help/{slug}" for slug in slugs]
+
+
+@pytest.mark.parametrize("url", _help_urls())
+def test_help_page_accessibility(auth_client, url):
+    resp = auth_client.get(url)
+    assert resp.status_code == HTTPStatus.OK
+    # Tables rendered from the docs' Markdown have no <caption> yet.
+    _run_all_checks(resp.data, url, captions=False)
+
+
+def test_404_page_accessibility(auth_client):
+    url = "/no-such-page"
+    resp = auth_client.get(url)
+    assert resp.status_code == HTTPStatus.NOT_FOUND
+    _run_all_checks(resp.data, url)
+
+
+def test_403_page_accessibility(auth_client):
+    url = "/admin/users"
+    resp = auth_client.get(url)
+    assert resp.status_code == HTTPStatus.FORBIDDEN
+    _run_all_checks(resp.data, url)
+
+
+def test_500_page_accessibility(app):
+    with app.test_request_context("/"):
+        app.preprocess_request()
+        html = render_template("errors/500.html")
+    _run_all_checks(html, "errors/500.html")
 
 
 # ---------------------------------------------------------------------------

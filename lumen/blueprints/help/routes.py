@@ -118,9 +118,9 @@ def index_page():
     path = _SLUG_MAP.get("")
     if path is None:
         abort(HTTPStatus.NOT_FOUND)
-    title, content = _read_markdown(path)
+    _, content = _read_markdown(path)
     content = _substitute_actual_host(content)
-    return render_template("help.html", title=title, page_content=content,
+    return render_template("help.html", page_content=content,
                            sections=DOC_NAV, current_slug="")
 
 
@@ -129,7 +129,7 @@ def page(slug):
     path = _SLUG_MAP.get(slug)
     if path is None:
         abort(HTTPStatus.NOT_FOUND)
-    title, content = _read_markdown(path)
+    _, content = _read_markdown(path)
     content = _substitute_actual_host(content)
-    return render_template("help.html", title=title, page_content=content,
+    return render_template("help.html", page_content=content,
                            sections=DOC_NAV, current_slug=slug)
