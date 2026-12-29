@@ -15,6 +15,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tests.conftest import stream_args
+
 
 def _expected_salt(app, entity_id):
     secret = app.config["SECRET_KEY"]
@@ -177,7 +179,7 @@ def test_chat_stream_injects_entity_cache_salt(app, test_user, test_model_endpoi
         db.session.add(EntityLimit(entity_id=test_user["id"], max_coins=-2, refresh_coins=0, starting_coins=0))
         db.session.commit()
         with patch("lumen.services.llm.openai.OpenAI", mock_cls):
-            list(send_message_stream([], "test-model", entity_id=test_user["id"]))
+            list(send_message_stream([], "test-model", entity_id=test_user["id"], **stream_args("test-model", test_user["id"])))
         kwargs = mock_client.chat.completions.create.call_args.kwargs
         assert kwargs["extra_body"] == {"cache_salt": _expected_salt(app, test_user["id"])}
 
@@ -187,6 +189,6 @@ def test_chat_stream_no_salt_without_entity(app, test_model_endpoint):
     mock_cls, mock_client = _mock_openai_capture()
     with app.app_context():
         with patch("lumen.services.llm.openai.OpenAI", mock_cls):
-            list(send_message_stream([], "test-model"))
+            list(send_message_stream([], "test-model", **stream_args("test-model")))
         # No entity → nothing to key a salt on → empty extra_body (no isolation claimed).
         assert mock_client.chat.completions.create.call_args.kwargs["extra_body"] == {}

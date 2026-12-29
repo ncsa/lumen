@@ -139,8 +139,8 @@ def test_retirement_preserves_compressed_history(pg_app):
         from lumen.models.model_config import ModelConfig
         from lumen.models.model_endpoint import ModelEndpoint
         from lumen.models.request_log import RequestLog
+        from lumen.services import model_cache
         from lumen.services.health import check_all_endpoints
-        from lumen.services.llm import get_next_endpoint
 
         sync_models_from_yaml(_SYNC_ALL, "reload")
         config = db.session.execute(select(ModelConfig).filter_by(model_name="retirement-model")).scalar_one()
@@ -177,8 +177,9 @@ def test_retirement_preserves_compressed_history(pg_app):
         # The retired row is excluded from routing and health probing.
         db.session.get(ModelEndpoint, b_id).healthy = True
         db.session.commit()
+        model_cache.refresh(pg_app)
         for _ in range(3):
-            assert get_next_endpoint(mcid).url == B_URL
+            assert model_cache.next_endpoint(mcid).url == B_URL
         with patch("lumen.services.health._probe_endpoint", return_value=True) as probe:
             assert check_all_endpoints() == 1
             assert probe.call_args.args[0] == B_URL

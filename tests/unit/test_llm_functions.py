@@ -9,7 +9,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 from sqlalchemy import func, select
 
+from lumen.services import model_cache
 from lumen.services.llm import PoolLimit, best_group_pool_limit
+from tests.conftest import stream_args
 
 # Named test values — written as expressions so the static analyser
 # does not flag bare 3-digit literals on these definition lines.
@@ -86,49 +88,42 @@ def _set_owner(db, model_id, owner_entity_id):
 # Endpoint selection
 # ---------------------------------------------------------------------------
 
-def test_get_next_endpoint_no_endpoints(app, test_model):
+def test_next_endpoint_no_endpoints(app, test_model):
     with app.app_context():
-        from lumen.services.llm import get_next_endpoint
-        assert get_next_endpoint(test_model["id"]) is None
+        assert model_cache.next_endpoint(test_model["id"]) is None
 
 
-def test_get_next_endpoint_returns_healthy(app, test_model):
+def test_next_endpoint_returns_healthy(app, test_model):
     with app.app_context():
         from lumen.extensions import db
         from lumen.models.model_endpoint import ModelEndpoint
-        from lumen.services.llm import get_next_endpoint
         ep = ModelEndpoint(model_config_id=test_model["id"], url="http://x/v1", api_key="k", healthy=True)
         db.session.add(ep)
         db.session.commit()
-        result = get_next_endpoint(test_model["id"])
+        result = model_cache.next_endpoint(test_model["id"])
         assert result is not None
-        assert result.healthy is True
+        assert result.id == ep.id
 
 
-def test_get_next_endpoint_skips_unhealthy(app, test_model):
+def test_next_endpoint_skips_unhealthy(app, test_model):
     with app.app_context():
         from lumen.extensions import db
         from lumen.models.model_endpoint import ModelEndpoint
-        from lumen.services.llm import get_next_endpoint
         db.session.add(ModelEndpoint(model_config_id=test_model["id"], url="http://x/v1", api_key="k", healthy=False))
         db.session.commit()
-        assert get_next_endpoint(test_model["id"]) is None
+        assert model_cache.next_endpoint(test_model["id"]) is None
 
 
-def test_get_next_endpoint_round_robin(app, test_model):
+def test_next_endpoint_round_robin(app, test_model):
     with app.app_context():
         from lumen.extensions import db
         from lumen.models.model_endpoint import ModelEndpoint
-        from lumen.services import llm as llm_mod
-        from lumen.services.llm import get_next_endpoint
         ep1 = ModelEndpoint(model_config_id=test_model["id"], url="http://ep1/v1", api_key="k1", healthy=True)
         ep2 = ModelEndpoint(model_config_id=test_model["id"], url="http://ep2/v1", api_key="k2", healthy=True)
         db.session.add_all([ep1, ep2])
         db.session.commit()
-        # Reset counter so test is deterministic
-        llm_mod._rr_counters[test_model["id"]] = 0
-        r1 = get_next_endpoint(test_model["id"])
-        r2 = get_next_endpoint(test_model["id"])
+        r1 = model_cache.next_endpoint(test_model["id"])
+        r2 = model_cache.next_endpoint(test_model["id"])
         assert r1.id != r2.id  # alternates between the two
 
 
@@ -424,152 +419,6 @@ def test_best_group_pool_limit_all_zero_returns_none(rows):
 # send_message_stream — streaming path tests
 # ---------------------------------------------------------------------------
 
-def test_stream_unknown_model_raises(app):
-    with app.app_context():
-        from lumen.services.llm import send_message_stream
-        with pytest.raises(ValueError, match="Unknown or inactive model"):
-            list(send_message_stream([], "nonexistent-model"))
-
-
-def test_stream_no_endpoint_raises(app, test_model):
-    with app.app_context():
-        from lumen.services.llm import send_message_stream
-        # test_model exists but has no endpoints
-        with pytest.raises(RuntimeError, match="No healthy endpoints"):
-            list(send_message_stream([], test_model["model_name"]))
-
-
-def test_stream_uses_authorized_canonical_model_after_alias_retarget(app):
-    """A stream authorized against a canonical model must not be re-routed when
-    the alias is retargeted (config reload) after the view's access check.
-
-    The view resolves the alias once, checks access, then threads the authorized
-    canonical ``model_config_id`` into the stream. The generator must load that
-    canonical config rather than re-resolving the alias, so a reload that points
-    the alias at a private model cannot route or bill the request against it.
-    """
-    with app.app_context():
-        from lumen.extensions import db
-        from lumen.models.model_alias import ModelAlias
-        from lumen.models.model_config import ModelConfig
-        from lumen.models.model_endpoint import ModelEndpoint
-        from lumen.services.llm import send_message_stream
-        from lumen.services.model_resolver import resolve_model_config
-
-        authorized = ModelConfig(
-            model_name="authorized-model",
-            input_cost_per_million=1.0, output_cost_per_million=2.0,
-        )
-        private = ModelConfig(
-            model_name="private-model",
-            input_cost_per_million=1.0, output_cost_per_million=2.0,
-        )
-        db.session.add_all([authorized, private])
-        db.session.flush()
-        db.session.add(ModelAlias(alias="public-alias", model_config_id=authorized.id))
-        db.session.add(ModelEndpoint(model_config_id=authorized.id, url="http://auth/v1",
-                                     api_key="k", model_name="auth-remote", healthy=True))
-        db.session.add(ModelEndpoint(model_config_id=private.id, url="http://private/v1",
-                                     api_key="k", model_name="private-remote", healthy=True))
-        db.session.commit()
-        db.session.refresh(authorized)
-        db.session.refresh(private)
-
-        # Preflight: resolve the alias to the authorized canonical model.
-        preflight = resolve_model_config("public-alias")
-        assert preflight is not None and preflight.id == authorized.id
-
-        # Config reload retargets the alias onto a private (unauthorized) model.
-        alias_row = db.session.execute(
-            select(ModelAlias).filter_by(alias="public-alias")
-        ).scalar_one()
-        alias_row.model_config_id = private.id
-        db.session.commit()
-
-        chunks = [_Chunk(content="hi"), _Chunk(usage=_Usage(prompt_tokens=3, completion_tokens=1))]
-        with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)) as mock_cls:
-            _drain(send_message_stream([], "public-alias", model_config_id=authorized.id))
-
-        created = mock_cls.return_value.chat.completions.create
-        assert created.call_args.kwargs["model"] == "auth-remote"
-
-
-def test_stream_rejects_pinned_model_disabled_after_preflight(app):
-    """A canonical model pinned at preflight that is disabled before the
-    generator runs must be rejected, never sent to upstream.
-
-    The view resolves and authorizes the canonical id once, then threads it
-    into send_message_stream as ``model_config_id``. If the row is disabled or
-    expired after preflight, the generator must refuse to select an endpoint
-    rather than send the request to the model's (still healthy) backend.
-    """
-    with app.app_context():
-        from lumen.extensions import db
-        from lumen.models.model_config import ModelConfig
-        from lumen.services.llm import send_message_stream
-
-        pinned = ModelConfig(
-            model_name="pinned-model",
-            input_cost_per_million=1.0, output_cost_per_million=2.0,
-        )
-        db.session.add(pinned)
-        db.session.commit()
-        pinned_id = pinned.id
-
-        # Model becomes hard-disabled after the preflight access check.
-        db.session.get(ModelConfig, pinned_id).disabled = True
-        db.session.commit()
-
-        reached_endpoint = False
-
-        def _assert_not_reached(model_config_id):
-            nonlocal reached_endpoint
-            reached_endpoint = True
-            raise AssertionError("request reached endpoint selection for a disabled model")
-
-        from unittest.mock import patch
-        with patch("lumen.services.llm.get_next_endpoint", _assert_not_reached):
-            with pytest.raises(ValueError, match="Unknown or inactive model"):
-                list(send_message_stream([], "pinned-model", model_config_id=pinned_id))
-        assert reached_endpoint is False
-
-
-def test_stream_rejects_pinned_model_past_end_date_after_preflight(app):
-    """A canonical model whose end date passes after preflight is rejected."""
-    from datetime import timedelta
-
-    with app.app_context():
-        from lumen.extensions import db
-        from lumen.models.model_config import ModelConfig
-        from lumen.services.llm import send_message_stream
-        from lumen.timeutils import utcnow
-
-        pinned = ModelConfig(
-            model_name="pinned-expiring-model",
-            input_cost_per_million=1.0, output_cost_per_million=2.0,
-        )
-        db.session.add(pinned)
-        db.session.commit()
-        pinned_id = pinned.id
-
-        # The model's end date passes after the preflight access check.
-        db.session.get(ModelConfig, pinned_id).end_date = utcnow() - timedelta(days=1)
-        db.session.commit()
-
-        from unittest.mock import patch
-        reached_endpoint = False
-
-        def _assert_not_reached(model_config_id):
-            nonlocal reached_endpoint
-            reached_endpoint = True
-            raise AssertionError("request reached endpoint selection for an expired model")
-
-        with patch("lumen.services.llm.get_next_endpoint", _assert_not_reached):
-            with pytest.raises(ValueError, match="Unknown or inactive model"):
-                list(send_message_stream([], "pinned-expiring-model", model_config_id=pinned_id))
-        assert reached_endpoint is False
-
-
 def test_stream_yields_content_chunks(app, test_model_endpoint):
     model_name = "test-model"
     chunks = [
@@ -580,7 +429,7 @@ def test_stream_yields_content_chunks(app, test_model_endpoint):
     with app.app_context():
         from lumen.services.llm import send_message_stream
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)):
-            texts, thinkings, result = _drain(send_message_stream([], model_name))
+            texts, thinkings, result = _drain(send_message_stream([], model_name, **stream_args(model_name)))
     assert texts == ["Hello", " world"]
     assert thinkings == []
 
@@ -594,7 +443,7 @@ def test_stream_yields_thinking_chunks(app, test_model_endpoint):
     with app.app_context():
         from lumen.services.llm import send_message_stream
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)):
-            texts, thinkings, result = _drain(send_message_stream([], "test-model"))
+            texts, thinkings, result = _drain(send_message_stream([], "test-model", **stream_args("test-model")))
     assert thinkings == ["step 1"]
     assert texts == ["answer"]
 
@@ -607,7 +456,7 @@ def test_stream_final_result_structure(app, test_model_endpoint):
     with app.app_context():
         from lumen.services.llm import send_message_stream
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)):
-            _, _, result = _drain(send_message_stream([], "test-model"))
+            _, _, result = _drain(send_message_stream([], "test-model", **stream_args("test-model")))
     assert result is not None
     assert result["reply"] == "hi"
     assert result["input_tokens"] == 3
@@ -624,7 +473,7 @@ def test_stream_no_usage_defaults_to_zero_tokens(app, test_model_endpoint):
     with app.app_context():
         from lumen.services.llm import send_message_stream
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)):
-            _, _, result = _drain(send_message_stream([], "test-model"))
+            _, _, result = _drain(send_message_stream([], "test-model", **stream_args("test-model")))
     assert result["input_tokens"] == 0
     assert result["output_tokens"] == 0
 
@@ -638,7 +487,7 @@ def test_stream_thinking_captured_in_result(app, test_model_endpoint):
     with app.app_context():
         from lumen.services.llm import send_message_stream
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)):
-            _, _, result = _drain(send_message_stream([], "test-model"))
+            _, _, result = _drain(send_message_stream([], "test-model", **stream_args("test-model")))
     assert result["thinking"] == "think"
 
 
@@ -647,7 +496,7 @@ def test_stream_no_thinking_is_none(app, test_model_endpoint):
     with app.app_context():
         from lumen.services.llm import send_message_stream
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)):
-            _, _, result = _drain(send_message_stream([], "test-model"))
+            _, _, result = _drain(send_message_stream([], "test-model", **stream_args("test-model")))
     assert result["thinking"] is None
 
 
@@ -667,7 +516,7 @@ def test_stream_with_entity_creates_stat_and_log(app, test_user, test_model_endp
         db.session.add(EntityLimit(entity_id=entity_id, max_coins=-2, refresh_coins=0, starting_coins=0))
         db.session.commit()
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)):
-            _drain(send_message_stream([], "test-model", entity_id=entity_id))
+            _drain(send_message_stream([], "test-model", entity_id=entity_id, **stream_args("test-model", entity_id)))
         stat = db.session.execute(
             select(ModelStat).filter_by(entity_id=entity_id)
         ).scalar_one_or_none()
@@ -689,7 +538,7 @@ def test_stream_without_entity_no_stat_or_log(app, test_model_endpoint):
         from lumen.models.request_log import RequestLog
         from lumen.services.llm import send_message_stream
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)):
-            _drain(send_message_stream([], "test-model"))
+            _drain(send_message_stream([], "test-model", **stream_args("test-model")))
         assert db.session.scalar(select(func.count()).select_from(ModelStat)) == 0
         assert db.session.scalar(select(func.count()).select_from(RequestLog)) == 0
 
@@ -700,7 +549,7 @@ def test_stream_endpoint_model_name_used_in_result(app, test_model_endpoint):
     with app.app_context():
         from lumen.services.llm import send_message_stream
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)):
-            _, _, result = _drain(send_message_stream([], "test-model"))
+            _, _, result = _drain(send_message_stream([], "test-model", **stream_args("test-model")))
     assert result["model"] == "dummy"
 
 
@@ -719,7 +568,7 @@ def test_stream_with_entity_deducts_coins(app, test_user, test_model_endpoint):
         db.session.add(EntityBalance(entity_id=entity_id, coins_left=10))
         db.session.commit()
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)):
-            _drain(send_message_stream([], "test-model", entity_id=entity_id))
+            _drain(send_message_stream([], "test-model", entity_id=entity_id, **stream_args("test-model", entity_id)))
         balance = db.session.execute(
             select(EntityBalance).filter_by(entity_id=entity_id)
         ).scalar_one()
@@ -756,7 +605,7 @@ def test_stream_client_disconnect_bills_estimated_usage(app, test_user, test_mod
         db.session.add(EntityBalance(entity_id=entity_id, coins_left=10))
         db.session.commit()
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)):
-            gen = send_message_stream(messages, "test-model", entity_id=entity_id)
+            gen = send_message_stream(messages, "test-model", entity_id=entity_id, **stream_args("test-model", entity_id))
             assert next(gen) == ("partial", None, None)  # mid-stream
             gen.close()  # simulate client disconnect -> GeneratorExit
         logs = db.session.execute(select(RequestLog).filter_by(entity_id=entity_id)).scalars().all()
@@ -799,7 +648,7 @@ def test_completed_stream_records_a_plausible_duration(app, test_user, test_mode
         db.session.add(EntityLimit(entity_id=entity_id, max_coins=-2, refresh_coins=0, starting_coins=0))
         db.session.commit()
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)):
-            _, _, result = _drain(send_message_stream([], "test-model", entity_id=entity_id))
+            _, _, result = _drain(send_message_stream([], "test-model", entity_id=entity_id, **stream_args("test-model", entity_id)))
         assert 0 <= result["duration"] < _MAX_PLAUSIBLE_SPAN
         log = db.session.execute(select(RequestLog).filter_by(entity_id=entity_id)).scalar_one()
         assert 0 <= log.duration < _MAX_PLAUSIBLE_SPAN
@@ -822,7 +671,7 @@ def test_aborted_stream_records_a_plausible_duration(app, test_user, test_model_
         db.session.add(EntityLimit(entity_id=entity_id, max_coins=-2, refresh_coins=0, starting_coins=0))
         db.session.commit()
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)):
-            gen = send_message_stream([{"role": "user", "content": "hi"}], "test-model", entity_id=entity_id)
+            gen = send_message_stream([{"role": "user", "content": "hi"}], "test-model", entity_id=entity_id, **stream_args("test-model", entity_id))
             assert next(gen) == ("partial", None, None)  # mid-stream
             gen.close()  # client disconnect -> GeneratorExit -> record_stream_abort
         log = db.session.execute(select(RequestLog).filter_by(entity_id=entity_id)).scalar_one()
@@ -839,7 +688,7 @@ def test_time_to_first_token_is_a_plausible_span(app, test_model_endpoint):
     with app.app_context():
         from lumen.services.llm import send_message_stream
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)):
-            _, _, result = _drain(send_message_stream([], "test-model"))
+            _, _, result = _drain(send_message_stream([], "test-model", **stream_args("test-model")))
     ttft = result["time_to_first_token"]
     assert 0 <= ttft < _MAX_PLAUSIBLE_SPAN
     # It is a prefix of the whole stream, so it cannot exceed the duration —
@@ -875,7 +724,7 @@ def test_disconnect_flag_aborts_stream_without_generator_exit(app, test_user, te
         db.session.commit()
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)), \
              patch("lumen.services.llm.client_disconnect_event", return_value=disconnected):
-            gen = send_message_stream(messages, "test-model", entity_id=entity_id)
+            gen = send_message_stream(messages, "test-model", entity_id=entity_id, **stream_args("test-model", entity_id))
             assert next(gen) == ("partial", None, None)
             disconnected.set()
             # Keep iterating rather than closing: the stream must stop itself,
@@ -924,7 +773,7 @@ def test_disconnect_flag_set_after_stream_completes_still_bills(app, test_user, 
         db.session.commit()
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks())), \
              patch("lumen.services.llm.client_disconnect_event", return_value=disconnected):
-            _, _, result = _drain(send_message_stream([], "test-model", entity_id=entity_id))
+            _, _, result = _drain(send_message_stream([], "test-model", entity_id=entity_id, **stream_args("test-model", entity_id)))
         assert result is not None, "the final result dict must still be emitted"
         assert result["output_tokens"] == 1_000_000
         # Billed normally: stats recorded and balance drawn down.
@@ -966,7 +815,7 @@ def test_abort_with_usage_already_in_hand_bills_exactly(app, test_user, test_mod
         db.session.commit()
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks())), \
              patch("lumen.services.llm.client_disconnect_event", return_value=disconnected):
-            gen = send_message_stream([{"role": "user", "content": "hi"}], "test-model", entity_id=entity_id)
+            gen = send_message_stream([{"role": "user", "content": "hi"}], "test-model", entity_id=entity_id, **stream_args("test-model", entity_id))
             assert next(gen) == ("hello", None, None)
             assert list(gen) == []  # the stream stops itself, no final result dict
         log = db.session.execute(select(RequestLog).filter_by(entity_id=entity_id)).scalar_one()
@@ -1014,7 +863,7 @@ def test_abort_with_cache_usage_in_hand_bills_the_cached_split(app, test_user, t
         db.session.commit()
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks())), \
              patch("lumen.services.llm.client_disconnect_event", return_value=disconnected):
-            gen = send_message_stream([{"role": "user", "content": "hi"}], "test-model", entity_id=entity_id)
+            gen = send_message_stream([{"role": "user", "content": "hi"}], "test-model", entity_id=entity_id, **stream_args("test-model", entity_id))
             assert next(gen) == ("hello", None, None)
             assert list(gen) == []  # the stream stops itself, no final result dict
         log = db.session.execute(select(RequestLog).filter_by(entity_id=entity_id)).scalar_one()
@@ -1168,7 +1017,7 @@ def _stream_client_kwargs(app, chunks=None):
     mock_cls = _mock_openai(chunks)
     with app.app_context():
         with patch("lumen.services.llm.openai.OpenAI", mock_cls):
-            _drain(send_message_stream([], "test-model"))
+            _drain(send_message_stream([], "test-model", **stream_args("test-model")))
     assert mock_cls.call_args is not None, "openai.OpenAI was never constructed"
     return mock_cls.call_args.kwargs
 
@@ -1295,7 +1144,7 @@ def test_disconnected_chat_stream_increments_the_counter(app, test_user, test_mo
         from lumen.services.llm import send_message_stream
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)), \
              patch("lumen.services.llm.client_disconnect_event", return_value=disconnected):
-            gen = send_message_stream([], "test-model", entity_id=test_user["id"])
+            gen = send_message_stream([], "test-model", entity_id=test_user["id"], **stream_args("test-model", test_user["id"]))
             next(gen)
             disconnected.set()
             assert list(gen) == []
@@ -1316,7 +1165,7 @@ def test_upstream_failure_is_counted_with_its_own_reason(app, test_user, test_mo
         from lumen.services.llm import send_message_stream
         with patch("lumen.services.llm.openai.OpenAI", MagicMock(return_value=mock_client)):
             with pytest.raises(RuntimeError, match="upstream exploded"):
-                _drain(send_message_stream([], "test-model", entity_id=test_user["id"]))
+                _drain(send_message_stream([], "test-model", entity_id=test_user["id"], **stream_args("test-model", test_user["id"])))
     assert _abort_count("chat", "upstream_error") == before_up + 1
     assert _abort_count("chat", "disconnect") == before_disc  # not double-counted
 
@@ -1372,7 +1221,7 @@ def test_stream_records_ttft_before_ttft_visible_on_reasoning(app, test_user, te
         db.session.add(EntityLimit(entity_id=entity_id, max_coins=-2, refresh_coins=0, starting_coins=0))
         db.session.commit()
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)):
-            _drain(send_message_stream([], "test-model", entity_id=entity_id))
+            _drain(send_message_stream([], "test-model", entity_id=entity_id, **stream_args("test-model", entity_id)))
         log = db.session.execute(select(RequestLog).filter_by(entity_id=entity_id)).scalar_one()
         assert 0 < log.ttft < log.ttft_visible < _MAX_PLAUSIBLE_SPAN
         assert log.outcome == "ok"
@@ -1394,7 +1243,7 @@ def test_stream_without_the_bridge_records_nulls_not_zeros(app, test_user, test_
         db.session.add(EntityLimit(entity_id=entity_id, max_coins=-2, refresh_coins=0, starting_coins=0))
         db.session.commit()
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)):
-            _drain(send_message_stream([], "test-model", entity_id=entity_id))
+            _drain(send_message_stream([], "test-model", entity_id=entity_id, **stream_args("test-model", entity_id)))
         log = db.session.execute(select(RequestLog).filter_by(entity_id=entity_id)).scalar_one()
         assert log.started_at is None
         assert log.queue_wait is None
@@ -1455,7 +1304,7 @@ def test_stream_records_the_bridge_marks_captured_in_the_view(app, test_user, te
         db.session.add(EntityLimit(entity_id=entity_id, max_coins=-2, refresh_coins=0, starting_coins=0))
         db.session.commit()
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)):
-            _drain(send_message_stream([], "test-model", entity_id=entity_id))
+            _drain(send_message_stream([], "test-model", entity_id=entity_id, **stream_args("test-model", entity_id)))
         log = db.session.execute(select(RequestLog).filter_by(entity_id=entity_id)).scalar_one()
         assert log.started_at is not None
         assert log.queue_wait == pytest.approx(_QUEUE_WAIT)
@@ -1482,7 +1331,7 @@ def test_aborted_stream_records_disconnect_outcome(app, test_user, test_model_en
         db.session.add(EntityLimit(entity_id=entity_id, max_coins=-2, refresh_coins=0, starting_coins=0))
         db.session.commit()
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)):
-            gen = send_message_stream([{"role": "user", "content": "hi"}], "test-model", entity_id=entity_id)
+            gen = send_message_stream([{"role": "user", "content": "hi"}], "test-model", entity_id=entity_id, **stream_args("test-model", entity_id))
             assert next(gen) == ("partial", None, None)  # mid-stream
             gen.close()  # client disconnect -> GeneratorExit -> record_stream_abort
         log = db.session.execute(select(RequestLog).filter_by(entity_id=entity_id)).scalar_one()

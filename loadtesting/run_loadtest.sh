@@ -131,7 +131,7 @@ EOF
 # symptom is columns that are empty afterwards -- so assert it up front, cheaply.
 echo "==> Verifying the ASGI bridge is stamping timing marks..."
 PROBE_KEY=$(uv run python -c "import yaml; print(yaml.safe_load(open('loadtesting/config.yaml'))['api_keys'][0])")
-# Retry rather than fail on the first attempt: get_next_endpoint() only returns
+# Retry rather than fail on the first attempt: model_cache.next_endpoint() only returns
 # endpoints marked healthy, and the health pass runs on a 60 s interval, so a
 # freshly-synced model can be legitimately unusable for up to a minute after boot.
 # Aborting the run for that would be a false alarm.

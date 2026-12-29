@@ -16,6 +16,7 @@ All notable changes to Lumen will be documented in this file.
 ### Changed
 
 - The Lumen image's entrypoint is a Python module (`python -m lumen.entrypoint`) instead of a shell script. The Lumen and monitor images run as UID/GID 65532. Published images are built on Docker Hardened Images and have no shell; local builds use `python:3.14-slim`. The entrypoint's `bash` mode is gone: use `docker debug` or `kubectl debug`. The monitor image runs the new `monitor start` (migrate, then serve). (#816)
+- Remove unused internal functions and unreachable fallbacks (#911)
 
 ### Fixed
 - UIC and UIS themes: on phones and narrow windows the menu collapses behind a menu button, like the Illinois theme, so Profile, Help, Log Out and the other links are reachable again. (#916)

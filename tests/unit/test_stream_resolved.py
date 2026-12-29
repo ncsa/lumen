@@ -13,6 +13,7 @@ from sqlalchemy import event, select
 
 from lumen.services.cost import calculate_cost
 from lumen.services.llm import StreamTarget
+from tests.conftest import stream_effective
 from tests.unit.test_cache_salt_forwarding import _expected_salt
 from tests.unit.test_llm_functions import _HUGE_TOKEN_COUNT, _Chunk, _drain, _mock_openai, _Usage
 
@@ -32,10 +33,6 @@ def _target(test_model, test_model_endpoint, cached_input_cost=None, cache_write
         cached_input_cost=cached_input_cost,
         cache_write_cost=cache_write_cost,
     )
-
-
-def _no_lookup(*args, **kwargs):
-    raise AssertionError("the generator looked up a model or endpoint despite resolved=")
 
 
 def _pool(db, entity_id):
@@ -67,15 +64,14 @@ def test_resolved_stream_does_no_db_work_before_the_first_token(app, test_user, 
 
     client.chat.completions.create.side_effect = _create
     with app.app_context():
+        effective = stream_effective(test_user["id"], test_model["id"])
         engine = db.engine
         db.session.remove()
         event.listen(engine, "before_cursor_execute", _statement)
         event.listen(engine.pool, "checkout", _checkout)
         try:
-            with patch("lumen.services.llm.openai.OpenAI", mock_cls), \
-                    patch("lumen.services.llm.get_next_endpoint", _no_lookup), \
-                    patch("lumen.services.llm.resolve_model_config", _no_lookup):
-                gen = send_message_stream([], "test-model", entity_id=test_user["id"],
+            with patch("lumen.services.llm.openai.OpenAI", mock_cls):
+                gen = send_message_stream([], "test-model", entity_id=test_user["id"], effective=effective,
                                           resolved=_target(test_model, test_model_endpoint))
                 assert next(gen) == ("Hello", None, None)
                 gen.close()
@@ -100,7 +96,8 @@ def test_resolved_stream_bills_against_the_target(app, test_user, test_model, te
         _pool(db, entity_id)
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)):
             texts, _, result = _drain(send_message_stream(
-                [], "test-model", entity_id=entity_id, resolved=_target(test_model, test_model_endpoint)))
+                [], "test-model", entity_id=entity_id, effective=stream_effective(entity_id, test_model["id"]),
+                resolved=_target(test_model, test_model_endpoint)))
         expected = calculate_cost(_HUGE_TOKEN_COUNT, _HUGE_TOKEN_COUNT, _IN_COST, _OUT_COST)
         assert texts == ["token"]
         assert result["model"] == "resolved-remote"
@@ -131,6 +128,7 @@ def test_resolved_stream_bills_cached_input_at_target_rate(app, test_user, test_
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai([_Chunk(usage=usage)])):
             _drain(send_message_stream(
                 [], "test-model", entity_id=test_user["id"],
+                effective=stream_effective(test_user["id"], test_model["id"]),
                 resolved=_target(test_model, test_model_endpoint, cached_input_cost=0.5)))
         expected = calculate_cost(_HUGE_TOKEN_COUNT, 100, _IN_COST, _OUT_COST,
                                   _HUGE_TOKEN_COUNT // 2, 0.5)
@@ -155,6 +153,7 @@ def test_resolved_stream_bills_cache_write_at_target_rate(app, test_user, test_m
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai([_Chunk(usage=usage)])):
             _drain(send_message_stream(
                 [], "test-model", entity_id=test_user["id"],
+                effective=stream_effective(test_user["id"], test_model["id"]),
                 resolved=_target(test_model, test_model_endpoint,
                                  cached_input_cost=0.5, cache_write_cost=0.25)))
         expected = calculate_cost(_HUGE_TOKEN_COUNT, 100, _IN_COST, _OUT_COST,
@@ -176,6 +175,7 @@ def test_resolved_stream_abort_bills_against_the_target(app, test_user, test_mod
         _pool(db, entity_id)
         with patch("lumen.services.llm.openai.OpenAI", _mock_openai(chunks)):
             gen = send_message_stream(messages, "test-model", entity_id=entity_id,
+                                      effective=stream_effective(entity_id, test_model["id"]),
                                       resolved=_target(test_model, test_model_endpoint))
             assert next(gen) == ("partial", None, None)
             gen.close()  # client disconnect -> GeneratorExit
@@ -199,6 +199,17 @@ def test_resolved_stream_forwards_the_entity_cache_salt(app, test_user, test_mod
         _pool(db, test_user["id"])
         with patch("lumen.services.llm.openai.OpenAI", mock_cls):
             list(send_message_stream([], "test-model", entity_id=test_user["id"],
+                                     effective=stream_effective(test_user["id"], test_model["id"]),
                                      resolved=_target(test_model, test_model_endpoint)))
     kwargs = mock_cls.return_value.chat.completions.create.call_args.kwargs
     assert kwargs["extra_body"] == {"cache_salt": _expected_salt(app, test_user["id"])}
+
+
+@pytest.mark.parametrize("missing", ["resolved", "effective"])
+def test_stream_requires_resolved_and_effective(app, test_model, test_model_endpoint, missing):
+    """The view always picks the target and the pool limit; the generator never looks them up."""
+    from lumen.services.llm import send_message_stream
+    kwargs = {"resolved": _target(test_model, test_model_endpoint), "effective": None}
+    del kwargs[missing]
+    with app.app_context(), pytest.raises(TypeError, match=missing):
+        send_message_stream([], "test-model", **kwargs)

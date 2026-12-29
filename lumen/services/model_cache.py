@@ -322,7 +322,7 @@ def listed_endpoints(model_config_id: int) -> tuple[EndpointSnapshot, ...]:
 def next_endpoint(model_config_id: int) -> Optional[EndpointSnapshot]:
     """The next healthy endpoint for a model using round-robin, or None.
 
-    Snapshot counterpart of ``llm.get_next_endpoint``.
+    Reads the routing snapshot, so it costs no DB query.
     """
     eps = endpoints(model_config_id)
     if not eps:
