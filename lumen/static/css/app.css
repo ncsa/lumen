@@ -393,37 +393,6 @@ body.fill-viewport > :has(> #main-content) > footer {
     animation: blink 1.4s infinite;
 }
 
-/* ── Avatar ──────────────────────────────────────────────────── */
-.avatar-wrapper {
-    position: relative;
-    width: 36px;
-    height: 36px;
-    flex-shrink: 0;
-}
-
-.avatar-img {
-    width: 36px;
-    height: 36px;
-    border-radius: 50%;
-    object-fit: cover;
-}
-
-.avatar-initials {
-    width: 36px;
-    height: 36px;
-    border-radius: 50%;
-    background-color: var(--lumen-primary);
-    color: #fff;
-    font-size: 0.72rem;
-    font-weight: 700;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    user-select: none;
-}
-
 /* ── Progress bars ───────────────────────────────────────────── */
 .progress-bar {
     background-color: var(--lumen-primary);
