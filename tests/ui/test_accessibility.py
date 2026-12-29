@@ -168,7 +168,8 @@ def _assert_disabled_reasons_visible(soup, url):
             )
 
 
-def _run_all_checks(html_bytes, url):
+def _run_all_checks(html_bytes, url, captions=True):
+    """Run every check; captions=False skips table captions (help pages, see there)."""
     soup = _soup(html_bytes)
     _assert_lang(soup, url)
     _assert_main_landmark(soup, url)
@@ -176,7 +177,8 @@ def _run_all_checks(html_bytes, url):
     _assert_form_controls_labelled(soup, url)
     _assert_icon_buttons_labelled(soup, url)
     _assert_modals_labelled(soup, url)
-    _assert_tables_have_captions(soup, url)
+    if captions:
+        _assert_tables_have_captions(soup, url)
     _assert_heading_hierarchy(soup, url)
     _assert_single_leading_h1(soup, url)
     _assert_badges_have_text(soup, url)
@@ -448,19 +450,8 @@ def _help_urls():
 def test_help_page_accessibility(auth_client, url):
     resp = auth_client.get(url)
     assert resp.status_code == HTTPStatus.OK
-    # Every check in _run_all_checks except table captions: tables rendered
-    # from the docs' Markdown have no <caption> yet.
-    soup = _soup(resp.data)
-    _assert_lang(soup, url)
-    _assert_main_landmark(soup, url)
-    _assert_images_have_alt(soup, url)
-    _assert_form_controls_labelled(soup, url)
-    _assert_icon_buttons_labelled(soup, url)
-    _assert_modals_labelled(soup, url)
-    _assert_heading_hierarchy(soup, url)
-    _assert_single_leading_h1(soup, url)
-    _assert_badges_have_text(soup, url)
-    _assert_disabled_reasons_visible(soup, url)
+    # Tables rendered from the docs' Markdown have no <caption> yet.
+    _run_all_checks(resp.data, url, captions=False)
 
 
 def test_404_page_accessibility(auth_client):
