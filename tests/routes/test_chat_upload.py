@@ -130,3 +130,49 @@ def test_upload_custom_allowed_extensions(app, auth_client):
         assert resp.status_code == HTTPStatus.OK
     finally:
         app.config["YAML_DATA"].get("chat", {}).pop("upload", None)
+
+
+# ── DB connection released before the upload is read and parsed (#900) ───────
+
+def _blank_pdf():
+    import pypdf
+    writer = pypdf.PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    buf = io.BytesIO()
+    writer.write(buf)
+    return buf.getvalue()
+
+
+def test_upload_releases_db_connection_before_reading_and_parsing(
+    app, auth_client, monkeypatch,
+):
+    import pypdf
+    from werkzeug.datastructures import FileStorage
+
+    from lumen.blueprints.chat import routes
+    from lumen.extensions import db
+
+    with app.app_context():
+        pool = db.engine.pool
+    seen = []
+
+    def checking_read(self, *args):
+        seen.append(("read", pool.checkedout()))
+        return self.stream.read(*args)
+
+    real_reader = pypdf.PdfReader
+
+    def checking_reader(*args, **kwargs):
+        seen.append(("parse", pool.checkedout()))
+        return real_reader(*args, **kwargs)
+
+    monkeypatch.setattr(FileStorage, "read", checking_read, raising=False)
+    monkeypatch.setattr(routes.pypdf, "PdfReader", checking_reader)
+
+    resp = _post_upload(auth_client, "doc.pdf", _blank_pdf())
+    assert resp.status_code == HTTPStatus.OK
+    assert resp.get_json()["type"] == "doc"
+    # The test client also reads the file while building the request; every
+    # read, including the handler's f.read(), must find the pool free.
+    assert {step for step, _ in seen} == {"read", "parse"}
+    assert all(checked_out == 0 for _, checked_out in seen), seen

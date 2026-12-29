@@ -962,3 +962,75 @@ def test_rejected_audio_request_is_never_admitted(
     assert resp.status_code == HTTPStatus.TOO_MANY_REQUESTS
     assert state.admits == 0
     assert state.inflight == 0
+
+
+# ── DB connection released before the upload body is read (#900) ──────────────
+
+class _PoolCheckingStream:
+    """WSGI input stream that fails if a DB connection is checked out while the
+    request body is being read from the client."""
+
+    def __init__(self, body, pool):
+        self._body = BytesIO(body)
+        self._pool = pool
+        self.reads = 0
+
+    def read(self, *args):
+        self.reads += 1
+        assert self._pool.checkedout() == 0, (
+            "DB connection checked out while the upload body is read"
+        )
+        return self._body.read(*args)
+
+    def tell(self):
+        return self._body.tell()
+
+    def seek(self, *args):
+        return self._body.seek(*args)
+
+
+def test_audio_releases_db_connection_before_reading_the_upload(
+    app, client, test_user, test_model, test_model_endpoint, api_key,
+):
+    from werkzeug.test import EnvironBuilder
+
+    token, ak_id = api_key
+    with app.app_context():
+        from lumen.extensions import db
+        _grant_finite_pool(app, test_user["id"], coins=100)
+        _set_audio_rate(app, test_model["id"], 0.6)
+        pool = db.engine.pool
+
+    builder = EnvironBuilder(method="POST", data=_audio_data())
+    try:
+        environ = builder.get_environ()
+        body = environ["wsgi.input"].read()
+        content_type = environ["CONTENT_TYPE"]
+    finally:
+        builder.close()
+    stream = _PoolCheckingStream(body, pool)
+    payload = {"text": "hello world", "usage": {"type": "duration", "seconds": 11}}
+    with patch("lumen.blueprints.api.routes.openai.OpenAI", _mock_openai(payload)):
+        resp = client.post(
+            "/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {token}"},
+            input_stream=stream,
+            content_type=content_type,
+            content_length=len(body),
+        )
+    assert resp.status_code == HTTPStatus.OK
+    assert resp.get_json()["text"] == "hello world"
+    assert stream.reads > 0
+
+    expected_cost = round(11 / 3600 * 0.6, 6)
+    with app.app_context():
+        from sqlalchemy import select
+
+        from lumen.models.api_key import APIKey
+        from lumen.models.request_log import RequestLog
+
+        log = db.session.execute(select(RequestLog)).scalar_one()
+        assert log.audio_seconds == 11
+        assert float(log.cost) == expected_cost
+        ak = db.session.get(APIKey, ak_id)
+        assert ak.audio_seconds == 11

@@ -146,6 +146,11 @@ def chat_page():
 @login_required
 @limiter.limit(_chat_limit, key_func=_chat_entity_id)
 def chat_upload():
+    # Nothing below touches the DB, so hand the connection that login_required
+    # checked out back to the pool now. In production the CSRF hook has already
+    # parsed the multipart body before any connection was checked out, so this
+    # covers only the file read, the type sniffing and the PDF parse.
+    db.session.remove()
     allowed, max_bytes, max_chars = _upload_config()
 
     f = request.files.get("file")
