@@ -7,18 +7,20 @@
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/css/bootstrap.min.css" integrity="sha384-sRIl4kxILFvY47J16cr9ZwB07vP4J8+LH7qKQnuqkuIAvNWLzeN8tE5YBujZqJLB" crossorigin="anonymous">
   <link rel="stylesheet" href="https://cdn.toolkit.illinois.edu/3/toolkit.css">
   <script type="module" src="https://cdn.toolkit.illinois.edu/3/toolkit.js"></script>
+  {# onfocus, not popup: SkipTo's popup mode on iPhone/iPad hides its button and adds an off-screen link (#802). #}
   <script src="https://skipto-landmarks-headings.github.io/page-script-5/dist/skipto.min.js"
-          data-skipto="colorTheme:illinois; displayOption:popup"></script>
+          data-skipto="colorTheme:illinois; displayOption:onfocus"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.1/dist/chart.umd.min.js" integrity="sha384-Emf5ZVIUiarAdhkgtqK+5/Z5qIvM6QoVrS+qAVtfyZVuD5lIHrac0me485+Antp0" crossorigin="anonymous"></script>
   <link rel="stylesheet" href="{{ url_for('monitor.static', filename='monitor.css') }}">
 </head>
 <body>
+<a class="skip-link" href="#main-content">Skip to main content</a>
 <ilw-page class="ilw-margin ilw-font" style="display:flex;flex-direction:column;min-height:100vh">
   <ilw-header slot="header">
     <a slot="site-name" href="{{ url_for('monitor.index') }}">Lumen Monitor</a>
   </ilw-header>
 
-  <main id="main-content">
+  <main id="main-content" tabindex="-1">
     <div class="container-fluid mt-3 px-2 px-md-4"
          id="detail"
          data-series-url="{{ url_for('monitor.api_series') }}"

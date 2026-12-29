@@ -12,6 +12,45 @@ ilw-page { --ilw-margin--side: 1.875rem; }
 /* ilw-page sizes its grid column to the content's min-content width; keep the wide table inside the viewport. */
 #main-content { contain: inline-size; }
 
+/* Native skip link (#802): visually hidden at the top-left corner, never moved off-screen, so
+   phones can show it in place when it gets focus. Navy on white text is well above 4.5:1. */
+.skip-link {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.skip-link:focus {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 2000000;
+  width: auto;
+  height: auto;
+  padding: .75rem 1.25rem;
+  margin: 0;
+  overflow: visible;
+  clip: auto;
+  background-color: var(--theme-primary);
+  color: #fff;
+  font-weight: 600;
+  text-decoration: underline;
+  outline: 3px solid #fff;
+  outline-offset: -6px;
+}
+@media (forced-colors: active) {
+  .skip-link:focus { border: 2px solid LinkText; outline-color: CanvasText; }
+}
+/* <main> takes focus from the skip link (tabindex="-1") only so the next Tab starts there; it is not a control. */
+#main-content:focus { outline: none; }
+
 .state-badge { display: inline-block; padding: 0 .5em; border-radius: .25rem; color: #fff; font-size: .9rem; }
 .state-up { background: var(--status-ok); }
 .state-degraded { background: var(--status-degraded); color: #212529; }
