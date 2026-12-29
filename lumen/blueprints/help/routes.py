@@ -3,7 +3,7 @@ import re
 from http import HTTPStatus
 from pathlib import Path
 
-from flask import Blueprint, abort, has_request_context, render_template, request, send_from_directory
+from flask import Blueprint, abort, has_request_context, make_response, render_template, request, send_from_directory
 
 help_bp = Blueprint("help_bp", __name__, url_prefix="/help")
 
@@ -136,6 +136,19 @@ def _read_markdown(path):
     return title, _rewrite_md_links(content, path)
 
 
+def _no_store(html):
+    """Wrap a rendered help page in a response that shared caches must not keep.
+
+    The page can contain this request's host (see ``_substitute_actual_host``),
+    which comes from caller-controlled headers, so it must never be cached and
+    replayed to another client: ``no-store``, and ``Vary: Host`` as well.
+    """
+    resp = make_response(html)
+    resp.headers["Cache-Control"] = "no-store"
+    resp.vary.add("Host")
+    return resp
+
+
 @help_bp.route("/img/<path:filename>")
 def img(filename):
     return send_from_directory(DOCS_DIR / "img", filename)
@@ -148,8 +161,8 @@ def index_page():
         abort(HTTPStatus.NOT_FOUND)
     title, content = _read_markdown(path)
     content = _substitute_actual_host(content)
-    return render_template("help.html", title=title, page_content=content,
-                           sections=DOC_NAV, current_slug="")
+    return _no_store(render_template("help.html", title=title, page_content=content,
+                                     sections=DOC_NAV, current_slug=""))
 
 
 @help_bp.route("/<path:slug>")
@@ -159,5 +172,5 @@ def page(slug):
         abort(HTTPStatus.NOT_FOUND)
     title, content = _read_markdown(path)
     content = _substitute_actual_host(content)
-    return render_template("help.html", title=title, page_content=content,
-                           sections=DOC_NAV, current_slug=slug)
+    return _no_store(render_template("help.html", title=title, page_content=content,
+                                     sections=DOC_NAV, current_slug=slug))

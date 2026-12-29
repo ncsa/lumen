@@ -22,6 +22,7 @@ All notable changes to Lumen will be documented in this file.
 - Chat no longer lets model output inject HTML through math rendering, and a literal `%%MATH_N%%` in a reply no longer breaks the message. (#893)
 - `seed_analytics.py` runs again against the current schema and reports its progress correctly. (#913)
 - Removes the unused `uptoken.sh` script, avatar CSS classes and `appPrompt` dialog helper. (#913)
+- `/help` pages keep the example host instead of inserting a `Host`, `X-Forwarded-Host` or `X-Forwarded-Proto` value that is not a plain `http(s)` origin (which allowed `javascript:` links), and are sent with `Cache-Control: no-store`. (#894)
 
 ## [2.5.1] - 2026-12-13
 
