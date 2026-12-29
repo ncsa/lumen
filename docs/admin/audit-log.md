@@ -63,4 +63,4 @@ The one exception is erasing a user (`flask erase-entity`, see [Operator Command
 
 The only thing left is one row with target `user` and key `erased`, plus ownership changes on any surviving models (disabled and moved to **Erased user**) and groups (left without an owner) that the user owned. Erased users all look the same, so their remaining rows cannot be told apart, and filtering by an erased user's ID shows nothing.
 
-See [Database Schema](../dbschema.md) for the `audit_logs` table.
+See [Database Schema](https://github.com/ncsa/lumen/blob/main/docs/dbschema.md) for the `audit_logs` table.

@@ -74,12 +74,14 @@ An API key can only use a model after the key's user or project has acknowledged
 
 | Request | Response |
 |---------|----------|
-| `GET /v1/models` | The model is not listed |
-| `GET /v1/models/<id>` | `404 Not Found` |
-| `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations`, `POST /v1/messages`, `POST /v1/systemone`, `POST /v1/decisions` | `403 Forbidden` (`No access to this model`) |
+| `GET /v1/models` | The model is not listed, unless you add `?include_unacknowledged=true`; it is then listed with its open `tags` and its `notice` |
+| `GET /v1/models/<id>` | `200 OK` with the model's acknowledgment fields: `tags` (`needs_ack`, `early_access` or both), `acknowledged_at` (`null`) and the `notice` to read before acknowledging |
+| `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations`, `POST /v1/systemone`, `POST /v1/decisions` | `403 Forbidden` with `code: "consent_required"` and a message naming the acknowledge endpoint |
+| `POST /v1/messages` (Anthropic API) | `403 Forbidden` with `error.type: "permission_error"` (the Anthropic error format has no `code`); the message names the acknowledge endpoint (`POST /v1/models/<id>/acknowledge`) |
 
-Acknowledgment is recorded through the Lumen web pages, not through the API:
+Acknowledge the model once, either over the API or on the Lumen web pages:
 
+- **API:** `POST /v1/models/<id>/acknowledge` with the key (see [Acknowledge a Model](api-reference.md#acknowledge-a-model)). With a project key, only a key created by the project's owner or a manager can acknowledge, and it counts for every key of the project.
 - **Personal keys:** acknowledge the model on your [Profile page](./profile.md#model-access) or on the [model detail page](../models/model-detail.md#access-status).
 - **Project keys:** a project manager or the owner acknowledges the model on the [project page](../projects/projects-detail.md#model-access), which enables it for every key of the project.
 
