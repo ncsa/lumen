@@ -149,23 +149,37 @@
 
   // ── Math + Markdown rendering ───────────────────────────────
   function renderMarkdownWithMath(text) {
+    // Placeholders carry a per-call random nonce so model output cannot forge
+    // them. Letters and digits only, so marked passes them through unchanged.
+    // getRandomValues, not randomUUID: randomUUID needs a secure context.
+    const nonce = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      (b) => b.toString(16).padStart(2, "0")).join("");
+    const mathOne = new RegExp(`MATH${nonce}X(\\d+)X`);
+    const mathAll = new RegExp(mathOne.source, "g");
+    const codeAll = new RegExp(`CODE${nonce}X(\\d+)X`, "g");
     const mathRegions = [];
+    const codeBlocks = [];
+    const anyToken = new RegExp(`(?:MATH|CODE)${nonce}X\\d+X`);
+    const restoreCode = (s) => s.replace(codeAll, (m, i) => codeBlocks[i] ?? m);
     // Extract math regions before marked can mangle them.
     // Order matters: match $$ before $, \[..\] before \(..\).
     // Skip content inside backtick code spans/fences.
     function extract(re, display) {
       text = text.replace(re, (match, latex) => {
+        // A match that spans an earlier code or math token (e.g. the "$...$"
+        // in "$5 (\(x\))–$10") stays literal text, so no token reaches KaTeX;
+        // the earlier region still renders on its own.
+        if (anyToken.test(match)) return match;
         const idx = mathRegions.length;
-        mathRegions.push({ latex, display });
-        return `%%MATH_${idx}%%`;
+        mathRegions.push({ latex, display, source: match });
+        return `MATH${nonce}X${idx}X`;
       });
     }
     // Strip code blocks/spans first so $ inside them isn't matched
-    const codeBlocks = [];
     text = text.replace(/(```[\s\S]*?```|`[^`\n]+`)/g, (m) => {
       const idx = codeBlocks.length;
       codeBlocks.push(m);
-      return `%%CODE_${idx}%%`;
+      return `CODE${nonce}X${idx}X`;
     });
     extract(/\$\$([\s\S]+?)\$\$/g, true);
     extract(/\\\[([\s\S]+?)\\\]/g, true);
@@ -173,21 +187,58 @@
     // Inline $...$: require non-space after opening and before closing $,
     // and don't match lone $ (e.g. "$100").
     extract(/\$([^\s$](?:[^$]*[^\s$])?)\$/g, false);
-    // Restore code blocks
-    text = text.replace(/%%CODE_(\d+)%%/g, (_, i) => codeBlocks[i]);
+    text = restoreCode(text);
 
-    let html = DOMPurify.sanitize(marked.parse(text));
+    // Work on the sanitized DOM, never on the HTML string: KaTeX output goes
+    // in as nodes at text-node positions only, so it cannot break out of an
+    // attribute. Callers insert the returned fragment with replaceChildren.
+    const tpl = document.createElement("template");
+    tpl.innerHTML = DOMPurify.sanitize(marked.parse(text));
+    const root = tpl.content;
 
-    // Replace placeholders with rendered KaTeX
-    html = html.replace(/%%MATH_(\d+)%%/g, (_, i) => {
-      const { latex, display } = mathRegions[i];
-      try {
-        return katex.renderToString(latex, { displayMode: display, throwOnError: false });
-      } catch (e) {
-        return `<code>${escHtml(latex)}</code>`;
+    // Math inside an attribute (e.g. a link title) shows its source text.
+    for (const el of root.querySelectorAll("*")) {
+      for (const attr of Array.from(el.attributes)) {
+        if (mathOne.test(attr.value)) {
+          el.setAttribute(attr.name, attr.value.replace(mathAll, (m, i) => mathRegions[i]?.source ?? m));
+        }
       }
-    });
-    return html;
+    }
+
+    function renderMath({ latex, display }) {
+      const span = document.createElement("span");
+      try {
+        katex.render(latex, span, { displayMode: display, throwOnError: false });
+      } catch (e) {
+        const code = document.createElement("code");
+        code.textContent = latex;
+        return code;
+      }
+      const frag = document.createDocumentFragment();
+      frag.append(...span.childNodes);
+      return frag;
+    }
+
+    // Collect first, then replace: replacing the node the walker is on would
+    // end the walk after the first math region.
+    const hits = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      if (mathOne.test(n.nodeValue)) hits.push(n);
+    }
+    for (const node of hits) {
+      // split with a capture group: odd entries are region indices.
+      const parts = node.nodeValue.split(mathOne);
+      const frag = document.createDocumentFragment();
+      parts.forEach((part, k) => {
+        const region = k % 2 ? mathRegions[part] : null;
+        if (region) frag.appendChild(renderMath(region));
+        else if (k % 2) frag.appendChild(document.createTextNode(`MATH${nonce}X${part}X`));
+        else if (part) frag.appendChild(document.createTextNode(part));
+      });
+      node.replaceWith(frag);
+    }
+    return root;
   }
 
   const STORAGE_MODEL_KEY = "lumen_model";
@@ -585,7 +636,7 @@
         bubble.appendChild(document.createTextNode(content));
       }
     } else {
-      bubble.innerHTML = renderMarkdownWithMath(content);
+      bubble.replaceChildren(renderMarkdownWithMath(content));
     }
 
     const ts = document.createElement("small");
@@ -937,14 +988,14 @@
               streamWrapper.appendChild(streamBubble);
             }
             fullText += event.chunk;
-            streamBubble.innerHTML = renderMarkdownWithMath(fullText);
+            streamBubble.replaceChildren(renderMarkdownWithMath(fullText));
             container.scrollTop = container.scrollHeight;
           }
 
           if (event.done) {
             finalReceived = true;
             if (streamBubble) {
-              streamBubble.innerHTML = renderMarkdownWithMath(event.reply || fullText);
+              streamBubble.replaceChildren(renderMarkdownWithMath(event.reply || fullText));
             }
             chatHistory.push({ role: "assistant", content: event.reply || fullText });
             historyMeta.push({ created_at: utcNowIso(), model });
@@ -1004,7 +1055,7 @@
 
       // Stream ended without a done event — render whatever we got
       if (!finalReceived && fullText) {
-        if (streamBubble) streamBubble.innerHTML = renderMarkdownWithMath(fullText);
+        if (streamBubble) streamBubble.replaceChildren(renderMarkdownWithMath(fullText));
         chatHistory.push({ role: "assistant", content: fullText });
         historyMeta.push({ created_at: utcNowIso(), model });
         updateCopyChatBtn();
