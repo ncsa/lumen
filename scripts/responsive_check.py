@@ -10,7 +10,9 @@ every page/size it reports:
   - horizontal overflow (document scrollWidth > clientWidth) and the elements
     that cause it (outermost elements past the viewport edge whose removal
     shrinks the page);
-  - on chat, whether the input bar is fully visible without scrolling the page.
+  - on chat, whether the input bar is fully visible without scrolling the page:
+    it has a size, and no part of it is outside the viewport or cut off by a
+    box around it (overflow other than visible, or paint containment).
     On short desktop windows (SCROLL_MODE, the same media query as app.css) the
     page scrolls to the bar instead: there it passes when the document scrolls
     and the bar is fully inside the viewport after scrollIntoView, and only the
@@ -94,8 +96,10 @@ ROUTES = [
 EXPECTED_STATUS = {"404": HTTPStatus.NOT_FOUND}
 EXPECTED_REDIRECTS = {"/admin/analytics": "/usage"}
 
-# Returns {overflow, offenders[], chatInput, scrollMode} for the current page at scroll 0. In scroll
-# mode chatInput is whether the document scrolls and the bar is in view after scrollIntoView.
+# Returns {overflow, offenders[], chatInput, scrollMode} for the current page at scroll 0. chatInput is
+# whether the input bar is fully visible: it has a size, and no part of it is outside the viewport or
+# cut off by a box around it. In scroll mode that is measured after scrollIntoView, which must have
+# scrolled only the document.
 PROBE_JS = """scrollModeQuery => {
   document.documentElement.style.scrollBehavior = 'auto';  // Bootstrap's smooth scroll would delay this
   window.scrollTo(0, 0);
@@ -136,29 +140,47 @@ PROBE_JS = """scrollModeQuery => {
   let chatInput = null;
   const bar = document.querySelector('.chat-input-bar');
   if (bar) {
-    const inView = () => {
+    // The bar's containing boxes, across shadow roots (ilw-page puts the page in a slot).
+    const boxes = [];
+    for (let el = bar.parentElement; el;) {
+      if (el !== doc && el !== document.body) boxes.push(el);
+      el = el.assignedSlot || el.parentElement || el.getRootNode().host || null;
+    }
+    const clips = (st, axis) => st[axis] !== 'visible' || /paint|strict|content/.test(st.contain);
+    // Fully visible: a real box, not hidden, and wholly inside the viewport and inside every box
+    // that clips it (overflow other than visible, or paint containment). Within 1px for rounding.
+    const fullyVisible = () => {
       const r = bar.getBoundingClientRect();
-      return r.top >= 0 && r.left >= 0 && r.bottom <= window.innerHeight + 1 && r.right <= vw + 1;
+      if (r.width <= 0 || r.height <= 0 || getComputedStyle(bar).visibility !== 'visible') return false;
+      let left = 0, top = 0, right = vw, bottom = window.innerHeight;
+      for (const el of boxes) {
+        const st = getComputedStyle(el);
+        const b = el.getBoundingClientRect();
+        if (clips(st, 'overflowX')) {
+          left = Math.max(left, b.left + el.clientLeft);
+          right = Math.min(right, b.left + el.clientLeft + el.clientWidth);
+        }
+        if (clips(st, 'overflowY')) {
+          top = Math.max(top, b.top + el.clientTop);
+          bottom = Math.min(bottom, b.top + el.clientTop + el.clientHeight);
+        }
+      }
+      return r.left >= left - 1 && r.top >= top - 1 && r.right <= right + 1 && r.bottom <= bottom + 1;
     };
     if (scrollMode) {
       // The user reaches the bar only with the page's own scroll bar. scrollIntoView also scrolls
       // boxes that clip it (overflow: hidden, ilw-page's shadow DOM), so any such box that moved,
       // or a page whose scrolling is turned off, means the bar is out of reach.
-      const boxes = [];
-      for (let el = bar.parentElement; el;) {
-        if (el !== document.scrollingElement) boxes.push(el);
-        el = el.assignedSlot || el.parentElement || el.getRootNode().host || null;
-      }
       const before = boxes.map(el => el.scrollTop);
       const hidden = el => ['hidden', 'clip'].includes(getComputedStyle(el).overflowY);
       const scrolls = doc.scrollHeight > doc.clientHeight && !hidden(doc) && !hidden(document.body);
       bar.scrollIntoView();
       const onlyPageScrolled = boxes.every((el, i) => el.scrollTop === before[i]);
-      chatInput = scrolls && onlyPageScrolled && inView();
+      chatInput = scrolls && onlyPageScrolled && fullyVisible();
       boxes.forEach((el, i) => { el.scrollTop = before[i]; });
       window.scrollTo(0, 0);
     } else {
-      chatInput = inView();
+      chatInput = fullyVisible();
     }
   }
   return {overflow, offenders, chatInput, scrollMode};
