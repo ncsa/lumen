@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from monitor import buckets, lumen_api
 from monitor.config import DEFAULT_DOWN_ABOVE, ConfigStore
-from monitor.daily import local_day, upsert_daily
+from monitor.daily import daily_rows, local_day, upsert_daily
 from monitor.db import utcnow
 from monitor.models import Probe, Sample
 
@@ -122,6 +122,7 @@ def prune(session: Session, cutoff: datetime) -> None:
 
 
 def _record_models(session: Session, polled_at: datetime, day, models: list[dict]) -> None:
+    rows = daily_rows(session, day, ("lumen",))
     for model in models:
         status = model["status"] or "unknown"
         healthy = _int(model["healthy"])
@@ -136,7 +137,7 @@ def _record_models(session: Session, polled_at: datetime, day, models: list[dict
             input_tokens_last_minute=_last_minute(model.get("input_tokens")),
             output_tokens_last_minute=_last_minute(model.get("output_tokens")),
         ))
-        row = upsert_daily(session, day, model["id"], "lumen", status=status, configured=configured, healthy=healthy)
+        row = upsert_daily(session, day, model["id"], "lumen", rows=rows, status=status, configured=configured, healthy=healthy)
         row.polls = (row.polls or 0) + 1
         row.polls_ok = (row.polls_ok or 0) + (status == "ok")
         row.healthy_sum = (row.healthy_sum or 0) + (healthy or 0)

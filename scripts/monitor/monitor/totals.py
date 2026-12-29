@@ -113,10 +113,15 @@ def split_by_day(start: datetime, end: datetime, tz) -> list[tuple[date, datetim
     return pieces
 
 
-def _watermark(session: Session, model: str, column: str) -> datetime | None:
-    """How far `model`'s metric stored in `column` is counted, or None if it never was."""
-    stmt = select(func.max(getattr(DailyStat, column))).where(DailyStat.model == model, DailyStat.source == "lumen")
-    return session.execute(stmt).scalar_one_or_none()
+def _watermarks(session: Session) -> dict[str, dict[str, datetime | None]]:
+    """Per model, how far each metric column is counted (None if it never was), in one query.
+
+    A model without lumen rows is missing from the map.
+    """
+    columns = list(METRICS.values())
+    stmt = (select(DailyStat.model, *(func.max(getattr(DailyStat, column)) for column in columns))
+            .where(DailyStat.source == "lumen").group_by(DailyStat.model))
+    return {model: dict(zip(columns, values)) for model, *values in session.execute(stmt).all()}
 
 
 class _Rows:
@@ -136,11 +141,12 @@ class _Rows:
         return self.rows[day]
 
 
-def _add_model(session: Session, model: dict, end: datetime, tz) -> None:
+def _add_model(session: Session, model: dict, end: datetime, tz, watermarks: dict[str, dict[str, datetime | None]]) -> None:
+    """Add the model's traffic since its watermarks; `watermarks` is `_watermarks()` from before the run."""
     model_id = model["id"]
     rows = _Rows(session, model_id)
     for metric, column in METRICS.items():
-        covered = _watermark(session, model_id, column) or local_midnight(local_day(end, tz), tz)
+        covered = watermarks.get(model_id, {}).get(column) or local_midnight(local_day(end, tz), tz)
         if end <= covered:
             continue
         span = plan_span(model.get(metric), covered, end)
@@ -160,14 +166,12 @@ def _add_model(session: Session, model: dict, end: datetime, tz) -> None:
 def _finalize(session: Session, end: datetime, tz) -> int:
     """Close earlier days that are fully counted or out of reach of every Lumen window."""
     stmt = select(DailyStat).where(DailyStat.source == "lumen", DailyStat.day < local_day(end, tz), DailyStat.final.is_(False))
-    watermarks: dict[str, list[datetime]] = {}
+    # Read after `_add_model` (the query autoflushes), so the watermarks it advanced in this run count.
+    watermarks = {model: [w for w in found.values() if w is not None] for model, found in _watermarks(session).items()}
     closed = 0
     for row in session.execute(stmt).scalars().all():
-        if row.model not in watermarks:
-            found = (_watermark(session, row.model, column) for column in METRICS.values())
-            watermarks[row.model] = [w for w in found if w is not None]
         day_end = local_midnight(row.day + timedelta(days=1), tz)
-        uncounted = any(w < day_end for w in watermarks[row.model])
+        uncounted = any(w < day_end for w in watermarks.get(row.model, []))
         if uncounted and end - day_end < MONTH:
             continue
         if uncounted:
@@ -193,8 +197,9 @@ def run_models(store: ConfigStore, session_factory: sessionmaker, snapshot: Live
 
     end = snap.polled_at
     with session_factory() as session:
+        watermarks = _watermarks(session)
         for model in snap.models:
-            _add_model(session, model, end, config.timezone)
+            _add_model(session, model, end, config.timezone, watermarks)
         finalized = _finalize(session, end, config.timezone)
         session.commit()
     if finalized:

@@ -11,16 +11,16 @@ from sqlalchemy.orm import sessionmaker
 
 from monitor import hardware, lumen_api, modelsdev
 from monitor.config import Config, ConfigStore, ModelHardware
-from monitor.daily import get_daily, local_day, upsert_daily
+from monitor.daily import daily_rows, local_day, upsert_daily
 from monitor.db import utcnow
+from monitor.models import SOURCES, DailyStat
 
 log = logging.getLogger(__name__)
 
 
-def _avg_healthy(session, day, model: dict) -> float:
-    """Average healthy instances today from the probe counters, or the current count before any probe."""
-    row = get_daily(session, day, model["id"], "lumen")
-    if row is not None and row.polls:
+def _avg_healthy(row: DailyStat, model: dict) -> float:
+    """Average healthy instances today from the probe counters on the model's lumen `row`, or the current count before any probe."""
+    if row.polls:
         return row.healthy_sum / row.polls
     return float(model["healthy"] or 0)
 
@@ -61,22 +61,23 @@ def collect_prices(store: ConfigStore, session_factory: sessionmaker, now: datet
 
     written = {"lumen": 0, "models.dev": 0, "hardware": 0}
     with session_factory() as session:
+        rows = daily_rows(session, day, SOURCES)
         for model in models:
             model_id = model["id"]
-            upsert_daily(session, day, model_id, "lumen", input_price=model["input_price"], output_price=model["output_price"],
-                         cached_input_price=model["cached_input_price"], cache_write_price=model["cache_write_price"])
+            lumen_row = upsert_daily(session, day, model_id, "lumen", rows=rows, input_price=model["input_price"], output_price=model["output_price"],
+                                     cached_input_price=model["cached_input_price"], cache_write_price=model["cache_write_price"])
             written["lumen"] += 1
 
             entry = entries.get(model_id)
             dev_match = modelsdev.match(model_id, model["root"], dev_models, pin=entry.modelsdev_id if entry else None)
             stats = modelsdev.provider_stats(dev_match, price_index) if dev_match else None
             if stats:
-                upsert_daily(session, day, model_id, "models.dev", **stats)
+                upsert_daily(session, day, model_id, "models.dev", rows=rows, **stats)
                 written["models.dev"] += 1
 
-            values = _hardware_values(config, entry, _avg_healthy(session, day, model))
+            values = _hardware_values(config, entry, _avg_healthy(lumen_row, model))
             if values:
-                upsert_daily(session, day, model_id, "hardware", **values)
+                upsert_daily(session, day, model_id, "hardware", rows=rows, **values)
                 written["hardware"] += 1
         session.commit()
     log.info("price run for %s: %s", day, written)
