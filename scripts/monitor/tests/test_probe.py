@@ -4,7 +4,7 @@ from datetime import date, datetime, timedelta
 
 import pytest
 import requests
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from monitor import migrate
 from monitor.cli import main
@@ -373,3 +373,33 @@ def test_cli_collect_probe_lumen_down(env, lumen):
     lumen.status = 500
     assert main(["--config", str(config_path), "collect", "--probe"]) == 1
     assert all_rows(session_factory, Probe)[0].success is False
+
+
+def daily_selects(session_factory, run_it):
+    """The SELECTs on `daily_stats` that `run_it()` sends."""
+    engine = session_factory.kw["bind"]
+    reads = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("SELECT") and "FROM daily_stats" in statement:
+            reads.append(statement)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        run_it()
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    return reads
+
+
+@pytest.mark.parametrize("count", [1, 10])
+def test_probe_reads_daily_stats_once_whatever_the_model_count(env, lumen, count):
+    _, session_factory = env
+    lumen.data = [lumen_model(f"m{i}") for i in range(count)]
+    for minute in range(2):  # the first probe creates today's rows, the second updates them
+        reads = daily_selects(session_factory, lambda: probe(env, lumen, now=NOON + timedelta(minutes=minute)))
+        assert len(reads) == 1, reads
+    with session_factory() as session:
+        stored = session.execute(select(DailyStat).where(DailyStat.source == "lumen")).scalars().all()
+    assert sorted(row.model for row in stored) == sorted(f"m{i}" for i in range(count))
+    assert all(row.polls == 2 for row in stored)

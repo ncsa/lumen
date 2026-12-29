@@ -3,7 +3,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 import requests
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 
 from monitor import migrate, modelsdev
 from monitor.cli import main
@@ -263,3 +263,54 @@ def test_unmatched_lumen_id_warns_and_writes_no_hardware_row(env, http, caplog, 
     stored = rows(session_factory, "hardware")
     assert set(stored) == {("qwen", "hardware"), ("big", "hardware")}
     assert f"lumen_id '{pin}' matches no Lumen model" in caplog.text
+
+
+def daily_selects(session_factory, run_it):
+    """The SELECTs on `daily_stats` that `run_it()` sends."""
+    engine = session_factory.kw["bind"]
+    reads = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("SELECT") and "FROM daily_stats" in statement:
+            reads.append(statement)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        run_it()
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    return reads
+
+
+@pytest.mark.parametrize("extra", [1, 10])
+def test_price_run_reads_daily_stats_once_whatever_the_model_count(env, http, extra):
+    config_path, session_factory = env
+    http.lumen["data"] += [lumen_model(f"extra-{i}") for i in range(extra)]
+    store = ConfigStore(config_path)
+    for _ in range(2):  # the first run creates today's rows, the second updates them
+        reads = daily_selects(session_factory, lambda: collect_prices(store, session_factory, now=NOON))
+        assert len(reads) == 1, reads
+    assert len(rows(session_factory, "lumen")) == 3 + extra
+
+
+def test_hardware_average_comes_from_the_lumen_row_the_run_updates(env, http):
+    config_path, session_factory = env
+    with session_factory() as session:
+        session.add(DailyStat(day=DAY, model="big", source="lumen", polls=4, polls_ok=4, healthy_sum=6))
+        session.commit()
+    collect_prices(ConfigStore(config_path), session_factory, now=NOON)
+    stored = rows(session_factory)
+    assert stored["big", "lumen"].input_price == 0.3  # the same row got today's prices
+    assert stored["big", "hardware"].avg_healthy == 1.5
+    assert stored["big", "hardware"].daily_cost == pytest.approx(2 * RTX6000_DAY * 1.5)
+
+
+def test_first_run_creates_the_rows_and_uses_current_healthy(env, http):
+    config_path, session_factory = env
+    http.lumen["data"][0]["instances"]["healthy"] = 2
+    assert rows(session_factory) == {}
+    collect_prices(ConfigStore(config_path), session_factory, now=NOON)
+    stored = rows(session_factory)
+    assert (stored["qwen", "lumen"].polls, stored["qwen", "lumen"].input_price) == (0, 0.2)
+    assert stored["qwen", "hardware"].avg_healthy == 2.0
+    assert stored["qwen", "hardware"].daily_cost == pytest.approx(2 * RTX6000_DAY)
