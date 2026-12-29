@@ -490,6 +490,8 @@ Each theme lives under `themes/<name>/`:
 
 A custom `_ThemeLoader` (Jinja2 `BaseLoader`) checks the active theme directory first, then falls back to `lumen/templates/`. The config watcher hot-reloads the active theme when `app.theme` changes in `config.yaml`.
 
+A theme's `templates/theme/header.html` must render the page's single banner landmark (a top-level `<header>` or an element with `role="banner"`), and its `templates/theme/footer.html` the single contentinfo landmark (a top-level `<footer>` or `role="contentinfo"`); `tests/ui/test_accessibility.py` checks this for every bundled theme.
+
 Each theme's `templates/theme/head_extras.html` sets `--theme-primary`, and `app.css` and the core templates (buttons, nav, outlines, the admin config nav, the user-groups editor and the usage charts) read it instead of hard-coding Illinois navy, which remains only as the fallback; the one exception is the SkipTo widget in `base.html` and `landing.html`, which keeps `colorTheme:illinois`. Hover shades and focus rings are derived with `color-mix()`; browsers without it keep readable primary-button states and a visible keyboard focus ring.
 
 Footer content is driven by optional `theme.yaml` keys that each theme's `templates/theme/footer.html` reads:
