@@ -19,7 +19,7 @@ from tests.ui.test_chat_copy import _open_stored, _send
 
 BUBBLE = ".chat-bubble-assistant"
 TWO_PARAGRAPHS = "$x^2$\n\n$$\\int_0^1 x\\,dx$$"
-LEFTOVER = re.compile(r"MATH[0-9a-f]+X\d+X")
+LEFTOVER = re.compile(r"(?:MATH|CODE)[0-9a-f]+X\d+X")
 ATTR_TITLE = "$a$<img src=x onerror=window.__pwned=1>"
 ATTR_PAYLOAD = f'<a title="{ATTR_TITLE}">x</a>'
 LINK_TITLE_PAYLOAD = f'[x](https://e.example "{ATTR_TITLE}")'
@@ -142,6 +142,28 @@ def test_math_nested_in_a_later_region_keeps_its_source_in_an_attribute(chat, st
     page = _show_stored(chat, stored_reply, f'<a title="{title}">x</a>')
 
     assert page.get_attribute(f"{BUBBLE} a", "title") == title
+    assert chat.errors == []
+
+
+def test_math_nested_in_a_later_region_renders_once_in_text(chat, stored_reply):
+    # The $...$ pass would capture the already extracted \(x\) region; it stays text.
+    page = _show_stored(chat, stored_reply, "Price $5 (\\(x\\))–$10")
+
+    text = page.text_content(BUBBLE)
+    assert not LEFTOVER.search(text)
+    assert page.locator(f"{BUBBLE} .katex").count() == 1
+    assert page.inner_text(BUBBLE).startswith("Price $5 (")
+    assert ")–$10" in text
+    assert chat.errors == []
+
+
+def test_code_span_inside_math_stays_code(chat, stored_reply):
+    page = _show_stored(chat, stored_reply, "$\\text{use `a`}$")
+
+    assert not LEFTOVER.search(page.text_content(BUBBLE))
+    assert page.locator(f"{BUBBLE} .katex").count() == 0
+    assert page.inner_text(f"{BUBBLE} code") == "a"
+    assert page.inner_text(BUBBLE).startswith("$\\text{use a}$")
     assert chat.errors == []
 
 
