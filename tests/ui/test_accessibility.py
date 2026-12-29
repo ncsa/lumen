@@ -212,7 +212,6 @@ def test_base_page_skipto_uses_onfocus(auth_client):
     _assert_skipto_onfocus(auth_client.get("/models").data, "/models (base.html)")
 
 
-
 def test_models_page(auth_client):
     resp = auth_client.get("/models")
     assert resp.status_code == HTTPStatus.OK

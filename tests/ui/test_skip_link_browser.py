@@ -132,7 +132,7 @@ def test_skip_link_is_visible_on_focus_and_moves_to_main(open_page, kind, path):
     # Before focus: a clipped 1px box at the top-left, not moved off-screen.
     before = _box(page, ".skip-link")
     assert before["width"] == 1 and before["height"] == 1, before
-    assert abs(before["x"]) <= 1 and abs(before["y"]) <= 1, before
+    assert before["x"] == 0 and before["y"] == 0, before
     assert page.eval_on_selector(".skip-link", "el => getComputedStyle(el).clip") == "rect(0px, 0px, 0px, 0px)"
 
     page.focus(".skip-link")
