@@ -98,8 +98,10 @@ llm:
                         # goes quiet while thinking before emitting its first content
                         # token; lower it only if your backends always stream promptly.
   request_timeout: 600  # NON-streaming calls (/v1/completions, non-streaming
-                        # /v1/chat/completions, /v1/audio/*) have no chunks to pace them,
-                        # so this bounds the whole generation. Much larger than
+                        # /v1/chat/completions, /v1/audio/*): read/write timeout of each
+                        # attempt, i.e. the longest wait for the next piece of the response
+                        # (usually the whole of it) or of the upload. Not a whole-call
+                        # deadline; each retry starts its own. Much larger than
                         # read_timeout on purpose: a long completion or a large audio
                         # transcription can legitimately take minutes.
   max_retries: 1        # retries for non-streaming upstream calls. Streaming calls are

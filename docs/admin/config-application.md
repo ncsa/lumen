@@ -215,7 +215,7 @@ Bounds on the calls Lumen makes to the upstream model endpoints:
 llm:
   connect_timeout: 5    # seconds to establish the upstream connection
   read_timeout: 300     # streaming: maximum gap between chunks
-  request_timeout: 600  # non-streaming: whole call
+  request_timeout: 600  # non-streaming: read/write timeout per attempt
   max_retries: 1        # non-streaming calls only
 ```
 
@@ -223,7 +223,7 @@ llm:
 |-------|---------|-------------|
 | `connect_timeout` | `5` | Seconds to establish the connection to an upstream endpoint |
 | `read_timeout` | `300` | For a streaming response, the maximum gap **between chunks**, not the total duration: a long generation is fine as long as tokens keep arriving |
-| `request_timeout` | `600` | Bound on a whole non-streaming call (`/v1/completions`, non-streaming `/v1/chat/completions`, `/v1/audio/*`), which has no chunks to pace it |
+| `request_timeout` | `600` | Read and write timeout of each attempt of a non-streaming upstream call (for example `/v1/completions`, non-streaming `/v1/chat/completions`, `/v1/embeddings` and `/v1/audio/*`): the longest wait for the next piece of the response, or for sending the next piece of the request such as an audio upload. It is not a deadline for the whole call: a response that keeps arriving in pieces can take longer, and each retry gets its own timeouts. Much larger than `read_timeout` because a non-streaming backend usually sends nothing until the whole generation or transcription is done |
 | `max_retries` | `1` | Retries of a failed non-streaming call; `0` never retries. Streaming calls are never retried |
 
 Changes take effect without a restart, for new requests. An invalid value (a timeout that is not a positive number of seconds, or a negative `max_retries`) is logged as a warning and the default is used; a key that is present but blank counts as unset.

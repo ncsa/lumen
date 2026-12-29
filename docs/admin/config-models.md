@@ -106,7 +106,7 @@ Fields shown to users on the Models page:
 |-------|-------------|---------|
 | `input_cost_per_million` | Coins charged per 1M input tokens | 0.0 |
 | `output_cost_per_million` | Coins charged per 1M output tokens | 0.0 |
-| `audio_cost_per_hour` | Coins charged per hour of audio, for speech-to-text models on `/v1/audio/transcriptions` and `/v1/audio/translations`. Unset bills audio at zero cost and logs a warning. The deprecated `audio_cost_per_minute` is still read (multiplied by 60) with a warning | unset |
+| `audio_cost_per_hour` | Coins charged per hour of audio, for speech-to-text models on `/v1/audio/transcriptions` and `/v1/audio/translations`. It applies when the backend reports usage by duration (`usage.type: duration`); unset then bills that audio at zero cost and logs a warning. A backend that reports token usage instead is billed from `input_cost_per_million` and `output_cost_per_million` (and the cache rates), whether or not `audio_cost_per_hour` is set. The deprecated `audio_cost_per_minute` is still read (multiplied by 60) with a warning | unset |
 | `auto_price` | Take input/output prices from models.dev on Update (admin only, not shown to users) | `false` |
 | `auto_cache_price` | Take cached input / cache write prices from models.dev on Update, independently of `auto_price` (admin only, not shown to users) | `false` |
 
