@@ -11,6 +11,7 @@ Rules enforced (from CLAUDE.md):
 - Bootstrap modals (.modal[role=dialog] or .modal with tabindex) have aria-labelledby
 - Data tables (<table> with <thead> and <tbody>) have <caption> or aria-label
 - Heading levels do not skip (h1 → h2 → h3, never h1 → h3)
+- The page has exactly one non-empty <h1>, and it is the first heading
 - Badges carry text, so their meaning is not conveyed by colour alone
 - A disabled button's aria-describedby points at visible text explaining why
 """
@@ -112,6 +113,15 @@ def _assert_heading_hierarchy(soup, url):
         assert levels[i] <= levels[i - 1] + 1, (
             f"{url}: heading jumps from h{levels[i-1]} to h{levels[i]}"
         )
+
+
+def _assert_single_leading_h1(soup, url):
+    """The page has exactly one non-empty <h1>, and it is the first heading."""
+    h1s = soup.find_all("h1")
+    assert len(h1s) == 1, f"{url}: expected exactly one <h1>, found {len(h1s)}"
+    assert h1s[0].get_text(strip=True), f"{url}: <h1> is empty"
+    first = soup.find(["h1", "h2", "h3", "h4", "h5", "h6"])
+    assert first is h1s[0], f"{url}: first heading is <{first.name}>, not the <h1>"
 
 
 
@@ -294,6 +304,7 @@ def test_admin_user_profile_page_accessibility(admin_client, test_user):
     resp = admin_client.get(url)
     assert resp.status_code == HTTPStatus.OK
     _run_all_checks(resp.data, url)
+    _assert_single_leading_h1(_soup(resp.data), url)
 
 
 def test_own_profile_page_as_admin_accessibility(admin_client):
@@ -301,7 +312,15 @@ def test_own_profile_page_as_admin_accessibility(admin_client):
     resp = admin_client.get("/profile")
     assert resp.status_code == HTTPStatus.OK
     _run_all_checks(resp.data, "/profile")
+    _assert_single_leading_h1(_soup(resp.data), "/profile")
     _assert_rotated_key_modal_accessible(resp.data, "/profile")
+
+
+def test_own_profile_page_accessibility(auth_client):
+    resp = auth_client.get("/profile")
+    assert resp.status_code == HTTPStatus.OK
+    _run_all_checks(resp.data, "/profile")
+    _assert_single_leading_h1(_soup(resp.data), "/profile")
 
 
 def test_project_detail_page_accessibility(app, admin_client):
@@ -312,6 +331,7 @@ def test_project_detail_page_accessibility(app, admin_client):
     resp = admin_client.get(url)
     assert resp.status_code == HTTPStatus.OK
     _run_all_checks(resp.data, url)
+    _assert_single_leading_h1(_soup(resp.data), url)
     _assert_rotated_key_modal_accessible(resp.data, url)
 
 
@@ -354,6 +374,7 @@ def test_project_detail_members_tab_accessibility(app, auth_client, test_user, r
     assert resp.status_code == HTTPStatus.OK
     _run_all_checks(resp.data, url)
     soup = _soup(resp.data)
+    _assert_single_leading_h1(soup, url)
     badges = {b.get_text(strip=True) for b in soup.select("#pane-members .badge")}
     assert {"Owner", "Manager", "User"} <= badges
     if role != "user":
@@ -373,6 +394,14 @@ def test_project_detail_key_limit_reason_is_visible_text(app, auth_client, test_
     assert btn.has_attr("disabled")
     note = soup.find(id=btn["aria-describedby"])
     assert "only one" in note.get_text()
+
+
+@pytest.mark.parametrize("url", ["/chat", "/projects", "/usage"])
+def test_user_page_has_single_leading_h1(auth_client, url):
+    resp = auth_client.get(url)
+    assert resp.status_code == HTTPStatus.OK
+    _run_all_checks(resp.data, url)
+    _assert_single_leading_h1(_soup(resp.data), url)
 
 
 def test_groups_page_accessibility(auth_client):
@@ -403,6 +432,7 @@ def test_group_detail_page_accessibility(app, admin_client, admin_user):
     resp = admin_client.get(url)
     assert resp.status_code == HTTPStatus.OK
     _run_all_checks(resp.data, url)
+    _assert_single_leading_h1(_soup(resp.data), url)
 
 
 # ---------------------------------------------------------------------------
