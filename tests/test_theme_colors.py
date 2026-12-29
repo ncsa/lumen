@@ -80,3 +80,75 @@ def test_white_text_on_theme_primary_meets_wcag_aa(head):
     match = THEME_PRIMARY.search(head.read_text())
     assert match, f"{head} does not set --theme-primary"
     assert _contrast("#ffffff", match.group(1)) >= 4.5
+
+
+# ── Keyboard focus ring (WCAG 2.4.7) ─────────────────────────────────────────
+FOCUS_RULE = re.compile(r":is\(([^)]*)\):focus-visible\s*\{([^}]*)\}")
+# Buttons that draw their own focus outline instead of the shared ring.
+OWN_OUTLINE = {"copy-btn", "copy-id-avatar", "model-stat", "announcement-dismiss", "btn-remove-group"}
+BUTTON_SOURCES = sorted(
+    [*TEMPLATES, *ROOT.glob("themes/*/templates/**/*.html"), *(ROOT / "lumen" / "static" / "js").glob("**/*.js")]
+)
+BUTTON_TAG = re.compile(r"<button\b[^>]*>")
+CLASS_ATTR = re.compile(r"""\bclass=(["'])(.*?)\1""", re.DOTALL)
+CREATED_BUTTON = re.compile(r"""\b(\w+)\s*=\s*document\.createElement\(\s*(["'])button\2\s*\)""")
+
+
+def _top_level_rules(css):
+    """The text of each rule at brace depth 0, so not inside @supports or @media."""
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+    rules, depth, start = [], 0, 0
+    for i, ch in enumerate(css):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                rules.append(css[start:i + 1].strip())
+                start = i + 1
+    return rules
+
+
+def _shared_focus_classes():
+    for rule in _top_level_rules(APP_CSS.read_text()):
+        if (m := FOCUS_RULE.fullmatch(rule)) and "solid var(--lumen-primary)" in m.group(2):
+            return {c.strip().lstrip(".") for c in m.group(1).split(",")}
+    return set()
+
+
+def test_shared_focus_ring_is_unconditional():
+    classes = _shared_focus_classes()
+    assert {"btn", "btn-close", "nav-link"} <= classes, "no top-level :is(...):focus-visible primary outline rule"
+    assert all(re.fullmatch(r"[\w-]+", c) for c in classes), f"every entry must be a single class: {classes}"
+
+
+def test_translucent_primary_ring_is_gone():
+    assert re.search(r"--lumen-primary-ring(?![-\w])", APP_CSS.read_text()) is None
+
+
+def _classes(value):
+    """Split a class attribute; a template expression (${...}) starts a new token."""
+    return [c for c in re.split(r"\s+|\$\{", value) if c]
+
+
+def _button_classes(text):
+    """The class list of every <button> tag, and of every button the script creates."""
+    found = []
+    for tag in BUTTON_TAG.findall(text):
+        m = CLASS_ATTR.search(tag)
+        found.append(_classes(m.group(2)) if m else [])
+    for name in {m.group(1) for m in CREATED_BUTTON.finditer(text)}:
+        assigned = re.findall(rf"""\b{name}\.className\s*=\s*(["'`])(.*?)\1""", text)
+        found.extend(_classes(value) for _, value in assigned)
+    return found
+
+
+def test_every_button_has_a_focus_ring():
+    allowed = _shared_focus_classes() | OWN_OUTLINE
+    missing = {
+        f"{path.relative_to(ROOT).as_posix()}: {' '.join(classes) or '(no class)'}"
+        for path in BUTTON_SOURCES
+        for classes in _button_classes(path.read_text())
+        if not allowed & set(classes)
+    }
+    assert missing == set()

@@ -1,21 +1,18 @@
 /* ── Theme primary colour ────────────────────────────────────── */
 /* Each theme's head_extras.html sets --theme-primary; the Illinois navy is the
-   fallback. Hover (75% shade) and focus-ring (40% / 25% alpha) colours are
+   fallback. Hover (75% shade) and soft-highlight (25% alpha) colours are
    derived from it with color-mix(), so the Illinois theme keeps its former
    exact values. Browsers without color-mix() get the plain primary colour for
-   all three, so buttons keep a background behind their white label, and the
-   button focus rings below get a white gap to stay distinct. */
+   both, so buttons keep a background behind their white label. */
 :root {
     --lumen-primary: var(--theme-primary, #13294b);
     --lumen-primary-hover: var(--lumen-primary);
-    --lumen-primary-ring: var(--lumen-primary);
     --lumen-primary-ring-soft: var(--lumen-primary);
 }
 
 @supports (color: color-mix(in srgb, white, black)) {
     :root {
         --lumen-primary-hover: color-mix(in srgb, var(--lumen-primary) 75%, #000);
-        --lumen-primary-ring: color-mix(in srgb, var(--lumen-primary) 40%, transparent);
         --lumen-primary-ring-soft: color-mix(in srgb, var(--lumen-primary) 25%, transparent);
     }
 }
@@ -412,10 +409,6 @@ body.fill-viewport > :has(> #main-content) > footer {
     color: #fff !important;
 }
 
-.btn-outline-primary:focus-visible {
-    box-shadow: 0 0 0 0.25rem var(--lumen-primary-ring);
-}
-
 /* ── Override Bootstrap primary color with theme primary ───────── */
 .btn-primary,
 ilw-content .btn-primary {
@@ -435,19 +428,19 @@ ilw-content .btn-primary:active {
     border-color: var(--lumen-primary-hover) !important;
 }
 
-.btn-primary:focus,
-.btn-primary:active {
-    box-shadow: 0 0 0 0.25rem var(--lumen-primary-ring);
-}
-
-/* Without color-mix() the ring is the button's own colour, so separate the
-   two with a white gap to keep keyboard focus visible. */
-@supports not (color: color-mix(in srgb, white, black)) {
-    .btn-outline-primary:focus-visible,
-    .btn-primary:focus,
-    .btn-primary:active {
-        box-shadow: 0 0 0 0.15rem #fff, 0 0 0 0.35rem var(--lumen-primary-ring);
-    }
+/* ── Keyboard focus ──────────────────────────────────────────── */
+/* One visible ring for every button and navigation link (WCAG 2.4.7): a solid
+   primary outline, kept in forced-colours mode, with a white halo that
+   separates it from dark or coloured buttons. Every entry is a single class,
+   so this is (0,2,0): it beats Bootstrap's own rules, which load earlier, and
+   the later rules of controls with their own outline (.model-sort-btn,
+   .model-stat, .copy-id-avatar) still win. .model-sort-btn is also a .btn, so
+   its rule puts back Bootstrap's shadow in place of the white halo. */
+:is(.btn, .btn-close, .nav-link, .navbar-brand, .navbar-toggler,
+    .attach-btn, .chip-remove, .consent-info-btn, .ack-btn, .cfg-nav-btn):focus-visible {
+    outline: 3px solid var(--lumen-primary);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 2px #fff;
 }
 
 /* ── Navbar ──────────────────────────────────────────────────── */
@@ -494,14 +487,6 @@ ilw-content .btn-primary:active {
     background-color: var(--lumen-primary-hover);
     border-color: var(--lumen-primary-hover);
     color: #fff;
-}
-
-/* With color-mix() the darker :focus background marks keyboard focus, as it
-   always has. Without it that background equals the idle one, so add a ring. */
-@supports not (color: color-mix(in srgb, white, black)) {
-    .btn-login:focus-visible {
-        box-shadow: 0 0 0 0.15rem #fff, 0 0 0 0.35rem var(--lumen-primary-ring);
-    }
 }
 
 /* ── Chat input ──────────────────────────────────────────────── */
@@ -768,7 +753,7 @@ button.model-stat:focus-visible { outline: 3px solid var(--lumen-primary); outli
    of the active sort is in the theme's main color. */
 .model-sort-btn { padding: 0; border: 0; font-weight: 600; color: inherit; text-decoration: none; white-space: nowrap; vertical-align: baseline; }
 .model-sort-btn:hover { color: inherit; text-decoration: underline; }
-.model-sort-btn:focus-visible { outline: 3px solid var(--lumen-primary); outline-offset: 2px; }
+.model-sort-btn:focus-visible { outline: 3px solid var(--lumen-primary); outline-offset: 2px; box-shadow: var(--bs-btn-focus-box-shadow); }
 .model-sort-arrows { display: inline-flex; flex-direction: column; font-size: .6em; line-height: 1.1; margin-left: 4px; vertical-align: middle; }
 .model-sort-arrows .sa-up, .model-sort-arrows .sa-dn { color: #adb5bd; }
 .model-sort-btn.sort-asc .sa-up, .model-sort-btn.sort-desc .sa-dn { color: var(--lumen-primary); font-weight: 700; }

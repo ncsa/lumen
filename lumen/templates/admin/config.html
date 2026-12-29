@@ -48,6 +48,8 @@
   .cfg-nav-btn { display:block; width:100%; text-align:left; padding:5px 12px; background:none; border:none; border-left:3px solid transparent; font-size:12px; cursor:pointer; color:#495057; }
   .cfg-nav-btn:hover { background:#e9ecef; }
   .cfg-nav-btn.active { background:#e2e8f3; border-left-color:var(--lumen-primary); color:var(--lumen-primary); font-weight:600; }
+  /* The nav list scrolls, which would clip a ring drawn outside the button. */
+  .cfg-nav-btn:focus-visible { outline-offset:-3px; }
   .cfg-nav-footer { padding:10px; border-top:1px solid #dee2e6; display:flex; flex-direction:column; gap:6px; }
   .cfg-main { flex:1; display:flex; flex-direction:column; overflow:auto; min-width:0; }
   .cfg-header { padding:12px 20px; background:#fff; border-bottom:1px solid #dee2e6; flex-shrink:0; }
