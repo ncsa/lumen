@@ -20,6 +20,7 @@ All notable changes to Lumen will be documented in this file.
 
 ### Fixed
 - UIC and UIS themes: on phones and narrow windows the menu collapses behind a menu button, like the Illinois theme, so Profile, Help, Log Out and the other links are reachable again. (#916)
+- Raise text colour contrast to WCAG AA on the Help pages, the Profile API key tables and every other page, in all themes (#801)
 - Admin coin-pool edits reject `NaN` and `Infinity` with a 400 validation error instead of raising a 500.
 - Chat no longer lets model output inject HTML through math rendering, and a literal `%%MATH_N%%` in a reply no longer breaks the message. (#893)
 - `seed_analytics.py` runs again against the current schema and reports its progress correctly. (#913)
