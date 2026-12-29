@@ -2,6 +2,8 @@
 import re
 from http import HTTPStatus
 
+import pytest
+
 
 def test_help_index_loads(client):
     resp = client.get("/help/")
@@ -178,3 +180,79 @@ def test_docs_use_consistent_example_host():
             if "lumen.example.com" in line and "https://lumen.example.com" not in line:
                 offenders.append(f"{path}: {line}")
     assert not offenders, f"inconsistent example host references:\n{chr(10).join(offenders)}"
+
+
+_PLACEHOLDER_CONNECT = "https://lumen.example.com/connect"
+
+
+def test_help_connect_rejects_javascript_forwarded_proto(client):
+    """A javascript: X-Forwarded-Proto never turns the page's links into script URLs (#894)."""
+    resp = client.get("/help/connect", headers={"X-Forwarded-Proto": "javascript:alert(1)//"})
+
+    assert resp.status_code == HTTPStatus.OK
+    body = resp.get_data(as_text=True)
+    assert "javascript:" not in body
+    assert 'href="javascript:' not in body
+    assert _PLACEHOLDER_CONNECT in body
+
+
+@pytest.mark.parametrize("proto", [
+    "javascript:alert(1)//",
+    "x><script>alert(1)</script>",
+])
+def test_help_connect_keeps_placeholder_for_bad_forwarded_proto(client, proto):
+    """A scheme other than http(s) is never written into the page, raw or escaped
+    (Markdown escapes the angle brackets, but the payload text would still show)."""
+    resp = client.get("/help/connect", headers={"X-Forwarded-Proto": proto})
+
+    assert resp.status_code == HTTPStatus.OK
+    body = resp.get_data(as_text=True)
+    assert "alert(1)" not in body
+    assert _PLACEHOLDER_CONNECT in body
+
+
+@pytest.mark.parametrize("headers", [
+    {"Host": "evil.com/ x: {a: 1}"},
+    {"Host": "evil.com#frag"},
+    {"Host": 'evil.com"x: 1'},
+    {"Host": "user@evil.com"},
+    {"Host": "evil.com/path"},
+    {"Host": "evil_host.com"},
+    {"Host": "evil.com:99999999"},
+    {"X-Forwarded-Host": "evil.com/ x: {a: 1}"},
+])
+def test_help_connect_keeps_placeholder_for_hosts_that_are_not_bare_origins(client, headers):
+    """A malformed Host or X-Forwarded-Host leaves the example host instead of broken links."""
+    resp = client.get("/help/connect", headers=headers)
+
+    assert resp.status_code == HTTPStatus.OK
+    body = resp.get_data(as_text=True)
+    assert _PLACEHOLDER_CONNECT in body
+    assert "http:///" not in body
+
+
+def test_help_uses_valid_forwarded_host_and_proto(client):
+    """A bare forwarded origin is still substituted into the help pages."""
+    headers = {"X-Forwarded-Host": "lumen.uni.edu", "X-Forwarded-Proto": "https"}
+
+    api = client.get("/help/api", headers=headers)
+    assert "https://lumen.uni.edu/v1" in api.get_data(as_text=True)
+
+    connect = client.get("/help/connect", headers=headers)
+    text = re.sub(r"<[^>]+>", "", connect.get_data(as_text=True))
+    assert "bash -s -- --server https://lumen.uni.edu" in text
+
+
+def test_substitute_actual_host_keeps_placeholder_for_bad_host(app):
+    from lumen.blueprints.help.routes import _substitute_actual_host
+
+    content = "see https://lumen.example.com/connect"
+    with app.test_request_context(headers={"Host": "evil.com/path"}):
+        assert _substitute_actual_host(content) == content
+
+
+def test_substitute_actual_host_uses_bare_host(app):
+    from lumen.blueprints.help.routes import _substitute_actual_host
+
+    with app.test_request_context(headers={"Host": "lumen.uni.edu"}):
+        assert _substitute_actual_host("https://lumen.example.com") == "http://lumen.uni.edu"
