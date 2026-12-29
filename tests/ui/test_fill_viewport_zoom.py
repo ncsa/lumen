@@ -26,6 +26,11 @@ IN_VIEW = """sel => {
     && r.bottom <= innerHeight && r.right <= innerWidth;
 }"""
 NO_HORIZONTAL_OVERFLOW = "document.documentElement.scrollWidth <= document.documentElement.clientWidth"
+# The Illinois header (ilw-header from the toolkit CDN, which these tests do not
+# load) is 131-135px tall on phones against the default navbar's 56px; the banner
+# is the same height in both themes. Growing the navbar to that height gives the
+# chat the space it has under the Illinois theme.
+ILLINOIS_HEADER = "body > :has(> #main-content) > nav.navbar { min-height: 135px; }"
 
 
 @pytest.fixture
@@ -62,7 +67,6 @@ def open_page(browser):
         page.set_default_timeout(10_000)
         page.route("**/*", handle)
         page.goto(f"{ORIGIN}{path}")
-        page.wait_for_load_state("load")
         return page
 
     yield _open
@@ -86,9 +90,13 @@ def test_chat_input_fits_without_scrolling(auth_client, announcement, open_page,
 
 
 @pytest.mark.parametrize("width, height", [(667, 375), (375, 420)], ids=["landscape", "portrait-keyboard"])
-def test_phone_input_bar_stays_in_view_while_typing(auth_client, announcement, open_page, width, height):
+@pytest.mark.parametrize("header", ["default", "illinois"])
+def test_phone_input_bar_stays_in_view_while_typing(auth_client, announcement, open_page, width, height, header):
     """375x420 is a portrait phone with its keyboard open (the viewport resizes)."""
     page = open_page(auth_client, "/chat", width, height, mobile=True)
+    if header == "illinois":
+        page.add_style_tag(content=ILLINOIS_HEADER)
+        assert page.evaluate("document.querySelector('nav.navbar').getBoundingClientRect().height") == 135
     assert page.is_visible(".announcement-banner")
     page.focus("#chat-input")
     assert page.evaluate(IN_VIEW, ".chat-input-bar")
