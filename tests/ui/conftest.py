@@ -17,23 +17,29 @@ from tests.ui.test_key_tables import BOOTSTRAP_JS, BOOTSTRAP_JS_URL, ORIGIN
 
 
 @pytest.fixture(scope="module")
-def browser():
+def playwright():
+    """The running Playwright instance; its .devices holds the phone descriptors."""
     with sync_playwright() as pw:
-        errors = []
-        # Playwright's own Chromium if installed, else the system Google Chrome
-        # (preinstalled on GitHub's Ubuntu runners).
-        for channel in (None, "chrome"):
-            try:
-                b = pw.chromium.launch(channel=channel)
-                break
-            except PlaywrightError as e:
-                errors.append(str(e).splitlines()[0])
-        else:
-            if os.environ.get("CI"):
-                pytest.fail(f"No browser could start: {errors}")
-            pytest.skip(f"No browser could start: {errors}")
-        yield b
-        b.close()
+        yield pw
+
+
+@pytest.fixture(scope="module")
+def browser(playwright):
+    errors = []
+    # Playwright's own Chromium if installed, else the system Google Chrome
+    # (preinstalled on GitHub's Ubuntu runners).
+    for channel in (None, "chrome"):
+        try:
+            b = playwright.chromium.launch(channel=channel)
+            break
+        except PlaywrightError as e:
+            errors.append(str(e).splitlines()[0])
+    else:
+        if os.environ.get("CI"):
+            pytest.fail(f"No browser could start: {errors}")
+        pytest.skip(f"No browser could start: {errors}")
+    yield b
+    b.close()
 
 
 # ── /chat in a browser (test_chat_copy.py, test_chat_math.py) ──

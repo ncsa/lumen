@@ -13,6 +13,8 @@ Rules enforced (from CLAUDE.md):
 - Heading levels do not skip (h1 → h2 → h3, never h1 → h3)
 - Badges carry text, so their meaning is not conveyed by colour alone
 - A disabled button's aria-describedby points at visible text explaining why
+- <body> starts with the Skip to main content link, main takes its focus, and
+  SkipTo does not use displayOption:popup (it hides SkipTo on iPhones, #802)
 """
 from datetime import datetime
 from http import HTTPStatus
@@ -155,6 +157,22 @@ def _assert_disabled_reasons_visible(soup, url):
             )
 
 
+def _assert_skip_link(soup, url):
+    """The first element of <body> skips to #main-content, which can take focus."""
+    first = soup.body.find(True, recursive=False)
+    assert first is not None and first.name == "a" and "skip-link" in (first.get("class") or []), (
+        f"{url}: first element of <body> is not a.skip-link"
+    )
+    assert first.get("href") == "#main-content", f"{url}: skip link does not point at #main-content"
+    assert first.get_text(strip=True) == "Skip to main content", f"{url}: skip link text"
+    main = soup.find(id="main-content")
+    assert main is not None, f"{url}: no #main-content"
+    assert main.get("tabindex") == "-1", f"{url}: #main-content missing tabindex=\"-1\""
+    for script in soup.find_all("script", attrs={"data-skipto": True}):
+        options = [o.replace(" ", "").lower() for o in script["data-skipto"].split(";")]
+        assert "displayoption:popup" not in options, f"{url}: SkipTo uses displayOption:popup"
+
+
 def _run_all_checks(html_bytes, url):
     soup = _soup(html_bytes)
     _assert_lang(soup, url)
@@ -167,6 +185,7 @@ def _run_all_checks(html_bytes, url):
     _assert_heading_hierarchy(soup, url)
     _assert_badges_have_text(soup, url)
     _assert_disabled_reasons_visible(soup, url)
+    _assert_skip_link(soup, url)
 
 
 # ---------------------------------------------------------------------------
@@ -177,6 +196,21 @@ def test_landing_page(client):
     resp = client.get("/")
     assert resp.status_code == HTTPStatus.OK
     _run_all_checks(resp.data, "/")
+
+
+def _assert_skipto_onfocus(html_bytes, url):
+    script = _soup(html_bytes).find("script", attrs={"data-skipto": True})
+    assert script is not None, f"{url}: SkipTo not loaded"
+    assert script["data-skipto"] == "colorTheme:illinois; displayOption:onfocus"
+
+
+def test_landing_page_skipto_uses_onfocus(client):
+    _assert_skipto_onfocus(client.get("/").data, "/ (landing.html)")
+
+
+def test_base_page_skipto_uses_onfocus(auth_client):
+    _assert_skipto_onfocus(auth_client.get("/models").data, "/models (base.html)")
+
 
 
 def test_models_page(auth_client):
