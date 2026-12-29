@@ -27,7 +27,7 @@ from sqlalchemy import case, delete, select, update
 from sqlalchemy.exc import IntegrityError
 
 from lumen.blueprints.profile.routes import key_secret_fields, set_key_secret
-from lumen.decorators import login_required
+from lumen.decorators import _clear_stale_login, login_required
 from lumen.extensions import _chat_entity_id, _chat_limit, db, limiter
 from lumen.models.api_key import KEY_TYPE_NORMAL, APIKey
 from lumen.models.auth_request import AuthRequest
@@ -202,9 +202,16 @@ def _deny_request(req: AuthRequest, reason: str, from_status: str = "pending") -
     if result.rowcount == 0:
         db.session.rollback()
         return False
-    target = g.get("entity") or (db.session.get(Entity, req.entity_id) if req.entity_id else None)
+    if from_status == "pending":
+        target = g.get("entity") or (db.session.get(Entity, req.entity_id) if req.entity_id else None)
+        actor = None
+    else:
+        # A refusal of an approved request at /oauth/token is automatic: it belongs
+        # to the approver, never to whoever's cookie came along with the poll.
+        target = db.session.get(Entity, req.entity_id) if req.entity_id else None
+        actor = SYSTEM
     if target is not None:
-        record_audit(target, "oauth_consent", None, "denied", note=f"{req.flow}, {req.client_id}")
+        record_audit(target, "oauth_consent", None, "denied", note=f"{req.flow}, {req.client_id}", actor=actor)
     db.session.commit()
     return True
 
@@ -339,9 +346,13 @@ def device_authorization():
 @oauth_bp.route("/device")
 @limiter.limit(_chat_limit, key_func=_chat_entity_id)
 def device_page():
-    if not g.get("entity_id"):
-        # Stash where we came from so the login round trip lands back here;
-        # auth.callback / auth.devlogin / landing honour the fixed destination.
+    entity = g.get("entity")
+    if not entity or not entity.active:
+        # A deactivated account's cookie is dropped first (it clears the whole
+        # session), like login_required. Then stash where we came from so the
+        # login round trip lands back here; auth.callback / auth.devlogin /
+        # landing honour the fixed destination.
+        _clear_stale_login()
         code = request.args.get("code")
         session["oauth_return_to"] = (
             url_for("oauth.device_page", code=code) if code else url_for("oauth.device_page")
@@ -413,7 +424,9 @@ def authorize():
     if error:
         return _error_page("Invalid authorization request", error)
 
-    if not g.get("entity_id"):
+    entity = g.get("entity")
+    if not entity or not entity.active:
+        _clear_stale_login()
         session["oauth_return_to"] = request.full_path
         return redirect(url_for("auth.landing"))
 
@@ -690,6 +703,14 @@ def _pkce_s256_matches(verifier: str, challenge: str) -> bool:
 
 def _mint(req: AuthRequest, polled_at=None):
     """Atomically claim an approved request and mint the key (returned once)."""
+    # No session user here (the CLI polls the token endpoint), so the approver is the actor.
+    # An approver deactivated since approving gets no key, personal or project.
+    approver = db.session.get(Entity, req.entity_id)
+    if approver is None or not approver.active:
+        reason = "the approving account is deactivated"
+        if not _deny_request(req, reason, from_status="approved"):
+            return _oauth_error("invalid_grant", "not approved (anymore)")
+        return _oauth_error("access_denied", reason)
     project = None
     if req.requested_project:
         # Third check, before claiming, under a lock on the approver's
@@ -730,8 +751,6 @@ def _mint(req: AuthRequest, polled_at=None):
     # consent page showed), keeping its id and usage stats. If it was revoked
     # meanwhile, mint a new row instead. Unlike rotate_key_secret, no
     # IntegrityError handling: a fresh token_urlsafe(32) secret cannot collide.
-    # No session user here (the CLI polls the token endpoint), so the approver is the actor.
-    approver = db.session.get(Entity, req.entity_id)
     target, duplicates = (existing[0], existing[1:]) if existing else (None, [])
     # The expiry it replaces is read again under a row lock: the key was read before
     # the approved TTL was resolved, and a TTL edit committed since must show up as
@@ -769,7 +788,7 @@ def _mint(req: AuthRequest, polled_at=None):
             .values(revoked_at=now, revoked_by_entity_id=req.entity_id)
         ).rowcount:
             record_audit(stale, "revoked_at", None, now, note="via OAuth", actor=approver)
-    approver_email = approver.email if approver is not None else None
+    approver_email = approver.email
     db.session.commit()
     # approved_by tells the CLI whose account approved, closing the "someone
     # else approved my request with their account" confusion described in the

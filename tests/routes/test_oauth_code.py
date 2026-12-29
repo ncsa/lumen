@@ -15,6 +15,7 @@ from lumen.models.audit_log import AuditLog
 from lumen.models.auth_request import AuthRequest
 from lumen.models.entity import Entity
 from lumen.timeutils import utcnow
+from tests.conftest import entity_uuid
 from tests.routes.oauth_project_helpers import (
     access_reason,
     consent_form,
@@ -550,3 +551,62 @@ def test_code_project_deleted_during_redemption_is_a_grant_error(client, auth_cl
     assert resp.get_json()["error"] == "invalid_grant"
     with app.app_context():
         assert db.session.execute(select(APIKey)).scalars().all() == []
+
+
+# ---------------------------------------------------------------------------
+# Deactivated accounts
+# ---------------------------------------------------------------------------
+
+DEACTIVATED = "the approving account is deactivated"
+
+
+def _deactivate(app, entity_id):
+    with app.app_context():
+        db.session.get(Entity, entity_id).active = False
+        db.session.commit()
+
+
+def test_deactivated_user_authorize_redirects_to_login_without_row(auth_client, app, test_user):
+    _deactivate(app, test_user["id"])
+    url, _ = _authorize_url()
+    resp = auth_client.get(url)
+    assert resp.status_code == HTTPStatus.FOUND
+    assert urlsplit(resp.headers["Location"]).path == "/"
+    with auth_client.session_transaction() as sess:
+        assert list(sess) == ["oauth_return_to"]
+        assert sess["oauth_return_to"].startswith("/oauth/authorize?")
+    with app.app_context():
+        assert db.session.execute(select(AuthRequest)).scalars().all() == []
+
+
+def test_code_approver_deactivated_before_redeem_gets_access_denied(client, auth_client, app, test_user):
+    code, verifier = _approve_code_flow(app, auth_client)
+    _deactivate(app, test_user["id"])
+    resp = _redeem(client, code, verifier)
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    assert resp.get_json() == {"error": "access_denied", "error_description": DEACTIVATED}
+    with app.app_context():
+        req = db.session.execute(select(AuthRequest)).scalars().one()
+        assert (req.status, req.denial_reason) == ("denied", DEACTIVATED)
+        assert db.session.execute(select(APIKey)).scalars().all() == []
+        denied = db.session.execute(
+            select(AuditLog).where(AuditLog.key == "oauth_consent", AuditLog.new_value == "denied")
+        ).scalars().all()
+        assert [(r.target, r.target_ref, r.actor_entity_id, r.note) for r in denied] == [
+            ("user", test_user["uuid"], None, "code, web-portal")]
+
+
+def test_code_deactivation_denial_is_never_attributed_to_the_collector(auth_client, app, test_user):
+    """Approved as A, redeemed with B's cookie: the denied row targets A, with the system as actor."""
+    code, verifier = _approve_code_flow(app, auth_client)
+    _deactivate(app, test_user["id"])
+    collector_id = new_user(app, "collector@example.com")
+    collector = app.test_client()
+    with collector.session_transaction() as sess:
+        sess["entity_uuid"] = entity_uuid(app, collector_id)
+    assert _redeem(collector, code, verifier).get_json()["error"] == "access_denied"
+    with app.app_context():
+        denied = db.session.execute(
+            select(AuditLog).where(AuditLog.key == "oauth_consent", AuditLog.new_value == "denied")
+        ).scalars().all()
+        assert [(r.target, r.target_ref, r.actor_entity_id) for r in denied] == [("user", test_user["uuid"], None)]

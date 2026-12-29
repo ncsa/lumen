@@ -2,6 +2,7 @@
 import re
 from datetime import timedelta
 from http import HTTPStatus
+from urllib.parse import urlsplit
 
 import pytest
 from sqlalchemy import delete, select
@@ -11,9 +12,11 @@ from lumen.blueprints.oauth import routes as oauth_routes
 from lumen.blueprints.oauth.routes import POLL_INTERVAL
 from lumen.extensions import db
 from lumen.models.api_key import APIKey
+from lumen.models.audit_log import AuditLog
 from lumen.models.auth_request import AuthRequest
 from lumen.models.entity import Entity
 from lumen.models.entity_manager import EntityManager
+from lumen.services.crypto import hash_api_key
 from lumen.timeutils import utcnow
 from tests.conftest import entity_uuid, make_project
 from tests.routes.oauth_project_helpers import (
@@ -31,6 +34,7 @@ from tests.routes.oauth_project_helpers import (
 )
 
 DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
+DEACTIVATED = "the approving account is deactivated"
 
 
 @pytest.fixture(autouse=True)
@@ -860,5 +864,102 @@ def test_project_deleted_during_claim_is_a_grant_error(client, auth_client, app,
     resp = _poll(client, body)
     assert resp.status_code == HTTPStatus.BAD_REQUEST
     assert resp.get_json()["error"] == "invalid_grant"
+    with app.app_context():
+        assert db.session.execute(select(APIKey)).scalars().all() == []
+
+
+# ---------------------------------------------------------------------------
+# Deactivated accounts
+# ---------------------------------------------------------------------------
+
+def _deactivate(app, entity_id):
+    with app.app_context():
+        db.session.get(Entity, entity_id).active = False
+        db.session.commit()
+
+
+def _denied_audit_rows(app):
+    """(target, target_ref, actor_entity_id, note) of every denied oauth_consent row."""
+    with app.app_context():
+        return [(r.target, r.target_ref, r.actor_entity_id, r.note) for r in db.session.execute(
+            select(AuditLog).where(AuditLog.key == "oauth_consent", AuditLog.new_value == "denied")
+        ).scalars()]
+
+
+@pytest.mark.parametrize("with_code", [False, True])
+def test_deactivated_user_device_page_redirects_to_login(client, auth_client, app, test_user, with_code):
+    body = _issue(client).get_json()
+    _deactivate(app, test_user["id"])
+    path = f"/device?code={body['user_code']}" if with_code else "/device"
+    resp = auth_client.get(path)
+    assert resp.status_code == HTTPStatus.FOUND
+    assert urlsplit(resp.headers["Location"]).path == "/"
+    with auth_client.session_transaction() as sess:
+        assert dict(sess) == {"oauth_return_to": path}
+    assert _request_row(app, body["user_code"]).status == "pending"
+    with app.app_context():
+        assert len(db.session.execute(select(AuthRequest)).scalars().all()) == 1
+
+
+def test_approver_deactivated_before_claim_gets_access_denied(client, auth_client, app, test_user):
+    body = _issue(client).get_json()
+    assert _approve(app, auth_client, body["user_code"]).status_code == HTTPStatus.OK
+    _deactivate(app, test_user["id"])
+    token = _poll(client, body)
+    assert token.status_code == HTTPStatus.BAD_REQUEST
+    assert token.get_json() == {"error": "access_denied", "error_description": DEACTIVATED}
+    req = _request_row(app, body["user_code"])
+    assert (req.status, req.denial_reason) == ("denied", DEACTIVATED)
+    with app.app_context():
+        assert db.session.execute(select(APIKey)).scalars().all() == []
+    assert _denied_audit_rows(app) == [("user", test_user["uuid"], None, "device, lumen-cli")]
+
+
+def test_deactivation_denial_is_never_attributed_to_the_collector(client, auth_client, app, test_user):
+    """Approved as A, polled with B's cookie: the denied row targets A, with the system as actor."""
+    body = _issue(client).get_json()
+    assert _approve(app, auth_client, body["user_code"]).status_code == HTTPStatus.OK
+    _deactivate(app, test_user["id"])
+    collector_id = new_user(app, "collector@example.com")
+    collector = app.test_client()
+    with collector.session_transaction() as sess:
+        sess["entity_uuid"] = entity_uuid(app, collector_id)
+    token = _poll(collector, body)
+    assert token.get_json() == {"error": "access_denied", "error_description": DEACTIVATED}
+    rows = _denied_audit_rows(app)
+    assert rows == [("user", test_user["uuid"], None, "device, lumen-cli")]
+    assert entity_uuid(app, collector_id) not in {r[1] for r in rows}
+
+
+def test_approver_deactivated_before_claim_keeps_existing_key(client, auth_client, app, test_user):
+    """The overwrite path: the key the approver chose to replace is not rotated."""
+    with app.app_context():
+        old = APIKey(entity_id=test_user["id"], name="opencode", key_hash=hash_api_key("sk_old"),
+                     key_hint="sk_old...")
+        db.session.add(old)
+        db.session.commit()
+        old_id = old.id
+    body = _issue(client).get_json()
+    assert _approve(app, auth_client, body["user_code"], overwrite=True).status_code == HTTPStatus.OK
+    _deactivate(app, test_user["id"])
+    assert _poll(client, body).get_json()["error"] == "access_denied"
+    with app.app_context():
+        [row] = db.session.execute(select(APIKey)).scalars().all()
+        assert (row.id, row.key_hash, row.revoked_at, row.client_id) == (old_id, hash_api_key("sk_old"), None, None)
+
+
+def test_deactivated_approver_denial_after_request_moved_on(client, auth_client, app, test_user, monkeypatch):
+    """The deactivation denial loses the race to a concurrent claim: invalid_grant, no key."""
+    body = _issue(client).get_json()
+    assert _approve(app, auth_client, body["user_code"]).status_code == HTTPStatus.OK
+    _deactivate(app, test_user["id"])
+    real = oauth_routes._deny_request
+
+    def claimed_meanwhile(*args, **kwargs):
+        db.session.execute(sa_update(AuthRequest).values(status="claimed"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(oauth_routes, "_deny_request", claimed_meanwhile)
+    assert _poll(client, body).get_json() == {"error": "invalid_grant", "error_description": "not approved (anymore)"}
     with app.app_context():
         assert db.session.execute(select(APIKey)).scalars().all() == []
