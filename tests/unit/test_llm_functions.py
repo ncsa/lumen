@@ -956,7 +956,7 @@ def test_record_stream_abort_writes_row_without_ambient_context(app, test_user, 
     started = time.monotonic()
     record_stream_abort(
         app, billed=False, entity_id=entity_id, model_config_id=test_model["id"],
-        source="api", endpoint_id=test_model_endpoint["id"], stream_t0=started,
+        source="api", endpoint_id=test_model_endpoint["id"], stream_t0=started, effective=None,
     )
 
     rows = _abort_rows(app, entity_id)
@@ -977,7 +977,7 @@ def test_record_stream_abort_skips_when_already_billed(app, test_user, test_mode
     from lumen.services.llm import record_stream_abort
     record_stream_abort(
         app, billed=True, entity_id=test_user["id"], model_config_id=test_model["id"],
-        source="chat", endpoint_id=None, stream_t0=time.monotonic(),
+        source="chat", endpoint_id=None, stream_t0=time.monotonic(), effective=None,
     )
     assert _abort_rows(app, test_user["id"]) == []
 
@@ -987,7 +987,7 @@ def test_record_stream_abort_skips_anonymous_stream(app, test_user, test_model):
     from lumen.services.llm import record_stream_abort
     record_stream_abort(
         app, billed=False, entity_id=None, model_config_id=test_model["id"],
-        source="chat", endpoint_id=None, stream_t0=time.monotonic(),
+        source="chat", endpoint_id=None, stream_t0=time.monotonic(), effective=None,
     )
     assert _abort_rows(app, test_user["id"]) == []
 
@@ -998,7 +998,7 @@ def test_record_stream_abort_never_raises_into_a_closing_generator(app, test_use
     with patch.object(llm, "record_aborted_request", side_effect=RuntimeError("boom")):
         llm.record_stream_abort(
             app, billed=False, entity_id=test_user["id"], model_config_id=test_model["id"],
-            source="chat", endpoint_id=None, stream_t0=time.monotonic(),
+            source="chat", endpoint_id=None, stream_t0=time.monotonic(), effective=None,
         )
     assert _abort_rows(app, test_user["id"]) == []
 
@@ -1107,7 +1107,7 @@ def test_stream_abort_increments_the_disconnect_counter(app, test_user, test_mod
     before = _abort_count("chat", "disconnect")
     record_stream_abort(
         app, billed=False, entity_id=test_user["id"], model_config_id=test_model["id"],
-        source="chat", endpoint_id=test_model_endpoint["id"], stream_t0=time.monotonic(),
+        source="chat", endpoint_id=test_model_endpoint["id"], stream_t0=time.monotonic(), effective=None,
     )
     assert _abort_count("chat", "disconnect") == before + 1
 
@@ -1118,7 +1118,7 @@ def test_stream_abort_counts_anonymous_streams_too(app, test_model):
     before = _abort_count("chat", "disconnect")
     record_stream_abort(
         app, billed=False, entity_id=None, model_config_id=test_model["id"],
-        source="chat", endpoint_id=None, stream_t0=time.monotonic(),
+        source="chat", endpoint_id=None, stream_t0=time.monotonic(), effective=None,
     )
     assert _abort_count("chat", "disconnect") == before + 1
 
@@ -1129,7 +1129,7 @@ def test_completed_stream_is_not_counted_as_an_abort(app, test_user, test_model)
     before = _abort_count("chat", "disconnect")
     record_stream_abort(
         app, billed=True, entity_id=test_user["id"], model_config_id=test_model["id"],
-        source="chat", endpoint_id=None, stream_t0=time.monotonic(),
+        source="chat", endpoint_id=None, stream_t0=time.monotonic(), effective=None,
     )
     assert _abort_count("chat", "disconnect") == before
 

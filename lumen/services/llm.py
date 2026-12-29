@@ -44,10 +44,6 @@ from lumen.timeutils import as_utc_naive, utcnow
 
 logger = logging.getLogger(__name__)
 
-# Sentinel for "argument not supplied" so callers can pass an explicit None.
-_UNSET = object()
-
-
 class _greatest(FunctionElement):
     """SQL GREATEST(...); compiles to scalar max(...) on SQLite, which has no GREATEST."""
     name = "greatest"
@@ -348,7 +344,7 @@ def bulk_model_access_info(entity_id: int, model_config_ids: list) -> tuple:
     for a "needs_ack" status.
 
     Issues a fixed set of queries regardless of the number of models — replaces N+1
-    per-model calls to get_model_access_status / has_model_consent.
+    per-model calls to get_model_access_status.
     """
     if not model_config_ids:
         return {}, {}
@@ -446,8 +442,7 @@ def consent_state(mc, row) -> tuple:
     (``"needs_ack"`` and/or ``"early_access"``). ``acknowledged_at`` is the most
     recent acknowledgement timestamp once none are open, else None. This is the
     single definition of "consent satisfied" behind both enforcement
-    (get_model_access, check_coin_budget) and the consent state the UI and API
-    report.
+    (check_coin_budget) and the consent state the UI and API report.
     """
     open_tags = []
     if mc.needs_ack and (row is None or row.consented_at is None):
@@ -466,17 +461,6 @@ def _consent_satisfied(row, mc) -> bool:
         return False
     open_tags, _ = consent_state(mc, row)
     return not open_tags
-
-
-def has_model_consent(entity_id: int, model_config_id: int) -> bool:
-    """Return True if the entity has satisfied all of the model's acknowledgement requirements."""
-    mc = db.session.get(ModelConfig, model_config_id)
-    if mc is None:
-        return False
-    row = db.session.execute(
-        select(EntityModelConsent).filter_by(entity_id=entity_id, model_config_id=model_config_id)
-    ).scalar_one_or_none()
-    return _consent_satisfied(row, mc)
 
 
 def model_notices(mc) -> tuple:
@@ -498,26 +482,6 @@ def ack_notice_text(mc):
     notice text.
     """
     return "\n\n".join(n for n in model_notices(mc) if n) or None
-
-
-def get_model_access(entity_id: int, model_config_id: int, model_config=None) -> bool:
-    """
-    Return True if entity can access the given model, False otherwise.
-
-    For models that require acknowledgement (needs_ack and/or early_access), requires
-    prior consent (EntityModelConsent) covering every current requirement. There is
-    no way to skip this gate: chat and API requests are held to the same rule.
-
-    ``model_config`` is the already-loaded ModelConfig (anything with its
-    attributes); passing it skips reloading the model's access columns.
-    """
-    access_statuses, consent_map = _model_access_info(entity_id, model_config_id, model_config)
-    status = access_statuses[model_config_id]
-    if status == "blocked":
-        return False
-    if status == "needs_ack":
-        return model_config_id in consent_map
-    return True
 
 
 def get_pool_limit(entity_id: int):
@@ -632,19 +596,6 @@ def entity_has_unlimited_pool(entity_id_column):
     return own_unlimited_exists | (~own_limit_exists & inherited_unlimited)
 
 
-def get_effective_limit(entity_id: int, model_config_id: int, model_config=None):
-    """
-    Return (max_coins, refresh_coins, starting_coins) or None if blocked/no access.
-
-    Checks model access (including acknowledgement) first, then returns the
-    entity's coin pool.
-    max_coins == -2 means unlimited. ``model_config`` is as for get_model_access.
-    """
-    if not get_model_access(entity_id, model_config_id, model_config):
-        return None
-    return get_pool_limit(entity_id)
-
-
 def _bump(model, key: dict, increments: dict, insert_values: dict, last_used_at: datetime = None):
     """Apply ``increments`` to the ``model`` row matching ``key``, creating it on first use.
 
@@ -685,15 +636,13 @@ def _bump(model, key: dict, increments: dict, insert_values: dict, last_used_at:
     )
 
 
-def subtract_coins(entity_id: int, model_config_id: int, coin_cost: float, effective=_UNSET):
+def subtract_coins(entity_id: int, model_config_id: int, coin_cost: float, *, effective):
     """Deduct coin_cost from the entity's pool balance (no-op for unlimited or blocked).
 
-    Pass ``effective`` (the limit already resolved by check_coin_budget/get_effective_limit
-    during preflight) to skip re-resolving model access and the coin pool in the hot
-    billing path. When omitted it is resolved here.
+    ``effective`` is the coin pool limit check_coin_budget resolved during
+    preflight (None when there is none), so the hot billing path never
+    re-resolves model access or the coin pool.
     """
-    if effective is _UNSET:
-        effective = get_effective_limit(entity_id, model_config_id)
     if effective is None:
         return
     max_coins, _refresh, starting = effective
@@ -717,10 +666,9 @@ def subtract_coins(entity_id: int, model_config_id: int, coin_cost: float, effec
 def _denial_reason(pool, access_status: str) -> str:
     """Return the 403 reason for an entity denied access to a model.
 
-    ``get_effective_limit`` collapses "blocked", "no usable coin pool" and
-    "requires an acknowledgement nobody has given" into one None, and the
-    taxonomy needs them apart: the last is the caller's to fix by
-    acknowledging, the others are not. Pool eligibility is decided first: an
+    "Blocked", "no usable coin pool" and "requires an acknowledgement nobody
+    has given" all deny access, and the taxonomy needs them apart: the last
+    is the caller's to fix by acknowledging, the others are not. Pool eligibility is decided first: an
     entity with no usable pool is refused by the acknowledge endpoint no
     matter what it acknowledges, so labelling such a denial
     ``needs_consent`` would send the caller chasing a 404. Returns
@@ -758,7 +706,7 @@ def check_coin_budget(entity_id: int, model_config_id: int,
     API uses the reason to emit a ``consent_required`` error code.
 
     ``retry_after`` is set only on a 429: the seconds until the balance is next
-    credited (see coin_retry_after), or None when no refill is coming.
+    credited (see _retry_after), or None when no refill is coming.
 
     ``model_config`` is the already-loaded ModelConfig (anything with its
     attributes); passing it skips reloading the model's access columns.
@@ -796,7 +744,19 @@ def check_coin_budget(entity_id: int, model_config_id: int,
 
 
 def _retry_after(pool, balance) -> Optional[int]:
-    """Seconds until ``balance`` is next credited under ``pool``, or None. See coin_retry_after."""
+    """Seconds until ``balance`` is next credited under ``pool``, or None.
+
+    ``refill_coin_balances`` credits a balance once its ``last_refill_at`` is an
+    hour old (it runs every 60s, so that instant is the earliest, not the exact
+    moment), which makes the next refill a real derivable time rather than a
+    guessed one. None means no refill is coming and the caller must send no
+    ``Retry-After`` at all: an unlimited or blocked pool, a pool whose
+    ``refresh_coins`` is 0 (it never refills — the balance only moves when an
+    admin changes it), or an entity with no balance row yet.
+
+    Never raises: a header that cannot be derived must degrade to a missing
+    header, not to a 500 on a request that was being refused cleanly.
+    """
     try:
         if pool is None:
             return None
@@ -818,29 +778,6 @@ def _retry_after(pool, balance) -> Optional[int]:
     except Exception:  # noqa: BLE001 - a missing header beats a failed response
         logger.debug("could not derive Retry-After from the coin balance", exc_info=True)
         return None
-
-
-def coin_retry_after(entity_id: int) -> Optional[int]:
-    """Seconds until this entity's coin balance is next credited, or None.
-
-    ``refill_coin_balances`` credits a balance once its ``last_refill_at`` is an
-    hour old (it runs every 60s, so that instant is the earliest, not the exact
-    moment), which makes the next refill a real derivable time rather than a
-    guessed one. None means no refill is coming and the caller must send no
-    ``Retry-After`` at all: an unlimited or blocked pool, a pool whose
-    ``refresh_coins`` is 0 (it never refills — the balance only moves when an
-    admin changes it), or an entity with no balance row yet.
-
-    Never raises: a header that cannot be derived must degrade to a missing
-    header, not to a 500 on a request that was being refused cleanly.
-    check_coin_budget already returns this as ``retry_after`` on a 429.
-    """
-    try:
-        pool, balance = _load_pool_state(entity_id)
-    except Exception:  # noqa: BLE001 - a missing header beats a failed response
-        logger.debug("could not derive Retry-After from the coin balance", exc_info=True)
-        return None
-    return _retry_after(pool, balance)
 
 
 #: WSGI environ key holding the seconds the request waited for a WSGI worker.
@@ -1092,8 +1029,8 @@ def bill_request(entity_id: int, model_config_id: int, source: str, input_tokens
     A new billing write must be added here, in this order, not beside a call.
 
     ``effective`` is the coin pool limit resolved during preflight, passed on to
-    subtract_coins (``_UNSET`` re-resolves it there). ``api_key_id`` is both
-    recorded on the step 1 row and used for step 4; leave it None for chat.
+    subtract_coins. ``api_key_id`` is both recorded on the step 1 row and used
+    for step 4; leave it None for chat.
     ``log_fields`` are the remaining update_stats keywords (endpoint, timing,
     outcome, cached_input_tokens, ...).
     """
@@ -1172,9 +1109,9 @@ def estimate_abort_usage(usage, messages, content_deltas, in_cost_per_million, o
     return input_tokens, output_tokens, cost, cached_tokens, write_tokens
 
 
-def record_aborted_request(entity_id, model_config_id, source, endpoint_id=None, duration=0.0,
+def record_aborted_request(entity_id, model_config_id, source, *, effective, endpoint_id=None, duration=0.0,
                            input_tokens=0, output_tokens=0, cost=0.0, cached_input_tokens=None,
-                           cache_write_tokens=None, effective=_UNSET, api_key_id=None,
+                           cache_write_tokens=None, api_key_id=None,
                            timing=RequestTiming(), upstream_t0=None, ttft=None, ttft_visible=None):
     """Bill and log a request_logs row for a stream the client abandoned mid-response.
 
@@ -1208,9 +1145,9 @@ def record_aborted_request(entity_id, model_config_id, source, endpoint_id=None,
         db.session.rollback()
 
 
-def record_stream_abort(app, *, billed, entity_id, model_config_id, source, endpoint_id, stream_t0,
+def record_stream_abort(app, *, billed, entity_id, model_config_id, source, endpoint_id, stream_t0, effective,
                         input_tokens=0, output_tokens=0, cost=0.0, cached_input_tokens=None,
-                        cache_write_tokens=None, effective=_UNSET, api_key_id=None,
+                        cache_write_tokens=None, api_key_id=None,
                         reason="disconnect", timing=RequestTiming(), ttft=None, ttft_visible=None):
     """Abort accounting for a streaming generator that ends before billing.
 

@@ -798,8 +798,9 @@ def test_user_consent_success(app, auth_client, test_user):
 
     # Verify consent was persisted
     with app.app_context():
-        from lumen.services.llm import has_model_consent
-        assert has_model_consent(test_user["id"], gm["id"])
+        from lumen.services.llm import bulk_model_access_info
+        _, consent_map = bulk_model_access_info(test_user["id"], [gm["id"]])
+        assert gm["id"] in consent_map
 
 
 def test_user_consent_idempotent(app, auth_client, test_user):
