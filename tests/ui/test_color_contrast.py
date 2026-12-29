@@ -25,6 +25,7 @@ that still fail; a listed selector that passes fails the test too, so the list
 can only shrink.
 """
 from contextlib import contextmanager
+from http import HTTPStatus
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -50,13 +51,19 @@ VENDORED = {
 
 THEMES = ["default", "illinois", "uic", "uis"]
 
-# (path, state): the help index, and a help page with inline code, a table, a
-# blockquote and links (one inside the blockquote).
+# (path, state, selectors the page must contain): the help index with its
+# active sidebar link, and a help page with inline code, a table, a blockquote
+# and a link inside the blockquote. The selectors prove the page under test was
+# rendered, not an error page.
 CASES = [
-    ("/help/", "default"),
-    ("/help/projects", "default"),
+    ("/help/", "default", ["#helpSidebar .nav-link.active[aria-current=page]"]),
+    ("/help/projects", "default", [
+        "#helpSidebar .nav-link.active[aria-current=page]",
+        ".help-markdown p > code", ".help-markdown table td", ".help-markdown blockquote a",
+    ]),
 ]
 
+# Every entry needs a written reason; the test fails on an empty one.
 SKIPS: dict[tuple[str, str], dict[str, str]] = {}
 
 KNOWN_FAILURES: dict[tuple[str, str, str], set[str]] = {}
@@ -137,7 +144,10 @@ def open_page(auth_client, browser):
         if f"{url.scheme}://{url.netloc}" != ORIGIN:
             route.abort()
             return
-        with auth_client.get(url.path + (f"?{url.query}" if url.query else "")) as resp:
+        # Forward method and body as sent, so later cases can submit forms and dialogs.
+        with auth_client.open(url.path + (f"?{url.query}" if url.query else ""), method=request.method,
+                              data=request.post_data_buffer,
+                              content_type=request.headers.get("content-type")) as resp:
             route.fulfill(status=resp.status_code, content_type=resp.content_type, body=resp.get_data())
 
     pages = []
@@ -147,7 +157,8 @@ def open_page(auth_client, browser):
         pages.append(page)
         page.set_default_timeout(10_000)
         page.route("**/*", handle)
-        page.goto(f"{ORIGIN}{path}")
+        response = page.goto(f"{ORIGIN}{path}")
+        assert response.status == HTTPStatus.OK, f"{path} answered {response.status}"
         return page
 
     yield _open
@@ -168,21 +179,26 @@ def _show_everything(page):
 def _describe(node):
     if node["kind"] == "violations":
         return f"{node['selector']}: {node['fg']} on {node['bg']} is {node['ratio']}:1, needs {node['expected']}"
-    return f"{node['selector']}: incomplete, {node['reason']} ({node['fg']} on {node['bg']})"
+    # axe only knows a ratio for an incomplete node when it found both colours.
+    ratio = f", {node['ratio']}:1" if node["ratio"] is not None else ""
+    return f"{node['selector']}: incomplete, {node['reason']} ({node['fg']} on {node['bg']}{ratio})"
 
 
 @pytest.mark.parametrize("theme", THEMES)
-@pytest.mark.parametrize(("path", "state"), CASES)
-def test_text_contrast(app, open_page, path, state, theme):
+@pytest.mark.parametrize(("path", "state", "expected"), CASES)
+def test_text_contrast(app, open_page, path, state, expected, theme):
+    skips = SKIPS.get((path, state), {})
+    assert all(reason.strip() for reason in skips.values()), f"SKIPS entry without a reason for {path} ({state})"
     with _theme(app, theme):
         page = open_page(path)
+        absent = [selector for selector in expected if page.locator(selector).count() == 0]
+        assert absent == [], f"{path} ({state}) does not contain {absent}"
         missing = page.evaluate(STYLESHEET_LOADED, theme)
         assert missing == [], f"stylesheet not loaded on {path}: {missing}"
         _show_everything(page)
         page.add_script_tag(content=AXE_JS.read_text())
         nodes = page.evaluate(RUN_AXE)
 
-    skips = SKIPS.get((path, state), {})
     found = {}
     for node in nodes:
         if node["kind"] == "incomplete" and node["selector"] in skips:
