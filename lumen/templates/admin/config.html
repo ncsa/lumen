@@ -152,8 +152,9 @@ function field(id, label, inputHtml, hint = '') {
 function ti(id, v, ph = '') {
   return `<input type="text" class="form-control form-control-sm" id="${esc(id)}" value="${esc(String(v ?? ''))}" placeholder="${esc(ph)}">`;
 }
-function ni(id, v, step = 'any') {
-  return `<input type="number" class="form-control form-control-sm" id="${esc(id)}" value="${v ?? ''}" step="${step}">`;
+function ni(id, v, step = 'any', min) {
+  const minAttr = min === undefined ? '' : ` min="${min}"`;
+  return `<input type="number" class="form-control form-control-sm" id="${esc(id)}" value="${v ?? ''}" step="${step}"${minAttr}>`;
 }
 function si(id, v, opts) {
   const html = opts.map(o => {
@@ -594,7 +595,7 @@ function renderApi() {
     card('OpenTelemetry', `
       ${cbi('otel-on', otel.enabled === true, 'Export metrics over OTLP')}
       <div class="mt-2">${field('otel-endpoint','Collector endpoint', ti('otel-endpoint', otel.endpoint, 'http://otel-collector:4318/v1/metrics'), 'required when enabled')}</div>
-      ${field('otel-interval','Interval (seconds)', ni('otel-interval', esc(otel.interval_seconds), '1'), 'minimum 1, default 30')}
+      ${field('otel-interval','Interval (seconds)', ni('otel-interval', esc(otel.interval_seconds), '1', 1), 'minimum 1, default 30')}
     `) +
     card('Monitoring', `
       ${field('mon-tok', 'Bearer Token', ti('mon-tok', m.token), 'deprecated, removed in 2.7: use a monitoring key')}
@@ -637,16 +638,22 @@ function checkKeyTtl(id) {
 }
 function collectApi() {
   const prom = { enabled: boolVal('prom-on') || undefined, token: val('prom-tok') || undefined, multiproc_dir: val('prom-dir') || undefined };
-  const otel = {
-    enabled: boolVal('otel-on') || undefined,
-    endpoint: val('otel-endpoint').trim() || undefined,
-    interval_seconds: numVal('otel-interval'),
-  };
   const mon  = val('mon-tok') ? { token: val('mon-tok') } : undefined;
   // Keep api.* keys this section has no card for.
   const prev = state.data.api && typeof state.data.api === 'object' ? state.data.api : {};
+  // Write enabled: false and a blank endpoint back when config.yaml has them, so
+  // saving another setting does not drop them and flag a restart.
+  const prevOtel = plainObject(prev.opentelemetry);
+  const otelOn = boolVal('otel-on');
+  const endpoint = val('otel-endpoint').trim();
+  const prevEndpoint = typeof prevOtel.endpoint === 'string' ? prevOtel.endpoint : undefined;
+  const otel = {
+    enabled: (otelOn || 'enabled' in prevOtel) ? otelOn : undefined,
+    endpoint: endpoint === (prevEndpoint ?? '').trim() ? prevEndpoint : endpoint || undefined,
+    interval_seconds: numVal('otel-interval'),
+  };
   // Keep optional OTLP headers this card has no field for.
-  if (prev.opentelemetry && prev.opentelemetry.headers) otel.headers = prev.opentelemetry.headers;
+  if (prevOtel.headers) otel.headers = prevOtel.headers;
   // Keep api.keys settings this card has no field for; drop the deprecated ttl,
   // which the Max key TTL field took over (saving migrates it to max_ttl).
   const { ttl: _legacyTtl, ...prevKeys } = plainObject(prev.keys);

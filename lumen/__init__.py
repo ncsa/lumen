@@ -9,6 +9,7 @@ import bleach
 import click
 import yaml
 from flask import Flask, current_app, g, jsonify, render_template, request, session
+from flask.helpers import get_debug_flag
 from jinja2 import BaseLoader, ChoiceLoader, TemplateNotFound
 from markupsafe import Markup
 from sqlalchemy import text
@@ -133,6 +134,23 @@ def _loaded_by_non_serving_cli():
     if ctx is None:
         return False
     return ctx.info_name != "run"
+
+
+def _in_reloader_watcher():
+    """True in the `flask run` process that only watches files for the reloader.
+
+    With the reloader on, `flask run` loads the app, then starts a child process
+    that loads it again and serves; the parent never serves a request. Werkzeug
+    sets WERKZEUG_RUN_MAIN only in that child, so the parent is a Flask `run`
+    command with reloading on and no WERKZEUG_RUN_MAIN.
+    """
+    if os.environ.get("FLASK_RUN_FROM_CLI") != "true" or os.environ.get("WERKZEUG_RUN_MAIN"):
+        return False
+    ctx = click.get_current_context(silent=True)
+    if ctx is None or ctx.info_name != "run":
+        return False
+    reload = ctx.params.get("reload")
+    return get_debug_flag() if reload is None else bool(reload)
 
 
 def _startup_db_hint(e: Exception) -> str:
@@ -276,7 +294,7 @@ def create_app():
     from prometheus_client import CollectorRegistry
 
     from lumen.blueprints.metrics.routes import LumenDBCollector
-    from lumen.services.otel_export import normalize_otel_config, otel_enabled, start_otel_exporter
+    from lumen.services.otel_config import normalize_otel_config, otel_enabled
 
     prom_registry = CollectorRegistry()
     prom_registry.register(LumenDBCollector())
@@ -918,6 +936,11 @@ def create_app():
         from lumen.services.metrics_snapshot import start_snapshot_refresher
         start_snapshot_refresher(app, primed=primed)
 
-        start_otel_exporter(app)
+        # Imported only when enabled: the OTLP exporter is slow to import.
+        # The reloader's watcher would report as one more instance that never
+        # serves a request.
+        if otel_enabled(app) and not _in_reloader_watcher():
+            from lumen.services.otel_export import start_otel_exporter
+            start_otel_exporter(app)
 
     return app

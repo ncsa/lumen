@@ -296,10 +296,10 @@ Lumen can push metrics to a Collector over OTLP/HTTP. Export is off by default a
 |-------|-------------|
 | `enabled` | Set to the YAML boolean `true` to start export. Quoted strings leave export off. |
 | `endpoint` | Collector URL. A blank value disables export. Lumen adds `/v1/metrics` to a bare origin and preserves any explicit path and query string. |
-| `interval_seconds` | Seconds between batches, at least `1`. Missing or invalid intervals use `30`. |
+| `interval_seconds` | Seconds between batches, at least `1`. The config editor rejects smaller values. At startup, a missing or invalid interval uses `30`. |
 | `headers` | Optional HTTP headers such as `Authorization`. Lumen masks the entire map in the config editor and audit log. |
 
-Each worker reports its own HTTP metrics with a distinct `service.instance.id`. Sum HTTP request counts across workers for the fleet total. Each worker also exports the same shared database totals, including the cumulative counter `lumen_model_requests_total` (an OTLP monotonic Sum). Use `max` across worker IDs for those counters to avoid counting requests more than once.
+Each worker reports its own HTTP metrics with a distinct `service.instance.id`. Sum HTTP request counts across workers for the fleet total. Each worker also exports the same shared database totals, including the cumulative counter `lumen_model_requests_total` (an OTLP monotonic Sum). Use `max` across worker IDs for those counters to avoid counting requests more than once. These database totals carry an unknown start time (`0`) because they count from before the worker started, so a restart does not show up as a burst. HTTP metrics start when their worker starts.
 
 The following Collector configuration prints received metrics.
 
@@ -319,7 +319,7 @@ service:
       exporters: [debug]
 ```
 
-In **Admin → Config → API → OpenTelemetry**, you can enable export and edit the endpoint and interval. Set headers in `config.yaml` or Helm. The editor preserves existing headers when saving. The Helm keys under `api.opentelemetry` are `enabled`, `endpoint`, `intervalSeconds` and `headers`.
+In **Admin → Config → API → OpenTelemetry**, you can enable export and edit the endpoint and interval. Set headers in `config.yaml` or Helm. The editor preserves existing headers, `enabled: false` and a blank endpoint when saving. The Helm keys under `api.opentelemetry` are `enabled`, `endpoint`, `intervalSeconds` and `headers`.
 
 **Restart Lumen** after changing any of these settings.
 

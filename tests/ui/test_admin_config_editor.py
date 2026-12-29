@@ -153,6 +153,22 @@ def test_editor_round_trips_opentelemetry_with_masked_headers(editor):
     assert disabled["headers"] == headers
 
 
+def test_editor_keeps_disabled_opentelemetry_defaults(editor):
+    """Saving another setting writes the default OTLP block back unchanged, without a restart warning."""
+    page, cfg, _ = editor
+    data = yaml.safe_load(cfg.read_text())
+    defaults = {"enabled": False, "endpoint": "", "interval_seconds": 30, "headers": {}}
+    data["api"]["opentelemetry"] = defaults
+    cfg.write_text(yaml.safe_dump(data))
+    _open_api_section(page)
+    assert page.get_attribute("#otel-interval", "min") == "1"
+    page.fill("#keys-max-ttl", "90d")
+    _save(page)
+
+    assert yaml.safe_load(cfg.read_text())["api"]["opentelemetry"] == defaults
+    assert not page.is_visible("#restart-banner")
+
+
 def test_editor_key_ttls_round_trip(editor):
     """Loaded values fill their fields and are saved back unchanged."""
     page, cfg, posted = editor

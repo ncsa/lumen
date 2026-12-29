@@ -1,8 +1,13 @@
 """Optional OTLP/HTTP export alongside the existing Prometheus scrape."""
 import logging
+import os
+import subprocess
+import sys
 import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from queue import Queue
 from unittest.mock import Mock
 
@@ -12,12 +17,13 @@ from opentelemetry.sdk.metrics.export import AggregationTemporality, MetricExpor
 from opentelemetry.sdk.resources import Resource
 from prometheus_client import REGISTRY, CollectorRegistry, Counter, Gauge, Histogram, Info
 
-from lumen.services import otel_export
+from lumen.services import otel_config, otel_export
+from lumen.services.config_watcher import validate_config_structure
 from tests.unit.test_create_app_startup import _base_config, _build
 
 
 def test_default_config_does_not_enable_export(app):
-    assert not otel_export.otel_enabled(app)
+    assert not otel_config.otel_enabled(app)
     assert otel_export.start_otel_exporter(app) is None
 
 
@@ -29,7 +35,7 @@ def test_enabled_without_endpoint_is_disabled(tmp_path, monkeypatch, caplog, set
         built = _build(tmp_path, monkeypatch, data)
     assert "api.opentelemetry.endpoint is not set" in caplog.text
     assert built.config["YAML_DATA"]["api"]["opentelemetry"]["enabled"] is False
-    assert not otel_export.otel_enabled(built)
+    assert not otel_config.otel_enabled(built)
 
 
 @pytest.mark.parametrize("enabled", ["false", "true", 1, False])
@@ -37,21 +43,32 @@ def test_export_requires_boolean_true(tmp_path, monkeypatch, enabled):
     data = _base_config()
     data["api"] = {"opentelemetry": {"enabled": enabled, "endpoint": "http://127.0.0.1:4318"}}
     built = _build(tmp_path, monkeypatch, data)
-    assert not otel_export.otel_enabled(built)
+    assert not otel_config.otel_enabled(built)
     assert built.config["YAML_DATA"]["api"]["opentelemetry"]["enabled"] is False
 
 
 @pytest.mark.parametrize("interval", [0, -1, None, True, "soon", float("nan"), float("inf"), threading.TIMEOUT_MAX + 1, pytest.param(10**400, id="overflow")])
 def test_invalid_interval_falls_back(caplog, interval):
     data = {"api": {"opentelemetry": {"interval_seconds": interval}}}
-    updated = otel_export.normalize_otel_config(data, logging.getLogger("test"))
+    updated = otel_config.normalize_otel_config(data, logging.getLogger("test"))
     assert updated["api"]["opentelemetry"]["interval_seconds"] == 30
     assert "interval_seconds is invalid" in caplog.text
 
 
+@pytest.mark.parametrize(("interval", "valid"), [
+    (1, True), (30, True), (2.5, True), (0, False), (0.5, False), (-1, False), (None, False),
+    (True, False), ("30", False), (float("nan"), False), (threading.TIMEOUT_MAX + 1, False),
+    pytest.param(10**400, False, id="overflow"),
+])
+def test_config_editor_rejects_intervals_below_one_second(interval, valid):
+    data = {"version": 3, "api": {"opentelemetry": {"interval_seconds": interval}}}
+    error = "api.opentelemetry.interval_seconds must be a number of seconds, at least 1"
+    assert (error in validate_config_structure(data)) is not valid
+
+
 def test_non_mapping_headers_are_ignored(caplog):
     data = {"api": {"opentelemetry": {"headers": "Authorization"}}}
-    updated = otel_export.normalize_otel_config(data, logging.getLogger("test"))
+    updated = otel_config.normalize_otel_config(data, logging.getLogger("test"))
     assert updated["api"]["opentelemetry"]["headers"] == {}
     assert "headers is not a mapping" in caplog.text
 
@@ -92,6 +109,23 @@ def test_families_convert_counter_gauge_and_histogram():
     assert list(points["/x"].explicit_bounds) == [0.1, 0.5, 1.0]
     assert list(points["/x"].bucket_counts) == [0, 2, 0, 1]
     assert list(points["/y"].bucket_counts) == [1, 0, 0, 0]
+
+
+def test_database_totals_have_an_unknown_start_time():
+    """A restart must not look like a burst in lifetime totals read from the database."""
+    process, snapshot = CollectorRegistry(), CollectorRegistry()
+    Counter("http_total", "reqs", registry=process).inc()
+    Histogram("latency_seconds", "lat", registry=process, buckets=(1.0,)).observe(0.5)
+    Counter("requests_total", "all requests", registry=snapshot).inc(100)
+    Histogram("tokens", "tokens", registry=snapshot, buckets=(1.0,)).observe(0.5)
+    Gauge("users", "users", registry=snapshot).set(2)
+
+    payload = otel_export.families_to_metrics_data(process.collect(), Resource.create(), snapshot.collect())
+    metrics = {m.name: m.data for m in payload.resource_metrics[0].scope_metrics[0].metrics}
+    starts = {name: data.data_points[0].start_time_unix_nano for name, data in metrics.items()}
+    assert starts["requests_total"] == starts["tokens"] == 0
+    assert starts["http_total"] == starts["latency_seconds"] == otel_export._START_TIME_NS > 0
+    assert metrics["requests_total"].data_points[0].value == 100
 
 
 @pytest.fixture
@@ -147,15 +181,25 @@ def test_worker_posts_http_metrics_with_or_without_scraping(tmp_path, monkeypatc
     observations = REGISTRY.get_sample_value("lumen_http_request_duration_seconds_count", labels) or 0
     with client.get("/healthz") as response:
         assert response.status_code == HTTPStatus.OK
-    target, headers, body = posts.get(timeout=5)
+    # A batch collected before the request finished may still be in the queue,
+    # so wait for the first one that counts it.
+    deadline = time.monotonic() + 10
+    while True:
+        target, headers, body = posts.get(timeout=max(deadline - time.monotonic(), 0.01))
+        resource, = ExportMetricsServiceRequest.FromString(body).resource_metrics
+        metrics = {m.name: m for m in resource.scope_metrics[0].metrics}
+        requests = metrics.get("lumen_http_requests_total")
+        if requests and any(
+            {kv.key: kv.value.string_value for kv in p.attributes} == status_labels and p.as_double > count
+            for p in requests.sum.data_points
+        ):
+            break
     assert target == path
     assert headers["Content-Type"] == "application/x-protobuf"
     assert headers["X-Tenant"] == "test"
-    resource, = ExportMetricsServiceRequest.FromString(body).resource_metrics
     attrs = {kv.key: kv.value.string_value for kv in resource.resource.attributes}
     assert attrs["service.name"] == "lumen"
     assert attrs["service.instance.id"]
-    metrics = {m.name: m for m in resource.scope_metrics[0].metrics}
     assert "lumen_metrics_snapshot_age_seconds" in metrics
     counter = _point(metrics["lumen_http_requests_total"], "sum", status_labels)
     assert counter.as_double == count + 1
@@ -207,3 +251,53 @@ def test_worker_recovers_from_collector_errors(app, monkeypatch, caplog):
     assert "collector down" in caplog.text
     assert caplog.text.count("OpenTelemetry metrics export failed") == 2
     exporter.shutdown.assert_called_once()
+
+
+def test_stop_waits_for_an_in_flight_export_before_shutdown(app, monkeypatch):
+    """Shutdown closes the HTTP session, so it must not race a running export()."""
+    exporting, release = threading.Event(), threading.Event()
+    calls = []
+    exporter = Mock()
+
+    def send(payload):
+        calls.append("export-start")
+        exporting.set()
+        release.wait(5)
+        calls.append("export-end")
+        return MetricExportResult.SUCCESS
+
+    exporter.export.side_effect = send
+    exporter.shutdown.side_effect = lambda: calls.append("shutdown")
+    monkeypatch.setattr(otel_export, "OTLPMetricExporter", lambda **kwargs: exporter)
+    monkeypatch.setitem(app.config, "YAML_DATA", {"api": {"opentelemetry": {
+        "enabled": True, "endpoint": "http://localhost:4318", "interval_seconds": 60,
+    }}})
+    otel_export.start_otel_exporter(app)
+    assert exporting.wait(5)
+    threading.Timer(0.2, release.set).start()
+    otel_export.stop_otel_exporter()
+    assert calls == ["export-start", "export-end", "shutdown"]
+
+
+def test_disabled_export_does_not_import_the_exporter():
+    """The OTLP exporter and protobuf are slow to import, so a default deployment never loads them.
+
+    The SDK itself may still be loaded: redis imports it for its own optional
+    instrumentation whenever it is installed.
+    """
+    root = Path(__file__).resolve().parents[2]
+    probe = (
+        "import sys\n"
+        "from lumen import create_app\n"
+        "create_app()\n"
+        "print(sorted(m for m in sys.modules if m.startswith(('opentelemetry.exporter', 'google.protobuf'))))\n"
+    )
+    env = {
+        "PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", ""),
+        "CONFIG_YAML": str(root / "tests" / "fixtures" / "test_config.yaml"),
+        "BACKGROUND_WORKER": "false",
+    }
+    result = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True,
+                            timeout=120, cwd=root, env=env)
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout.strip().splitlines()[-1] == "[]"

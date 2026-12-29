@@ -23,67 +23,25 @@ from opentelemetry.sdk.resources import SERVICE_INSTANCE_ID, SERVICE_NAME, Resou
 from opentelemetry.sdk.util.instrumentation import InstrumentationScope
 from prometheus_client import REGISTRY
 
+from lumen.services.otel_config import DEFAULT_INTERVAL, otel_config, otel_enabled
 from lumen.timeutils import as_utc_aware, utcnow
 
 logger = logging.getLogger(__name__)
 
 _exporters: list[tuple[threading.Event, threading.Thread, OTLPMetricExporter]] = []
 _SCOPE = InstrumentationScope("lumen", "")
-_DEFAULT_INTERVAL = 30
 
 
 def _unix_nano() -> int:
     return int(as_utc_aware(utcnow()).timestamp() * 1_000_000_000)
 
 
+# Start of the cumulative series this process counts itself (its HTTP metrics).
 _START_TIME_NS = _unix_nano()
-
-
-def _config(yaml_data) -> dict:
-    api = yaml_data.get("api") if isinstance(yaml_data, dict) else None
-    cfg = api.get("opentelemetry") if isinstance(api, dict) else None
-    return cfg if isinstance(cfg, dict) else {}
-
-
-def otel_enabled_from_yaml(yaml_data) -> bool:
-    cfg = _config(yaml_data)
-    endpoint = cfg.get("endpoint")
-    return cfg.get("enabled") is True and isinstance(endpoint, str) and bool(endpoint.strip())
-
-
-def otel_enabled(app) -> bool:
-    return otel_enabled_from_yaml(app.config["YAML_DATA"])
-
-
-def normalize_otel_config(yaml_data, log) -> dict:
-    """Keep invalid settings from starting an exporter or breaking the worker's wait."""
-    cfg = _config(yaml_data)
-    if not cfg:
-        return yaml_data
-
-    updated = dict(cfg)
-    if not isinstance(cfg.get("enabled", False), bool):
-        log.error("api.opentelemetry.enabled must be a boolean; disabling OpenTelemetry.")
-        updated["enabled"] = False
-    elif cfg.get("enabled") and not otel_enabled_from_yaml(yaml_data):
-        log.error("api.opentelemetry.endpoint is not set or blank; disabling OpenTelemetry.")
-        updated["enabled"] = False
-
-    interval = cfg.get("interval_seconds", _DEFAULT_INTERVAL)
-    try:
-        seconds = float(interval)
-    except (TypeError, ValueError, OverflowError):
-        seconds = 0
-    # A bounded comparison also rejects NaN and infinity.
-    if isinstance(interval, bool) or not 1 <= seconds <= threading.TIMEOUT_MAX:
-        log.warning("api.opentelemetry.interval_seconds is invalid; using %s", _DEFAULT_INTERVAL)
-        updated["interval_seconds"] = _DEFAULT_INTERVAL
-
-    if not isinstance(cfg.get("headers", {}), dict):
-        log.warning("api.opentelemetry.headers is not a mapping; ignoring it")
-        updated["headers"] = {}
-
-    return {**yaml_data, "api": {**yaml_data["api"], "opentelemetry": updated}}
+# OTLP's "unknown" start time, for totals read from the database: they count
+# since long before this worker booted, so stamping them with its start would
+# look like a burst on every restart.
+_UNKNOWN_START_NS = 0
 
 
 def _endpoint(url: str) -> str:
@@ -95,7 +53,7 @@ def _endpoint(url: str) -> str:
     return url
 
 
-def _histogram_points(family, now_ns):
+def _histogram_points(family, start_ns, now_ns):
     """Convert cumulative Prometheus buckets to OTLP counts per interval."""
     grouped = {}
     for sample in family.samples:
@@ -121,21 +79,27 @@ def _histogram_points(family, now_ns):
             counts.append(cumulative - previous)
             previous = cumulative
         points.append(HistogramDataPoint(
-            attributes=dict(labels), start_time_unix_nano=_START_TIME_NS, time_unix_nano=now_ns,
+            attributes=dict(labels), start_time_unix_nano=start_ns, time_unix_nano=now_ns,
             count=previous, sum=item["sum"], bucket_counts=counts, explicit_bounds=bounds[:-1],
             min=None, max=None,
         ))
     return points
 
 
-def families_to_metrics_data(families, resource) -> MetricsData:
-    """Convert one snapshot of the two registries into a cumulative OTLP batch."""
+def families_to_metrics_data(families, resource, snapshot_families=()) -> MetricsData:
+    """Convert one snapshot of the two registries into a cumulative OTLP batch.
+
+    ``families`` are counted by this process since it started. ``snapshot_families``
+    are database totals with no known start, so their cumulative series carry
+    OTLP's unknown start time instead.
+    """
     now_ns = _unix_nano()
     metrics = []
-    for family in families:
+    sources = [(f, _START_TIME_NS) for f in families] + [(f, _UNKNOWN_START_NS) for f in snapshot_families]
+    for family, start_ns in sources:
         name = family.name
         if family.type == "histogram":
-            points = _histogram_points(family, now_ns)
+            points = _histogram_points(family, start_ns, now_ns)
             data = Histogram(data_points=points, aggregation_temporality=AggregationTemporality.CUMULATIVE)
         elif family.type in ("counter", "gauge", "untyped"):
             samples = [s for s in family.samples if not s.name.endswith("_created")]
@@ -143,7 +107,7 @@ def families_to_metrics_data(families, resource) -> MetricsData:
                 continue
             points = [
                 NumberDataPoint(
-                    attributes=sample.labels, start_time_unix_nano=_START_TIME_NS,
+                    attributes=sample.labels, start_time_unix_nano=start_ns,
                     time_unix_nano=now_ns, value=float(sample.value),
                 )
                 for sample in samples
@@ -167,8 +131,8 @@ def start_otel_exporter(app):
     if not otel_enabled(app):
         return None
 
-    cfg = _config(app.config["YAML_DATA"])
-    interval = float(cfg.get("interval_seconds", _DEFAULT_INTERVAL))
+    cfg = otel_config(app.config["YAML_DATA"])
+    interval = float(cfg.get("interval_seconds", DEFAULT_INTERVAL))
     headers = {str(k): str(v) for k, v in cfg.get("headers", {}).items() if k and v is not None}
     attrs = {SERVICE_NAME: "lumen", SERVICE_INSTANCE_ID: f"{socket.gethostname()}:{os.getpid()}"}
     if app.config.get("APP_VERSION"):
@@ -188,9 +152,8 @@ def start_otel_exporter(app):
                 # Only the DB collector needs Flask (for pool state). Never
                 # export the merged multiprocess scrape from every worker.
                 with app.app_context():
-                    families = list(app.config["PROMETHEUS_REGISTRY"].collect())
-                families.extend(REGISTRY.collect())
-                payload = families_to_metrics_data(families, resource)
+                    snapshot = list(app.config["PROMETHEUS_REGISTRY"].collect())
+                payload = families_to_metrics_data(REGISTRY.collect(), resource, snapshot)
                 if exporter.export(payload) == MetricExportResult.FAILURE:
                     logger.warning("OpenTelemetry metrics export failed")
             except Exception:
@@ -206,8 +169,10 @@ def start_otel_exporter(app):
 def stop_otel_exporter(timeout: float = 5.0) -> None:
     """Stop all workers created by the test process's app factories."""
     exporters, _exporters[:] = list(_exporters), []
-    for stop, _, exporter in exporters:
+    for stop, _, _ in exporters:
         stop.set()
-        exporter.shutdown()
-    for _, thread, _ in exporters:
+    # Shut the exporter down only after its worker has left export(): shutdown
+    # closes the HTTP session an in-flight export may still be using.
+    for _, thread, exporter in exporters:
         thread.join(timeout)
+        exporter.shutdown()
