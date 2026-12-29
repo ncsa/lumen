@@ -14,7 +14,7 @@ from http import HTTPStatus
 from flask import Blueprint, current_app, g, jsonify, request
 from sqlalchemy import and_, exists, func, or_, select
 
-from lumen.blueprints.api.routes import _api_key_id, _api_limit, _err
+from lumen.blueprints.api.routes import _api_key_id, _api_limit, _cors_preflight, _err
 from lumen.blueprints.profile.routes import _memberships_by_entity
 from lumen.decorators import is_admin_eligible
 from lumen.extensions import db, limiter
@@ -35,6 +35,9 @@ from lumen.services.llm import REFILL_INTERVAL, _load_pool_state
 from lumen.timeutils import utcnow
 
 admin_api_bp = Blueprint("admin_api", __name__, url_prefix="/v1/organization")
+# Browsers preflight here as on every /v1 path; the CORS headers themselves come
+# from api_bp's app-wide after_request hook.
+admin_api_bp.before_request(_cors_preflight)
 
 # One per-key budget for every admin API route, separate from the proxy's.
 admin_api_limit = limiter.shared_limit(_api_limit, scope="admin_api", key_func=_api_key_id)

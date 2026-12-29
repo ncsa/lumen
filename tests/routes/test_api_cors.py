@@ -263,3 +263,31 @@ def test_oauth_token_keeps_its_own_cors(client):
     assert resp.headers["Access-Control-Allow-Origin"] == "*"
     assert resp.headers["Access-Control-Allow-Methods"] == "POST, OPTIONS"
     assert resp.headers["Access-Control-Allow-Headers"] == "Content-Type"
+
+
+def test_admin_api_preflight_answers_without_auth_or_db(app, client):
+    """The admin API under /v1/organization answers a preflight with 204 before
+    the admin-key check, like every other /v1 path."""
+    statements = []
+
+    def _count(*a, **k):
+        statements.append(a)
+
+    with app.app_context():
+        engine = db.engine
+    event.listen(engine, "before_cursor_execute", _count)
+    try:
+        resp = client.options("/v1/organization/users", headers={
+            "Origin": ORIGIN,
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "authorization",
+        })
+    finally:
+        event.remove(engine, "before_cursor_execute", _count)
+
+    assert resp.status_code == HTTPStatus.NO_CONTENT
+    assert resp.data == b""
+    assert statements == []
+    _assert_cors(resp)
+    assert resp.headers["Access-Control-Allow-Methods"] == "GET, POST, OPTIONS"
+    assert "authorization" in resp.headers["Access-Control-Allow-Headers"].lower()

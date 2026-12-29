@@ -12,9 +12,11 @@
       {"slug": "chat",  "title": "Chat",             "filename": "chat.md"},
       {"slug": "profile", "title": "Profile & API Keys",  "filename": "profile.md"},
       {"slug": "connect", "title": "Connect Your Tools",  "filename": "connect.md"},
+      {"slug": "oauth-clients", "title": "OAuth Clients", "filename": "oauth-clients.md"},
       {"slug": "usage", "title": "Usage",            "filename": "usage.md"},
       {"slug": "api",   "title": "API Reference",     "filename": "api-reference.md"},
-      {"slug": "anthropic", "title": "Anthropic API", "filename": "anthropic.md"}
+      {"slug": "anthropic", "title": "Anthropic API", "filename": "anthropic.md"},
+      {"slug": "rag",   "title": "RAG",               "filename": "rag.md"}
     ]
   },
   {
@@ -48,6 +50,7 @@
       {"slug": "admin/config",          "title": "Configuration Overview",      "filename": "config.md"},
       {"slug": "admin/config/apps",     "title": "Application Settings",        "filename": "config-application.md"},
       {"slug": "admin/config/users",    "title": "Users & Access Control",      "filename": "config-users.md"},
+      {"slug": "admin/audit-log",       "title": "Audit Log",                   "filename": "audit-log.md"},
       {"slug": "admin/config/projects",  "title": "Configuring Projects",         "filename": "config-projects.md"},
       {"slug": "admin/config/models",   "title": "Configuring Models",          "filename": "config-models.md"},
       {"slug": "admin/commands",        "title": "Operator Commands",           "filename": "commands.md"}

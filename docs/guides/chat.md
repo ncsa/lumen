@@ -46,7 +46,9 @@ Supported file types:
 |------|-----------|
 | Documents | `.txt`, `.md`, `.csv`, `.json`, `.py`, `.js`, `.ts`, `.html`, `.css`, `.xml`, `.yaml`, `.yml` |
 | PDFs | `.pdf` |
-| Images | `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp` |
+| Images | `.png`, `.jpg`, `.jpeg`, `.gif` |
+
+`.webp` images are disabled by default because not every model accepts them; an administrator can enable them with `chat.upload.allowed_extensions`.
 
 - **Images** are sent as part of a "see and answer" message, for models that can interpret images.
 - **Documents** are read and prepended to your message text.

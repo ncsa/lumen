@@ -19,6 +19,7 @@ All notable changes to Lumen will be documented in this file.
 
 ### Fixed
 - Admin coin-pool edits reject `NaN` and `Infinity` with a 400 validation error instead of raising a 500.
+- Fix README setup steps, admin config reference, Helm chart values and `/help` guides that contradicted current behavior, and answer CORS preflight on `/v1/organization/*` with 204 (#906)
 
 ## [2.5.1] - 2026-12-13
 

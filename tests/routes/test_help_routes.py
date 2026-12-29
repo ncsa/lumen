@@ -87,6 +87,69 @@ def test_help_all_nav_slugs(client):
         assert resp.status_code == HTTPStatus.OK, f"slug {slug!r} returned {resp.status_code}"
 
 
+# Relative links still ending in .md after rendering would 404 under /help/:
+# the link rewriter only turns a .md link into /help/<slug> when that file is in
+# nav.json. Absolute (http/https), root-relative and fragment links are fine.
+_RELATIVE_MD_HREF_RE = re.compile(r'href="(?!https?://|/|#|mailto:)([^"]*\.md(?:#[^"]*)?)"')
+
+
+def test_help_nav_slugs_have_no_relative_md_links(client):
+    """Every nav.json slug renders via /help/<slug> with no relative .md href."""
+    from lumen.blueprints.help.routes import _nav_entries
+
+    broken = {}
+    for slug, _, _ in _nav_entries():
+        url = "/help/" if slug == "" else f"/help/{slug}"
+        resp = client.get(url)
+        assert resp.status_code == HTTPStatus.OK, f"slug {slug!r} returned {resp.status_code}"
+        hrefs = _RELATIVE_MD_HREF_RE.findall(resp.data.decode())
+        if hrefs:
+            broken[slug] = hrefs
+    assert not broken, f"relative .md links left in rendered help pages: {broken}"
+
+
+# Pages that mkdocs lists but the in-app help cannot render, so nav.json leaves
+# them out on purpose.
+_NAV_SYNC_EXEMPT = {
+    # Renders only through the mkdocs swagger-ui plugin; under /help/ it would
+    # show an empty page.
+    "guides/api-spec.md",
+}
+
+
+def _mkdocs_nav_files(nav):
+    for entry in nav:
+        if isinstance(entry, str):
+            yield entry
+        elif isinstance(entry, dict):
+            for value in entry.values():
+                if isinstance(value, str):
+                    yield value
+                else:
+                    yield from _mkdocs_nav_files(value)
+
+
+def test_help_nav_matches_mkdocs_nav():
+    """Every guides/ and admin/ page in mkdocs.yml's nav is also in nav.json."""
+    import io
+
+    from mkdocs.utils import yaml as mkdocs_yaml
+
+    from lumen.blueprints.help.routes import DOCS_DIR, _nav_entries
+
+    mkdocs_cfg = mkdocs_yaml.yaml_load(
+        io.StringIO((DOCS_DIR.parent / "mkdocs.yml").read_text(encoding="utf-8")))
+    mkdocs_pages = {
+        f for f in _mkdocs_nav_files(mkdocs_cfg["nav"])
+        if f.endswith(".md") and f.split("/", 1)[0] in ("guides", "admin")
+    }
+    assert mkdocs_pages, "no guides/ or admin/ pages found in mkdocs.yml nav"
+
+    nav_pages = {f"{section}/{filename}" for _, section, filename in _nav_entries() if filename}
+    missing = sorted(mkdocs_pages - _NAV_SYNC_EXEMPT - nav_pages)
+    assert not missing, f"pages in mkdocs.yml nav but not in docs/nav.json: {missing}"
+
+
 def test_rewrite_md_links_image():
     from lumen.blueprints.help.routes import DOCS_DIR, _rewrite_md_links
 

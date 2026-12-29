@@ -92,7 +92,7 @@ Serve this from the page that hosts your callback (`redirect_uri`). Keep the ser
 <button id="start">Connect Lumen</button>
 <pre id="out"></pre>
 <script>
-const LUMEN = "https://lumen.example.edu";
+const LUMEN = "https://lumen.example.com";
 const CB = location.origin + location.pathname;
 const enc = v => { const b = new Uint8Array(v); let s = ""; b.forEach(c => s += String.fromCharCode(c));
   return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); };
