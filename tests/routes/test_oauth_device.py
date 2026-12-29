@@ -109,7 +109,10 @@ def test_device_authorization_validation(client, data):
     assert resp.get_json()["error"] == "invalid_request"
 
 
-@pytest.mark.parametrize("author", ["al\x00ice", "al\nice", "al\tice", "al\x7fice", "a" * 129])
+@pytest.mark.parametrize("author", [
+    "al\x00ice", "al\nice", "al\tice", "al\x7fice", "a" * 129,
+    "\n", "\nalice", "alice\t", "\x00alice\x00",  # control characters strip() would drop
+])
 def test_device_authorization_rejects_bad_author(client, app, author):
     resp = client.post("/oauth/device_authorization", data={
         "client_id": "lumen-cli", "name": "opencode", "author": author,

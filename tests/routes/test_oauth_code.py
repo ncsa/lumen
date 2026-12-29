@@ -141,6 +141,12 @@ def _redeem(client, code, verifier, redirect=REDIRECT, client_id="web-portal"):
     lambda p: p.update({"redirect_uri": "http://[fe80::1%25eth0]:8080/cb"}),    # IPv6 zone ID
     lambda p: p.update({"author": "al\x00ice"}),                               # NUL in author
     lambda p: p.update({"author": "al\nice"}),                                 # newline in author
+    lambda p: p.update({"author": "\n"}),                                      # newline-only author
+    lambda p: p.update({"author": "\nalice"}),                                 # leading newline
+    lambda p: p.update({"author": "alice\t"}),                                 # trailing tab
+    lambda p: p.update({"author": "\x00alice\x00"}),                           # NUL at both ends
+    lambda p: p.update({"redirect_uri": "https://[v1.foo]/cb"}),               # IPvFuture literal
+    lambda p: p.update({"redirect_uri": "https://[portal.example.org]/cb"}),   # bracketed DNS name
     lambda p: p.update({"author": "a" * 129}),                                 # author too long
     lambda p: p.update({"code_challenge_method": "plain"}),
     lambda p: p.pop("code_challenge"),

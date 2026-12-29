@@ -241,14 +241,20 @@ def _has_control_chars(s: str) -> bool:
     return any(ord(c) <= 0x1F or ord(c) == 0x7F for c in s)
 
 
-def _valid_host(host: str) -> bool:
-    """An IP literal, or an ASCII DNS name of [a-z0-9-] labels (IDNs as punycode)."""
+def _valid_host(host: str, bracketed: bool) -> bool:
+    """An IP literal, or an ASCII DNS name of [a-z0-9-] labels (IDNs as punycode).
+
+    A bracketed host must be an IP address: urlsplit() unwraps IPvFuture
+    literals such as ``[v1.foo]``, which would otherwise pass as a DNS name.
+    """
     if "%" not in host:  # no IPv6 zone IDs
         try:
             ipaddress.ip_address(host)
             return True
         except ValueError:
             pass
+    if bracketed:
+        return False
     return all(_DNS_LABEL_RE.fullmatch(label) for label in host.split("."))
 
 
@@ -276,7 +282,7 @@ def _valid_redirect_uri(uri: str) -> bool:
     if parts.fragment or parts.username or parts.password:
         return False
     host = parts.hostname.lower()
-    if not _valid_host(host):
+    if not _valid_host(host, "[" in parts.netloc):
         return False
     if parts.scheme == "https":
         return True
@@ -327,10 +333,13 @@ def start_auth_request_janitor(app):
 def device_authorization():
     client_id = (request.form.get("client_id") or "").strip()
     name = (request.form.get("name") or "").strip()
-    author = (request.form.get("author") or "").strip() or None
+    raw_author = request.form.get("author") or ""
+    author = raw_author.strip() or None
     if not _LABEL_RE.fullmatch(client_id) or not _LABEL_RE.fullmatch(name):
         return _oauth_error("invalid_request", "client_id and name are required, matching [A-Za-z0-9._-]{1,128}")
-    if author and (len(author) > 128 or _has_control_chars(author)):
+    # Control characters are checked before strip() so a leading or trailing
+    # newline is refused rather than silently dropped.
+    if _has_control_chars(raw_author) or (author and len(author) > 128):
         return _oauth_error("invalid_request", AUTHOR_ERROR)
     try:
         ttl = _parse_ttl(request.form.get("ttl"))
@@ -425,7 +434,8 @@ def authorize():
     error = None
     client_id = (request.args.get("client_id") or "").strip()
     name = (request.args.get("name") or "").strip()
-    author = (request.args.get("author") or "").strip() or None
+    raw_author = request.args.get("author") or ""
+    author = raw_author.strip() or None
     redirect_uri = request.args.get("redirect_uri") or ""
     state = request.args.get("state") or ""
     challenge = request.args.get("code_challenge") or ""
@@ -437,7 +447,7 @@ def authorize():
         error = "response_type must be 'code'"
     elif not _LABEL_RE.fullmatch(client_id) or not _LABEL_RE.fullmatch(name):
         error = "client_id and name are required, matching [A-Za-z0-9._-]{1,128}"
-    elif author and (len(author) > 128 or _has_control_chars(author)):
+    elif _has_control_chars(raw_author) or (author and len(author) > 128):
         error = AUTHOR_ERROR
     elif not _valid_redirect_uri(redirect_uri):
         # redirect_uri is untrusted (no client registry yet) and errors arrive
