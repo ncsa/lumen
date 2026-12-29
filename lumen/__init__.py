@@ -476,15 +476,13 @@ def create_app():
         if email:
             email_themes = app.config.get("EMAIL_THEMES", {})
             for pattern, theme_name in email_themes.items():
-                if theme_name in cache:
-                    if pattern.startswith("@") and email.lower().endswith(pattern.lower()):
-                        g.theme = cache[theme_name]
-                        g.theme_name = theme_name
-                        return
-                    elif email.lower() == pattern.lower():
-                        g.theme = cache[theme_name]
-                        g.theme_name = theme_name
-                        return
+                if theme_name in cache and (
+                    (pattern.startswith("@") and email.lower().endswith(pattern.lower()))
+                    or email.lower() == pattern.lower()
+                ):
+                    g.theme = cache[theme_name]
+                    g.theme_name = theme_name
+                    return
         g.theme = app.config["THEME"]
         g.theme_name = app.config["THEME_NAME"]
 
@@ -578,8 +576,6 @@ def create_app():
                 app.config["DEV_USER"],
             )
             sys.exit(1)
-        app.logger.warning("DEV_USER is set (%s). OAuth is bypassed. DO NOT use in production.",
-                           app.config["DEV_USER"])
 
     if app.config.get("OAUTH2_CLIENT_ID"):
         oauth.register(
@@ -758,7 +754,6 @@ def create_app():
         from sqlalchemy import select
 
         from lumen.decorators import is_admin as _is_admin
-        from lumen.extensions import db
         from lumen.models.entity import Entity
         from lumen.models.entity_manager import EntityManager
         is_admin_val = _is_admin(entity)
@@ -819,16 +814,8 @@ def create_app():
     app.jinja_env.filters["markdown_safe"] = _md_safe_filter
     app.jinja_env.filters["compact_number"] = compact_number
 
-    # Sync models from yaml on every serving startup. group_rules is never read from
-    # config.yaml: auto-join rules are database rows managed on each group's
-    # Rules tab.
-    if yaml_data.get("group_rules"):
-        print("WARNING: config.yaml group_rules is not supported — auto-join rules are managed "
-              "in the database (each group's Rules tab); remove the section from config.yaml "
-              "and recreate any rules you still want in the UI.",
-              file=sys.stderr)
+    # Sync models from yaml on every serving startup.
     from lumen.commands import sync_models_from_yaml
-    from lumen.extensions import db
 
     non_serving_cli = _loaded_by_non_serving_cli()
     primed = False

@@ -11,7 +11,7 @@ from sqlalchemy import event, text
 
 from lumen.commands import _retention_job
 from lumen.services import timescale_health
-from lumen.services.timescale_health import REQUEST_LOGS_RETENTION, check, problems
+from lumen.services.timescale_health import REQUEST_LOGS_RETENTION, check, keyed_problems
 from tests.integration.conftest import TEST_CONFIG
 
 pytestmark = pytest.mark.postgres
@@ -44,7 +44,7 @@ def test_fresh_migration_has_no_problems(conn):
     finally:
         event.remove(conn, "before_cursor_execute", record)
 
-    assert problems(health) == []
+    assert list(keyed_problems(health).values()) == []
     assert len(statements) <= 4, statements
     assert health.installed_version == health.available_version
     assert health.request_logs_hypertable is True
@@ -62,7 +62,7 @@ def test_fresh_migration_has_no_problems(conn):
 
 def test_removed_refresh_policy_is_a_missing_job(conn):
     conn.execute(text("SELECT remove_continuous_aggregate_policy('request_counts_hourly')"))
-    found = problems(check(conn))
+    found = list(keyed_problems(check(conn)).values())
     assert len(found) == 1, found
     assert found[0].startswith("Background job refresh:request_counts_hourly ")
     assert found[0].endswith("is missing.")
@@ -72,7 +72,7 @@ def test_materialized_only_aggregate_is_reported(conn):
     conn.execute(text(
         "ALTER MATERIALIZED VIEW request_metrics_1m SET (timescaledb.materialized_only = true)"
     ))
-    found = problems(check(conn))
+    found = list(keyed_problems(check(conn)).values())
     assert len(found) == 1, found
     assert "request_metrics_1m has materialized_only = true" in found[0]
 
@@ -84,7 +84,7 @@ def test_request_logs_retention_is_reported_and_agrees_with_the_tripwire(conn):
     health = check(conn)
     assert health.request_logs_retention is True
     assert _retention_job(conn) is not None
-    assert problems(health) == [REQUEST_LOGS_RETENTION]
+    assert list(keyed_problems(health).values()) == [REQUEST_LOGS_RETENTION]
 
 
 def test_request_metrics_1m_retention_never_sets_the_request_logs_flag(conn):
@@ -165,7 +165,7 @@ def test_job_that_never_succeeded_is_reported_as_failed(conn):
     job = health.job("refresh:request_counts_hourly")
     assert job.last_run_status == "Failed"
     assert job.last_successful_finish is None
-    assert problems(health) == [
+    assert list(keyed_problems(health).values()) == [
         f"Background job refresh:request_counts_hourly (job {job_id}) failed its last run; "
         "1 failures in total."
     ]

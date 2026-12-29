@@ -89,7 +89,7 @@ completely saturated pool with nothing left to hand out reads as idle. See
 Having both the depth counters and the disconnect Event here also makes one
 optimisation possible: the pump is created *before* the submit, so a request
 that has been sitting in the queue already knows its client hung up. It is
-answered 499 without ever entering the application (:func:`queue_shed_total`).
+answered 499 without ever entering the application.
 
 ``_PumpedBody`` and ``_DisconnectAwareWSGIResponder`` are thin derivations of
 a2wsgi 1.10.10's ``Body`` and ``WSGIResponder``; the bounded send queue and its
@@ -168,7 +168,6 @@ _EOF: typing.Tuple[bytes, bool] = (b"", False)
 _counter_lock = threading.Lock()
 _queued = 0
 _running = 0
-_shed_total = 0
 _threads_total = 0
 
 
@@ -190,11 +189,6 @@ def configured_threads_total() -> int:
     last one's value.
     """
     return _threads_total
-
-
-def queue_shed_total() -> int:
-    """Requests answered 499 because the client had gone before they started."""
-    return _shed_total
 
 
 def _observe_shed(path: str) -> None:
@@ -426,9 +420,6 @@ class _DisconnectAwareWSGIResponder(WSGIResponder):
 
     def _shed_disconnected(self, environ: typing.Any, start_response: typing.Any) -> None:
         """Answer a queued request whose client already left, without the app."""
-        global _shed_total
-        with _counter_lock:
-            _shed_total += 1
         _observe_shed(environ.get("PATH_INFO", ""))
         logger.info(
             "Client disconnected while %s waited for a WSGI worker; shedding it "

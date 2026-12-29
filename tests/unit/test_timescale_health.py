@@ -18,7 +18,7 @@ from lumen.services.timescale_health import (
     REQUEST_LOGS_RETENTION,
     check,
     extension_versions,
-    problems,
+    keyed_problems,
 )
 
 _FINISHED = datetime(2026, 10, 30, 5, 0)
@@ -94,7 +94,7 @@ def _healthy_conn(aggregates=None, jobs=None, version=("2.27.2", "2.27.2"), hype
 def test_fresh_migration_has_no_problems():
     conn = _healthy_conn()
     health = check(conn)
-    assert problems(health) == []
+    assert list(keyed_problems(health).values()) == []
     assert len(conn.statements) == 4
     assert [name for name, _ in health.jobs] == list(timescale_health.EXPECTED_JOBS)
     assert health.job("retention:request_metrics_1m").job_id == 1004
@@ -107,23 +107,23 @@ def test_fresh_migration_has_no_problems():
 def test_cagg_jobs_reported_against_the_view_also_match():
     view_of = {mat: view for view, _, mat in _aggregates()}
     jobs = [(i, proc, view_of.get(t, t), s, f, last) for (i, proc, t, s, f, last) in _jobs()]
-    assert problems(check(_healthy_conn(jobs=jobs))) == []
+    assert list(keyed_problems(check(_healthy_conn(jobs=jobs))).values()) == []
 
 
 def test_missing_extension_runs_one_statement_and_reports_only_that():
     conn = _Conn([(None, "2.27.2")])
     health = check(conn)
     assert len(conn.statements) == 1
-    assert problems(health) == [EXTENSION_MISSING]
+    assert list(keyed_problems(health).values()) == [EXTENSION_MISSING]
     assert "TimescaleDB is required" in EXTENSION_MISSING
 
 
 def test_extension_not_available_at_all_is_missing():
-    assert problems(check(_Conn([]))) == [EXTENSION_MISSING]
+    assert list(keyed_problems(check(_Conn([]))).values()) == [EXTENSION_MISSING]
 
 
 def test_extension_update_available():
-    found = problems(check(_healthy_conn(version=("2.26.4", "2.27.2"))))
+    found = list(keyed_problems(check(_healthy_conn(version=("2.26.4", "2.27.2")))).values())
     assert len(found) == 1
     assert "2.26.4" in found[0] and "2.27.2" in found[0]
     assert "ALTER EXTENSION timescaledb UPDATE" in found[0]
@@ -137,12 +137,12 @@ def test_extension_versions_reads_installed_and_available():
 
 
 def test_request_logs_not_a_hypertable():
-    assert problems(check(_healthy_conn(hypertable=False))) == [HYPERTABLE_MISSING]
+    assert list(keyed_problems(check(_healthy_conn(hypertable=False))).values()) == [HYPERTABLE_MISSING]
 
 
 def test_missing_aggregate_also_loses_its_refresh_job():
-    found = problems(check(_healthy_conn(
-        aggregates=_aggregates(request_counts_hourly=None), jobs=_jobs(drop=(1000,)))))
+    found = list(keyed_problems(check(_healthy_conn(
+        aggregates=_aggregates(request_counts_hourly=None), jobs=_jobs(drop=(1000,))))).values())
     assert found == [
         "Continuous aggregate request_counts_hourly is missing.",
         "Background job refresh:request_counts_hourly "
@@ -151,8 +151,8 @@ def test_missing_aggregate_also_loses_its_refresh_job():
 
 
 def test_materialized_only_aggregate():
-    found = problems(check(_healthy_conn(aggregates=_aggregates(
-        request_metrics_1m=("request_metrics_1m", True, "_materialized_hypertable_7")))))
+    found = list(keyed_problems(check(_healthy_conn(aggregates=_aggregates(
+        request_metrics_1m=("request_metrics_1m", True, "_materialized_hypertable_7"))))).values())
     assert len(found) == 1
     assert "request_metrics_1m has materialized_only = true" in found[0]
 
@@ -164,7 +164,7 @@ def test_materialized_only_aggregate():
     (1004, "retention:request_metrics_1m"),
 ])
 def test_missing_job(job_id, name):
-    found = problems(check(_healthy_conn(jobs=_jobs(drop=(job_id,)))))
+    found = list(keyed_problems(check(_healthy_conn(jobs=_jobs(drop=(job_id,))))).values())
     assert len(found) == 1
     assert found[0].startswith(f"Background job {name} ")
     assert found[0].endswith("is missing.")
@@ -173,14 +173,14 @@ def test_missing_job(job_id, name):
 def test_failed_expected_job():
     jobs = [r if r[0] != 1001 else (1001, "policy_compression", "request_logs", "Failed", 3, _FINISHED)
             for r in _jobs()]
-    assert problems(check(_healthy_conn(jobs=jobs))) == [
+    assert list(keyed_problems(check(_healthy_conn(jobs=jobs))).values()) == [
         "Background job compression:request_logs (job 1001) failed its last run; 3 failures in total."
     ]
 
 
 def test_unexpected_catalog_shape_reports_missing_jobs_without_crashing():
     jobs = [(i, proc, None, None, None, None) for (i, proc, *_rest) in _jobs()]
-    found = problems(check(_healthy_conn(jobs=jobs)))
+    found = list(keyed_problems(check(_healthy_conn(jobs=jobs))).values())
     assert len(found) == len(timescale_health.EXPECTED_JOBS)
     assert all(p.endswith("is missing.") for p in found)
 
@@ -189,8 +189,10 @@ def test_request_logs_retention_is_its_own_flag():
     jobs = _jobs((1006, "policy_retention", "request_logs", "Success", 0, _FINISHED))
     health = check(_healthy_conn(jobs=jobs))
     assert health.request_logs_retention is True
-    assert problems(health) == [REQUEST_LOGS_RETENTION]
-    assert problems(health, include_request_logs_retention=False) == []
+    assert list(keyed_problems(health).values()) == [REQUEST_LOGS_RETENTION]
+    found = keyed_problems(health)
+    found.pop("retention:request_logs")
+    assert list(found.values()) == []
 
 
 # --- startup log -------------------------------------------------------------------

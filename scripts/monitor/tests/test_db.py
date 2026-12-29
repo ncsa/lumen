@@ -41,7 +41,8 @@ def test_rows_round_trip(sqlite_url):
         assert (row.polls, row.polls_ok, row.healthy_sum, row.estimated, row.final) == (0, 0, 0, False, False)
         assert row.last_updated is not None and row.last_updated.tzinfo is None
         assert session.execute(select(Probe)).scalar_one().polled_at == now
-        assert session.execute(select(Sample)).scalar_one().tokens_last_minute is None
+        sample = session.execute(select(Sample)).scalar_one()
+        assert (sample.input_tokens_last_minute, sample.output_tokens_last_minute) == (None, None)
     engine.dispose()
 
 
