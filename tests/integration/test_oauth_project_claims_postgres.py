@@ -14,7 +14,7 @@ import pytest
 from sqlalchemy import create_engine, func, select, text
 
 from tests.conftest import entity_uuid
-from tests.routes.oauth_project_helpers import consent_form
+from tests.routes.oauth_project_helpers import consent_form, project_with_member
 
 from .conftest import pg_app
 
@@ -134,3 +134,37 @@ def test_overlapping_claims_by_user_role_member_mint_one_key(claims_app, pg_migr
         assert db.session.scalar(
             select(func.count(APIKey.id)).where(APIKey.entity_id == project_id, APIKey.revoked_at.is_(None))
         ) == 1
+
+
+def test_project_key_refused_when_approver_deactivated_before_claim(claims_app):
+    """Approve a project key, deactivate the approver, then claim: no key under the project."""
+    from lumen.extensions import db
+    from lumen.models.api_key import APIKey
+    from lumen.models.auth_request import AuthRequest
+    from lumen.models.entity import Entity
+
+    with claims_app.app_context():
+        user = Entity(entity_type="user", email=f"{uuid.uuid4().hex[:10]}@example.invalid",
+                      name="Approver", initials="AP", active=True)
+        db.session.add(user)
+        db.session.commit()
+        approver_id = user.id
+    project_name = f"deact-{uuid.uuid4().hex[:10]}"
+    project_id, _ = project_with_member(claims_app, project_name, approver_id)
+    approver = claims_app.test_client()
+    with approver.session_transaction() as sess:
+        sess["entity_uuid"] = entity_uuid(claims_app, approver_id)
+    body = _approved_request(claims_app, approver, project_name, "deact")
+    with claims_app.app_context():
+        db.session.get(Entity, approver_id).active = False
+        db.session.commit()
+
+    resp = claims_app.test_client().post("/oauth/token", data={
+        "grant_type": DEVICE_GRANT, "device_code": body["device_code"], "client_id": "lumen-cli",
+    })
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    assert resp.get_json() == {"error": "access_denied", "error_description": "the approving account is deactivated"}
+    with claims_app.app_context():
+        req = db.session.execute(select(AuthRequest).where(AuthRequest.user_code == body["user_code"])).scalar_one()
+        assert (req.status, req.denial_reason) == ("denied", "the approving account is deactivated")
+        assert db.session.scalar(select(func.count(APIKey.id)).where(APIKey.entity_id == project_id)) == 0

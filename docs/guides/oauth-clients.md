@@ -39,7 +39,7 @@ Best for anything without a browser callback. Follows the shape of RFC 8628 with
    | `authorization_pending` | Keep polling |
    | `slow_down` | Poll interval must grow by 5 s |
    | `expired_token` | Request older than 10 min — start over |
-   | `access_denied` | User clicked **Deny**, or a [project key](#project-keys) was refused — fail cleanly and show `error_description` |
+   | `access_denied` | User clicked **Deny**, a [project key](#project-keys) was refused, or the approving account was deactivated — fail cleanly and show `error_description` |
    | `invalid_grant` | Unknown `device_code` / `client_id` mismatch, or a retry after claim |
 
    On approval you get `200 {"access_token": "sk_…", "token_type": "Bearer", "approved_by": "alice@example.edu", "expires_at": "2026-11-16T12:00:00Z"}` — store the key immediately; it is never returned again. `approved_by` tells you whose account approved, which is worth printing. Responses carry `Cache-Control: no-store`, and `/oauth/token` answers `OPTIONS` preflights with `Access-Control-Allow-Origin: *` so browser-based tools can poll it too. The `/v1` API allows cross-origin requests as well, so a browser app can use the key it gets here directly (see [CORS](api-reference.md#cors-browser-apps)).
@@ -141,8 +141,13 @@ The project is looked up only once the user has signed in, so the device-flow re
 - **Ownership:** the key belongs to the project and records the approver as its creator. The replace checkbox only ever matches a key the approver created in that project, never a teammate's key with the same name.
 - **Models:** the consent page shows **Key for project …** and lists the project's models as **approved** (no acknowledgment needed, or acknowledged for the project) or **not approved: a project manager must acknowledge it**. The key can use only approved models. Owners and managers can acknowledge a model from the consent page; approving the request does not wait for it.
 
-When the rule refuses a request, the browser shows an error page with HTTP **403**, and no key is minted. The rule is checked when the consent page opens, again on approval, and once more when your app collects the key, so a member removed in between is refused too. In the device flow, the next poll of `/oauth/token` returns `400 {"error": "access_denied", "error_description": "…"}` with the reason, for example:
+When the rule refuses a request, the browser shows an error page with HTTP **403**, and no key is minted. The rule is checked when the consent page opens, again on approval, and once more when your app collects the key, so a member removed in between is refused too.
 
+A deactivated account that opens `/device` or the consent page is sent to the login page and cannot approve or deny. If the approving account is deactivated after approving, no key is minted, personal or project.
+
+When Lumen refuses a request for one of these reasons, no key is minted, and in the device flow the next poll of `/oauth/token` returns `400 {"error": "access_denied", "error_description": "…"}` with the reason:
+
+- `the approving account is deactivated`
 - `the approving account is not a member of project '<project>', or the project does not exist or is inactive` (with `; use the project UUID` when the name matched more than one project)
 - `members with the user role can hold one key in project '<project>'; request it with the name of your existing key to replace it`
 
