@@ -1,11 +1,19 @@
-<header style="background-color:#f5f5f5;border-bottom:1px solid #ddd">
-  <div class="uic-container d-flex align-items-flex-end" style="height:80px">
-    <a href="https://uic.edu" target="_blank" rel="noopener noreferrer" aria-label="University of Illinois Chicago" style="flex-shrink:0">
+<header class="uic-header" style="background-color:#f5f5f5;border-bottom:1px solid #ddd">
+  <div class="uic-container uic-header-row d-flex align-items-flex-end justify-content-between" style="min-height:80px">
+    <a href="https://uic.edu" target="_blank" rel="noopener noreferrer" aria-label="University of Illinois Chicago" class="uic-logo-link">
       <img src="{{ url_for('theme_static', filename='img/uic-logo.svg') }}"
-           alt="University of Illinois Chicago" style="height:52px;display:block">
+           alt="University of Illinois Chicago" class="uic-logo">
     </a>
 
-    <div style="margin-left:3rem;flex:1;display:flex;align-items:flex-end;justify-content:space-between;flex-wrap:wrap">
+    <button type="button" class="uic-menu-toggle d-xl-none" data-bs-toggle="collapse" data-bs-target="#uicNav"
+            aria-controls="uicNav" aria-expanded="false" aria-label="Menu">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="20" height="20" fill="currentColor" aria-hidden="true" focusable="false">
+        <path d="M1 3h14v2H1zm0 4h14v2H1zm0 4h14v2H1z"/>
+      </svg>
+      <span class="uic-menu-label">Menu</span>
+    </button>
+
+    <div class="collapse uic-nav-collapse" id="uicNav">
       <nav aria-label="Main navigation" class="d-flex flex-wrap">
         {% if is_logged_in and not hide_nav %}
         <a href="{{ url_for('chat.chat_page') }}" class="uic-nav-link">Chat</a>

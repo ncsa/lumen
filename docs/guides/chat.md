@@ -64,4 +64,4 @@ Assistant responses are rendered with full formatting support:
 
 ## Sidebar Toggle
 
-On desktop, click the ←/→ arrow button in the header to collapse or expand the conversation sidebar. On mobile, the sidebar opens as an overlay via the hamburger menu.
+On desktop, click the ←/→ arrow button in the header to collapse or expand the conversation sidebar. On mobile, the ☰ button in the chat header opens the conversation list as an overlay. The menu button at the top of the page (in themes that collapse their navigation on small screens) opens the site links such as Profile, Help and Log Out.
