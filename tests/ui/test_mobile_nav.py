@@ -1,4 +1,4 @@
-"""Collapsible header menu of the UIC theme on phones and narrow windows (#916).
+"""Collapsible header menu of the UIC and UIS themes on phones and narrow windows (#916).
 
 Below 1200px the header links go behind a menu button; from 1200px up they show
 inline as before. Pages are served hermetically: same-origin requests go to the
@@ -12,7 +12,7 @@ from tests.routes.test_theme_favicon import _theme
 from tests.ui.test_key_tables import BOOTSTRAP_JS, BOOTSTRAP_JS_URL, ORIGIN
 from tests.ui.test_models_filter_browser import BOOTSTRAP_CSS, BOOTSTRAP_CSS_URL
 
-THEMES = ["uic"]
+THEMES = ["uic", "uis"]
 
 PHONE = {"width": 375, "height": 667}
 SMALL_PHONE = {"width": 320, "height": 568}

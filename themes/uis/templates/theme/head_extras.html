@@ -65,6 +65,91 @@
     color: #003366;
   }
 
+  /* Header: below xl (1200px) the links collapse behind the menu button. */
+  .uis-header { position: relative; }
+  .uis-logo-link { flex-shrink: 1; min-width: 0; }
+  .uis-logo { display: block; height: 48px; width: auto; max-width: 100%; object-fit: contain; }
+
+  .uis-menu-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    flex-shrink: 0;
+    min-width: 2.25rem;
+    height: 2.25rem;
+    margin-left: 0.5rem;
+    padding: 0 0.5rem;
+    border: 2px solid #003366;
+    border-radius: 4px;
+    background-color: #003366;
+    color: #fff;
+    font-weight: 600;
+    font-size: 1.25rem;
+    line-height: 1;
+  }
+  .uis-menu-toggle:hover { background-color: #fff; color: #003366; }
+  .uis-menu-toggle:focus-visible { outline: 3px solid #c8b18b; outline-offset: 2px; }
+  /* Phones: icon only; the label stays for screen readers. */
+  @media (max-width: 599.98px) {
+    .uis-menu-toggle { width: 2.25rem; padding: 0; }
+    .uis-menu-label {
+      position: absolute !important;
+      width: 1px !important;
+      height: 1px !important;
+      padding: 0 !important;
+      margin: -1px !important;
+      overflow: hidden !important;
+      clip: rect(0, 0, 0, 0) !important;
+      white-space: nowrap !important;
+      border: 0 !important;
+    }
+  }
+
+  @media (min-width: 1200px) {
+    .uis-nav-collapse {
+      display: flex !important;
+      flex: 1;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      margin-left: 2.5rem;
+    }
+  }
+
+  @media (max-width: 1199.98px) {
+    /* The open panel covers the page instead of pushing it down. */
+    .uis-nav-collapse {
+      position: absolute;
+      top: 100%;
+      left: 0;
+      right: 0;
+      z-index: 1020;
+      background-color: #fff;
+      border-bottom: 1px solid #ddd;
+      box-shadow: 0 0.5rem 1rem rgba(0, 0, 0, 0.15);
+    }
+    .uis-nav-collapse.show {
+      max-height: calc(100vh - 80px);
+      max-height: calc(100dvh - 80px);
+      overflow-y: auto;
+    }
+    .uis-nav-collapse nav { flex-direction: column; flex-wrap: nowrap !important; }
+    .uis-nav-collapse .uis-nav-link,
+    .uis-nav-collapse .uis-nav-link-brand {
+      display: flex;
+      align-items: center;
+      min-height: 44px;
+      padding: 0.5rem 1.5rem;
+      border-bottom: 0;
+      border-left: 4px solid transparent;
+    }
+    .uis-nav-collapse .uis-nav-link:hover, .uis-nav-collapse .uis-nav-link:focus,
+    .uis-nav-collapse .uis-nav-link-brand:hover, .uis-nav-collapse .uis-nav-link-brand:focus {
+      border-left-color: #c8b18b;
+    }
+  }
+
   /* Footer */
   .uis-footer { background-color: #003366; color: #fff; }
 
