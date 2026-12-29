@@ -256,3 +256,21 @@ def test_substitute_actual_host_uses_bare_host(app):
 
     with app.test_request_context(headers={"Host": "lumen.uni.edu"}):
         assert _substitute_actual_host("https://lumen.example.com") == "http://lumen.uni.edu"
+
+
+@pytest.mark.parametrize("url", ["/help/", "/help/connect"])
+def test_help_pages_are_not_stored_by_caches(client, url):
+    """Help pages can contain the request host, so caches must never replay them (#894)."""
+    resp = client.get(url)
+
+    assert resp.status_code == HTTPStatus.OK
+    assert resp.headers["Cache-Control"] == "no-store"
+    assert "Host" in resp.vary
+
+
+def test_help_img_keeps_default_cache_headers(client):
+    """Images never contain the host, so they keep send_from_directory's caching."""
+    with client.get("/help/img/chat.png") as resp:
+        assert resp.status_code == HTTPStatus.OK
+        assert "no-store" not in resp.headers.get("Cache-Control", "")
+        assert "Host" not in resp.vary
