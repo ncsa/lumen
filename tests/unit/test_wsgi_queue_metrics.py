@@ -30,8 +30,6 @@ from datetime import timedelta
 import pytest
 from prometheus_client import REGISTRY
 
-# Imported so the bridge's sys.modules lookup finds it and counts sheds.
-import lumen.blueprints.metrics.middleware  # noqa: F401
 from lumen.services.wsgi_disconnect import (
     SEND_BLOCKED_ENVIRON_KEY,
     SEND_TIMEOUT_ENV,
