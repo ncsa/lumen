@@ -522,7 +522,7 @@ def sync_model(model_def: dict) -> dict:
         # models.dev, excluding $0 listings. Only for models that opt in with
         # auto_price: true — otherwise the operator's hand-set price is kept,
         # but the averages are still returned so the editor can offer them.
-        avg_in, avg_out, _, _ = _average_price(dev_match, price_index)
+        avg_in, avg_out, avg_cache_read, avg_cache_write = _average_price(dev_match, price_index)
         if avg_in is not None or avg_out is not None:
             modelsdev_price = {"input": avg_in, "output": avg_out}
         if model_def.get("auto_price") is True:
@@ -535,7 +535,6 @@ def sync_model(model_def: dict) -> dict:
         # can keep hand-set plain prices while still letting models.dev manage
         # the cache rates, or the other way around.
         if model_def.get("auto_cache_price") is True:
-            _, _, avg_cache_read, avg_cache_write = _average_price(dev_match, price_index)
             if avg_cache_read is not None and model_def.get("cached_input_cost_per_million") != avg_cache_read:
                 updates["cached_input_cost_per_million"] = avg_cache_read
             if avg_cache_write is not None and model_def.get("cache_write_cost_per_million") != avg_cache_write:

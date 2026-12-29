@@ -126,8 +126,3 @@ class Sample(Base):
     requests_last_minute: Mapped[Optional[int]] = mapped_column(Integer, comment="Requests in the minute before the probe")
     input_tokens_last_minute: Mapped[Optional[int]] = mapped_column(Integer, comment="Input tokens in the minute before the probe, when Lumen reports them")
     output_tokens_last_minute: Mapped[Optional[int]] = mapped_column(Integer, comment="Output tokens in the minute before the probe, when Lumen reports them")
-
-    @property
-    def tokens_last_minute(self) -> int | None:
-        """Input + output tokens in the minute before the probe; None until both are reported."""
-        return token_sum(self.input_tokens_last_minute, self.output_tokens_last_minute)

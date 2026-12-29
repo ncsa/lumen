@@ -28,7 +28,10 @@ import time
 from datetime import timedelta
 
 import pytest
+from prometheus_client import REGISTRY
 
+# Imported so the bridge's sys.modules lookup finds it and counts sheds.
+import lumen.blueprints.metrics.middleware  # noqa: F401
 from lumen.services.wsgi_disconnect import (
     SEND_BLOCKED_ENVIRON_KEY,
     SEND_TIMEOUT_ENV,
@@ -38,7 +41,6 @@ from lumen.services.wsgi_disconnect import (
     configured_threads_total,
     current_queue_depth,
     current_threads_busy,
-    queue_shed_total,
 )
 
 EMPTY_BODY = [{"type": "http.request", "body": b"", "more_body": False}]
@@ -319,6 +321,13 @@ def test_send_blocked_stays_small_for_a_healthy_client():
     assert 0.0 <= blocked < 1.0, f"a healthy stream should barely block: {blocked}"
 
 
+def _chat_sheds():
+    """``lumen_rejections_total{reason="queue_shed", source="chat"}``, or 0.0 before any."""
+    return REGISTRY.get_sample_value(
+        "lumen_rejections_total", {"reason": "queue_shed", "source": "chat", "model": ""},
+    ) or 0.0
+
+
 @pytest.mark.timeout(60)
 def test_request_disconnected_while_queued_is_shed_before_the_view():
     """The pump runs before the submit, so a queued request's flag is accurate.
@@ -337,7 +346,7 @@ def test_request_disconnected_while_queued_is_shed_before_the_view():
         start_response("200 OK", [("Content-Type", "text/plain")])
         return [b"ok"]
 
-    before = queue_shed_total()
+    before = _chat_sheds()
     gone = _Client("/gone", messages=DISCONNECT_WHILE_QUEUED)
     _drive(
         app,
@@ -347,7 +356,7 @@ def test_request_disconnected_while_queued_is_shed_before_the_view():
     )
 
     assert entered == ["/first"], "the shed request must never reach the view"
-    assert queue_shed_total() == before + 1
+    assert _chat_sheds() == before + 1
     assert gone.sent[0]["type"] == "http.response.start"
     assert gone.sent[0]["status"] == 499
 
@@ -404,7 +413,6 @@ def test_a_broken_counter_still_sheds_the_request(monkeypatch):
         start_response("200 OK", [("Content-Type", "text/plain")])
         return [b"ok"]
 
-    before = queue_shed_total()
     gone = _Client("/gone", messages=DISCONNECT_WHILE_QUEUED)
     _drive(
         app,
@@ -414,5 +422,4 @@ def test_a_broken_counter_still_sheds_the_request(monkeypatch):
     )
 
     assert gone.error is None
-    assert queue_shed_total() == before + 1
     assert gone.sent[0]["status"] == 499

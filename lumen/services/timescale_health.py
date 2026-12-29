@@ -4,7 +4,7 @@ Nothing else notices at runtime when the extension, the ``request_logs``
 hypertable, a continuous aggregate or one of its background jobs is missing or
 broken: a failing refresh job is silent, and an outage longer than an
 aggregate's ``start_offset`` leaves a gap its policy never refills. :func:`check`
-reads the catalog in at most four statements and :func:`problems` turns the
+reads the catalog in at most four statements and :func:`keyed_problems` turns the
 result into one message per problem.
 
 A retention policy on ``request_logs`` is never an expected job. It is reported
@@ -161,20 +161,8 @@ def check(conn) -> TimescaleHealth:
     )
 
 
-def problems(health: TimescaleHealth, *, include_request_logs_retention: bool = True) -> list[str]:
-    """One message per problem, in a stable order; empty when everything is healthy.
-
-    ``include_request_logs_retention=False`` leaves out the ``request_logs``
-    retention problem, for callers that report it through the tripwire instead.
-    """
-    found = keyed_problems(health)
-    if not include_request_logs_retention:
-        found.pop("retention:request_logs", None)
-    return list(found.values())
-
-
 def keyed_problems(health: TimescaleHealth) -> dict[str, str]:
-    """:func:`problems`, keyed by the object at fault.
+    """One message per problem, keyed by the object at fault; empty when healthy.
 
     The key stays the same while a message changes (a failed job's message
     carries its failure count), so a caller comparing two checks can tell a new

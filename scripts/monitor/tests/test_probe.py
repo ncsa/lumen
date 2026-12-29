@@ -172,8 +172,8 @@ def test_samples_per_canonical_model(env, lumen):
     qwen = samples["qwen"]
     assert (qwen.sampled_at, qwen.status, qwen.configured, qwen.healthy) == (NOON, "ok", 1, 1)
     assert qwen.requests_last_minute == 3
-    assert (qwen.input_tokens_last_minute, qwen.output_tokens_last_minute, qwen.tokens_last_minute) == (1000, 200, 1200)
-    assert samples["big"].tokens_last_minute is None  # Lumen without token counts
+    assert (qwen.input_tokens_last_minute, qwen.output_tokens_last_minute) == (1000, 200)
+    # Lumen without token counts
     assert (samples["big"].input_tokens_last_minute, samples["big"].output_tokens_last_minute) == (None, None)
     assert (samples["big"].status, samples["big"].configured, samples["big"].healthy) == ("degraded", 2, 1)
 
