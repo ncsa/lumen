@@ -54,15 +54,43 @@ _IMG_DIR = DOCS_DIR / "img"
 _PLACEHOLDER_HOST = "https://lumen.example.com"
 
 
+# A bare origin: http(s), a DNS name, IPv4 or bracketed IPv6 host, an optional
+# port, and nothing else. Anything that matches is a valid plain or quoted YAML
+# scalar, so it cannot change the document's structure.
+_ORIGIN_RE = re.compile(
+    r"https?://(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
+    r"|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?"
+)
+
+
+def _request_origin() -> str | None:
+    """This request's origin, as seen through ProxyFix, or None if it is not a bare origin.
+
+    ``request.host_url`` comes from the ``Host`` or ``X-Forwarded-Host`` header,
+    which the caller controls; a value with a path, userinfo, spaces or YAML
+    syntax in it is rejected rather than written into the spec.
+    """
+    origin = request.host_url.rstrip("/")
+    if len(origin) > 270 or not _ORIGIN_RE.fullmatch(origin):
+        return None
+    return origin
+
+
 def _substitute_actual_host(content):
     """Replace the docs' example host with this instance's own host when serving.
 
-    Outside a request (e.g. the raw docs on GitHub or in tests) the content is
-    returned unchanged.
+    The host comes from the request (``Host``, ``X-Forwarded-Host`` and
+    ``X-Forwarded-Proto`` through ProxyFix), so it is substituted only when it
+    is a bare ``http(s)://host[:port]`` origin (see ``_request_origin``).
+    Otherwise, and outside a request (e.g. the raw docs on GitHub or in tests),
+    the content is returned unchanged, with the example host left in.
     """
     if not has_request_context():
         return content
-    return content.replace(_PLACEHOLDER_HOST, request.host_url.rstrip("/"))
+    origin = _request_origin()
+    if origin is None:
+        return content
+    return content.replace(_PLACEHOLDER_HOST, origin)
 
 
 def _slug_url(slug):
