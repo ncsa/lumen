@@ -3,3 +3,21 @@ Copyright 2026 The Board of Trustees of the University of Illinois
 
 This product includes software developed at the
 National Center for Supercomputing Applications (NCSA).
+
+The browser tests use a copy of axe-core 4.14.1
+(tests/fixtures/vendor/axe-core-4.14.1.min.js), Copyright (c) 2015 - 2026
+Deque Systems, Inc., licensed under the Mozilla Public License 2.0
+(https://mozilla.org/MPL/2.0/). Its source is available at
+https://github.com/dequelabs/axe-core.
+
+For the illinois theme the browser tests also use a snapshot of the Illinois
+Web Toolkit, taken 2026-12-28 from its unversioned CDN path:
+https://cdn.toolkit.illinois.edu/3/toolkit.css
+(tests/fixtures/vendor/illinois-toolkit-3.css),
+https://cdn.toolkit.illinois.edu/3/toolkit.js
+(tests/fixtures/vendor/illinois-toolkit-3.js) and the brand stylesheet it
+imports, https://cdn.brand.illinois.edu/illinois.css
+(tests/fixtures/vendor/illinois-brand.css). The toolkit is published by the
+University of Illinois (https://github.com/web-illinois). toolkit.js bundles
+Lit, Copyright Google LLC, licensed under the BSD 3-Clause License, whose
+notices are kept in that file. Replace the snapshot when the toolkit changes.

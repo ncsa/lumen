@@ -12,6 +12,12 @@
     --lumen-primary-ring-soft: var(--lumen-primary);
 }
 
+/* Inline code: Bootstrap's #d63384 is 4.3:1 on the light grey code and table
+   backgrounds (#f8f9fa); this pink is 5.1:1 there (WCAG AA). */
+:root {
+    --bs-code-color: #c32a74;
+}
+
 @supports (color: color-mix(in srgb, white, black)) {
     :root {
         --lumen-primary-hover: color-mix(in srgb, var(--lumen-primary) 75%, #000);
