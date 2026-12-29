@@ -26,7 +26,8 @@
    measuring offsets in JS. On screens too short for the content's own minimum
    (landscape phones) the content spills and the page scrolls. The footer sits
    just below the fold from md up and is hidden on phones; Help and Log Out
-   stay reachable from the header nav. */
+   stay reachable from the header nav, behind the theme's menu button on
+   small screens. */
 body.fill-viewport > :has(> #main-content) {
     position: relative;
     height: 100vh;

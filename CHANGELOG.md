@@ -18,6 +18,7 @@ All notable changes to Lumen will be documented in this file.
 - The Lumen image's entrypoint is a Python module (`python -m lumen.entrypoint`) instead of a shell script. The Lumen and monitor images run as UID/GID 65532. Published images are built on Docker Hardened Images and have no shell; local builds use `python:3.14-slim`. The entrypoint's `bash` mode is gone: use `docker debug` or `kubectl debug`. The monitor image runs the new `monitor start` (migrate, then serve). (#816)
 
 ### Fixed
+- UIC theme: on phones and narrow windows the menu collapses behind a menu button, like the Illinois theme, so Profile, Help, Log Out and the other links are reachable again. (#916)
 - Admin coin-pool edits reject `NaN` and `Infinity` with a 400 validation error instead of raising a 500.
 
 ## [2.5.1] - 2026-12-13
