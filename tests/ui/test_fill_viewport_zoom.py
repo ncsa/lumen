@@ -3,7 +3,10 @@
 Windows at 150% scaling leaves about 1280x600 CSS px for the page; a phone
 with its keyboard open leaves even less. The full-height pages (chat, Help,
 the config editor) must still show the chat input bar and Send button, with
-the announcement banner shown or dismissed.
+the announcement banner shown or dismissed. Desktop windows shorter than 30rem
+(853x400 is 150% zoom on top of 150% scaling, 640x300 is 200%) cannot fit the
+header, banner and page on one screen: the page scrolls, and the page's panel
+is one screen tall.
 
 Pages are served by the Flask test client through page.route, like
 test_chat_copy.py. Bootstrap's CSS is served from the pinned copy, because the
@@ -25,6 +28,11 @@ IN_VIEW = """sel => {
   return r.width > 0 && r.height > 0 && r.top >= 0 && r.left >= 0
     && r.bottom <= innerHeight && r.right <= innerWidth;
 }"""
+DOCUMENT_SCROLLS = "document.documentElement.scrollHeight > document.documentElement.clientHeight"
+# Bootstrap turns on smooth scrolling; jump instead, so positions are final.
+SCROLL_INTO_VIEW = "sel => document.querySelector(sel).scrollIntoView({behavior: 'instant'})"
+SCROLL_TO_BOTTOM = "() => scrollTo({top: document.documentElement.scrollHeight, behavior: 'instant'})"
+PANEL_HEIGHT = "sel => document.querySelector(sel).getBoundingClientRect().height"
 NO_HORIZONTAL_OVERFLOW = "document.documentElement.scrollWidth <= document.documentElement.clientWidth"
 # The Illinois header (ilw-header from the toolkit CDN, which these tests do not
 # load) is 131-135px tall on phones against the default navbar's 56px; the banner
@@ -144,4 +152,45 @@ def test_banner_is_compact_on_full_height_pages(request, announcement, open_page
     size = page.evaluate("parseFloat(getComputedStyle(document.querySelector('.announcement-banner')).fontSize)")
     full_height = path != "/profile"
     assert size == (16 if full_height or width < 768 else 24)
+    assert page.evaluate(NO_HORIZONTAL_OVERFLOW)
+
+
+@pytest.mark.parametrize("width, height", [(853, 400), (640, 300)])
+def test_short_desktop_window_scrolls_to_the_chat_input(auth_client, announcement, open_page, width, height):
+    page = open_page(auth_client, "/chat", width, height)
+    assert page.evaluate(DOCUMENT_SCROLLS)
+    page.evaluate(SCROLL_INTO_VIEW, "#send-btn")
+    assert page.evaluate("scrollY") > 0
+    assert page.evaluate(IN_VIEW, "#chat-input")
+    assert page.evaluate(IN_VIEW, "#send-btn")
+    assert page.evaluate(PANEL_HEIGHT, ".chat-page-layout") == pytest.approx(height, abs=1)
+    assert page.evaluate(NO_HORIZONTAL_OVERFLOW)
+
+
+def test_short_desktop_window_scrolls_help(auth_client, announcement, open_page):
+    page = open_page(auth_client, "/help/", 640, 300)
+    assert page.evaluate(DOCUMENT_SCROLLS)
+    page.evaluate(SCROLL_TO_BOTTOM)
+    assert page.evaluate("scrollY") > 0
+    assert page.evaluate(PANEL_HEIGHT, ".help-page") == pytest.approx(300, abs=1)
+    # The content keeps its own scroller: bring its last heading to the top of it.
+    page.evaluate("""() => {
+      const content = document.querySelector(".help-content");
+      const headings = content.querySelectorAll("h1, h2, h3, h4, h5, h6");
+      const last = headings[headings.length - 1];
+      content.scrollTop += last.getBoundingClientRect().top - content.getBoundingClientRect().top;
+      last.id = "last-help-heading";
+    }""")
+    assert page.evaluate("document.querySelector('.help-content').scrollTop") > 0
+    assert page.evaluate(IN_VIEW, "#last-help-heading")
+    assert page.evaluate(NO_HORIZONTAL_OVERFLOW)
+
+
+@pytest.mark.parametrize("width, height", [(853, 400), (640, 300)])
+def test_short_desktop_window_reaches_config_save(admin_client, announcement, open_page, width, height):
+    page = open_page(admin_client, "/admin/config", width, height)
+    assert page.evaluate(DOCUMENT_SCROLLS)
+    page.evaluate(SCROLL_INTO_VIEW, "#btn-save")
+    assert page.evaluate(IN_VIEW, "#btn-save")
+    assert page.evaluate(PANEL_HEIGHT, ".cfg-layout") == pytest.approx(height, abs=1)
     assert page.evaluate(NO_HORIZONTAL_OVERFLOW)

@@ -11,6 +11,10 @@
 @media (min-width: 768px) {
   .help-content { padding:24px 32px; }
 }
+/* Short desktop windows: the page scrolls and the panel is one screen tall (see app.css). */
+@media (max-height: 30rem) and (pointer: fine) {
+  .help-page { flex:none; height:100vh; height:100dvh; }
+}
 .help-sidebar .nav-link.active {
   color: var(--bs-link-color) !important;
   background: rgba(0,0,0,0.05) !important;

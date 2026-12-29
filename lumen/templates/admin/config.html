@@ -72,6 +72,10 @@
     .cfg-body { padding:1rem; }
     .ep-table td input { min-width:9rem; }
   }
+  /* Short desktop windows: the page scrolls and the panel is one screen tall (see app.css). */
+  @media (max-height: 30rem) and (pointer: fine) {
+    .cfg-layout { flex:none; height:100vh; height:100dvh; }
+  }
 </style>
 
 <div class="cfg-layout">
