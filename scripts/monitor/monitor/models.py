@@ -30,6 +30,8 @@ class DailyStat(Base):
     __tablename__ = "daily_stats"
     __table_args__ = (
         UniqueConstraint("day", "model", "source", name="uq_daily_stats_day_model_source"),
+        # Serves the per-model reads that do not lead on `day` (latest row, watermarks, detail).
+        Index("ix_daily_stats_model_source_day", "model", "source", "day"),
         CheckConstraint("source IN (" + ", ".join(f"'{s}'" for s in SOURCES) + ")", name="ck_daily_stats_source"),
         {"comment": "One row per local day, Lumen model and price source; kept forever"},
     )
@@ -114,6 +116,8 @@ class Sample(Base):
     __tablename__ = "samples"
     __table_args__ = (
         Index("ix_samples_model_sampled_at", "model", "sampled_at"),
+        # Serves the retention prune and the latest-probe lookup, which do not filter on `model`.
+        Index("ix_samples_sampled_at", "sampled_at"),
         {"comment": "One row per canonical model per successful probe; pruned after the retention period"},
     )
 
