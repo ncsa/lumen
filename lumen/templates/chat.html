@@ -573,6 +573,20 @@
   copyChatBtn.id = "copy-chat-btn";
   copyChatBtn.classList.add("copy-chat-btn");
   document.getElementById("chat-messages-wrap").appendChild(copyChatBtn);
+  // On a short touch screen (a landscape phone, or one with its keyboard open)
+  // the message area can shrink below the floating button, which would then
+  // cover Send; the button moves into the chat header there. Same query as the
+  // .chat-messages-wrap rule in app.css.
+  const shortTouchScreen = window.matchMedia("(pointer: coarse) and (max-height: 30rem)");
+  function placeCopyChatBtn() {
+    if (shortTouchScreen.matches) {
+      document.querySelector(".chat-header").insertBefore(copyChatBtn, document.getElementById("ack-warning"));
+    } else {
+      document.getElementById("chat-messages-wrap").appendChild(copyChatBtn);
+    }
+  }
+  placeCopyChatBtn();
+  shortTouchScreen.addEventListener("change", placeCopyChatBtn);
 
   function updateCopyChatBtn() {
     copyChatBtn.disabled = chatHistory.length === 0;

@@ -62,7 +62,6 @@ body.fill-viewport > :has(> #main-content) > footer {
 .chat-page-layout {
     display: flex;
     flex: 1;
-    min-height: 320px;
     overflow: auto;
     margin: 0 -1.5rem;
 }
@@ -312,10 +311,26 @@ body.fill-viewport > :has(> #main-content) > footer {
 
 /* Copy-all floats over the top-right corner of the message area. It sits
    outside the scrolling #chat-messages so it stays put, clear of the scrollbar;
-   the extra right padding keeps message text out from under it. */
+   the extra right padding keeps message text out from under it. On a short
+   screen only the message list shrinks, down to about two lines; the chat
+   header and the input bar keep their size. */
 .chat-messages-wrap {
     position: relative;
-    min-height: 0;
+    min-height: 4rem;
+}
+/* A phone with its keyboard open (or in landscape) under a tall theme header
+   has no room for the floor: let the list give way so the input bar stays in
+   view while typing. The log's padding shrinks with it, so the log cannot spill
+   over the input bar, and the copy-all button moves to the chat header
+   (chat.html) so it cannot cover Send. */
+@media (pointer: coarse) and (max-height: 30rem) {
+    .chat-messages-wrap {
+        min-height: 0;
+    }
+    .chat-messages-wrap .chat-messages {
+        padding-top: 0.25rem !important;
+        padding-bottom: 0.25rem !important;
+    }
 }
 
 .chat-messages-wrap .chat-messages {
@@ -336,6 +351,11 @@ body.fill-viewport > :has(> #main-content) > footer {
     font-size: 1rem;
 }
 
+/* In the chat header (short touch screens, see chat.html) it sits in the row. */
+.chat-header .copy-chat-btn {
+    position: static;
+    flex-shrink: 0;
+}
 .copy-chat-btn:disabled {
     color: #6c757d;
     opacity: 0.65;
@@ -613,6 +633,14 @@ ilw-content .btn-primary:active {
         margin: 0.5rem;
         font-size: 1rem;
     }
+}
+/* Full-height pages use the phone size at every width, leaving the height to
+   the page. The theme keeps setting the side margins. */
+body.fill-viewport .announcement-banner {
+    padding: 0.5rem 2.5rem;
+    margin-top: 0.5rem;
+    margin-bottom: 0.5rem;
+    font-size: 1rem;
 }
 .announcement-dismiss {
     position: absolute;
