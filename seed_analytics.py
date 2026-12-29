@@ -67,7 +67,7 @@ def seed():
                     model_name=m["name"],
                     input_cost_per_million=m["input_cost"],
                     output_cost_per_million=m["output_cost"],
-                    active=True,
+                    disabled=False,
                 )
                 db.session.add(cfg)
                 db.session.flush()
@@ -107,6 +107,7 @@ def seed():
         # Requests are not uniformly distributed: more recent = busier
         # Achieved by weighting toward the end of the range.
         logs = []
+        inserted = 0
         for _ in range(NUM_REQUESTS):
             # Bias toward recent dates using a square of a uniform random
             t = random.random() ** 0.6
@@ -136,14 +137,16 @@ def seed():
             if len(logs) % 500 == 0:
                 db.session.add_all(logs)
                 db.session.commit()
-                print(f"  {len(logs)}/{NUM_REQUESTS}")
+                inserted += len(logs)
+                print(f"  {inserted}/{NUM_REQUESTS}")
                 logs = []
 
         if logs:
             db.session.add_all(logs)
             db.session.commit()
+            inserted += len(logs)
 
-        print(f"  done ({NUM_REQUESTS} rows)")
+        print(f"  done ({inserted} rows)")
 
         # ------------------------------------------------------------------ #
         # Refresh the continuous aggregate so analytics page shows data        #
