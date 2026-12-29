@@ -279,6 +279,10 @@ def _valid_redirect_uri(uri: str) -> bool:
         return False
     if not parts.scheme or not parts.hostname:
         return False
+    # parts.hostname lowercases Unicode (the Kelvin sign U+212A becomes ASCII
+    # "k"), so check the raw authority: a non-ASCII host must arrive as punycode.
+    if not parts.netloc.isascii():
+        return False
     if parts.fragment or parts.username or parts.password:
         return False
     host = parts.hostname.lower()

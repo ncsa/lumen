@@ -146,6 +146,7 @@ def _redeem(client, code, verifier, redirect=REDIRECT, client_id="web-portal"):
     lambda p: p.update({"author": "alice\t"}),                                 # trailing tab
     lambda p: p.update({"author": "\x00alice\x00"}),                           # NUL at both ends
     lambda p: p.update({"redirect_uri": "https://[v1.foo]/cb"}),               # IPvFuture literal
+    lambda p: p.update({"redirect_uri": "https://\u212a.example/cb"}),         # Kelvin sign lowercases to "k"
     lambda p: p.update({"redirect_uri": "https://[portal.example.org]/cb"}),   # bracketed DNS name
     lambda p: p.update({"author": "a" * 129}),                                 # author too long
     lambda p: p.update({"code_challenge_method": "plain"}),
