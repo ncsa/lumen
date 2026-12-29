@@ -290,7 +290,7 @@ Optional Prometheus metrics endpoint at `/metrics`:
 
 ### api.opentelemetry
 
-Lumen can push metrics to a Collector over OTLP/HTTP. Export is off by default and works independently of the Prometheus `/metrics` endpoint.
+Lumen can push metrics to a Collector over OTLP/HTTP. Export is off by default and works independently of the Prometheus `/metrics` endpoint. Set `BACKGROUND_WORKER=false` to skip export in one-off scripts.
 
 | Field | Description |
 |-------|-------------|

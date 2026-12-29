@@ -28,7 +28,7 @@ from lumen.timeutils import as_utc_aware, utcnow
 
 logger = logging.getLogger(__name__)
 
-_exporters: list[tuple[threading.Event, threading.Thread, OTLPMetricExporter]] = []
+_exporters: list[tuple[threading.Event, threading.Thread]] = []
 _SCOPE = InstrumentationScope("lumen", "")
 
 
@@ -147,21 +147,26 @@ def start_otel_exporter(app):
     stop = threading.Event()
 
     def run():
-        while not stop.is_set():
-            try:
-                # Only the DB collector needs Flask (for pool state). Never
-                # export the merged multiprocess scrape from every worker.
-                with app.app_context():
-                    snapshot = list(app.config["PROMETHEUS_REGISTRY"].collect())
-                payload = families_to_metrics_data(REGISTRY.collect(), resource, snapshot)
-                if exporter.export(payload) == MetricExportResult.FAILURE:
-                    logger.warning("OpenTelemetry metrics export failed")
-            except Exception:
-                logger.exception("OpenTelemetry metrics export failed")
-            stop.wait(interval)
+        try:
+            while not stop.is_set():
+                try:
+                    # Only the DB collector needs Flask (for pool state). Never
+                    # export the merged multiprocess scrape from every worker.
+                    with app.app_context():
+                        snapshot = list(app.config["PROMETHEUS_REGISTRY"].collect())
+                    payload = families_to_metrics_data(REGISTRY.collect(), resource, snapshot)
+                    if exporter.export(payload) == MetricExportResult.FAILURE:
+                        logger.warning("OpenTelemetry metrics export failed")
+                except Exception:
+                    logger.exception("OpenTelemetry metrics export failed")
+                stop.wait(interval)
+        finally:
+            # The worker owns the HTTP session. A timed-out join must never
+            # close it while export() is still sending a request.
+            exporter.shutdown()
 
     thread = threading.Thread(target=run, daemon=True, name="otel-export")
-    _exporters.append((stop, thread, exporter))
+    _exporters.append((stop, thread))
     thread.start()
     return thread
 
@@ -169,10 +174,7 @@ def start_otel_exporter(app):
 def stop_otel_exporter(timeout: float = 5.0) -> None:
     """Stop all workers created by the test process's app factories."""
     exporters, _exporters[:] = list(_exporters), []
-    for stop, _, _ in exporters:
+    for stop, _ in exporters:
         stop.set()
-    # Shut the exporter down only after its worker has left export(): shutdown
-    # closes the HTTP session an in-flight export may still be using.
-    for _, thread, exporter in exporters:
+    for _, thread in exporters:
         thread.join(timeout)
-        exporter.shutdown()

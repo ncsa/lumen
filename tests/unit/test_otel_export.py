@@ -5,10 +5,11 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Queue
 from unittest.mock import Mock
 
 import pytest
@@ -17,7 +18,7 @@ from opentelemetry.sdk.metrics.export import AggregationTemporality, MetricExpor
 from opentelemetry.sdk.resources import Resource
 from prometheus_client import REGISTRY, CollectorRegistry, Counter, Gauge, Histogram, Info
 
-from lumen.services import otel_config, otel_export
+from lumen.services import metrics_snapshot, otel_config, otel_export
 from lumen.services.config_watcher import validate_config_structure
 from tests.unit.test_create_app_startup import _base_config, _build
 
@@ -153,10 +154,12 @@ def collector():
 
 
 def _point(metric, kind, labels):
+    if metric is None:
+        return None
     for point in getattr(metric, kind).data_points:
         if {kv.key: kv.value.string_value for kv in point.attributes} == labels:
             return point
-    pytest.fail(f"No {metric.name} point with labels {labels}")
+    return None
 
 
 @pytest.mark.parametrize("prometheus", [True, False])
@@ -171,29 +174,35 @@ def test_worker_posts_http_metrics_with_or_without_scraping(tmp_path, monkeypatc
             "headers": {"X-Tenant": "test"},
         },
     }
-    built = _build(tmp_path, monkeypatch, data)
+    snapshot = replace(metrics_snapshot.get_snapshot(), primed=True, model_usage={
+        ("test-model", "api"): metrics_snapshot.ModelUsage(5000, 10000, 20000, 42),
+    })
+    monkeypatch.setattr(metrics_snapshot, "get_snapshot", lambda: snapshot)
+    monkeypatch.setenv("BACKGROUND_WORKER", "true")
+    built = _build(tmp_path, monkeypatch, data, record_workers=True)
     built.testing = True
     client = built.test_client()
-    posts.get(timeout=5)  # The initial batch precedes our request.
     labels = {"method": "GET", "path_template": "/healthz"}
     status_labels = {**labels, "status": str(HTTPStatus.OK.value)}
     count = REGISTRY.get_sample_value("lumen_http_requests_total", status_labels) or 0
     observations = REGISTRY.get_sample_value("lumen_http_request_duration_seconds_count", labels) or 0
     with client.get("/healthz") as response:
         assert response.status_code == HTTPStatus.OK
-    # A batch collected before the request finished may still be in the queue,
-    # so wait for the first one that counts it.
+    # Earlier batches can already be queued, or capture only one update.
     deadline = time.monotonic() + 10
-    while True:
-        target, headers, body = posts.get(timeout=max(deadline - time.monotonic(), 0.01))
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            target, headers, body = posts.get(timeout=remaining)
+        except Empty:
+            continue
         resource, = ExportMetricsServiceRequest.FromString(body).resource_metrics
         metrics = {m.name: m for m in resource.scope_metrics[0].metrics}
-        requests = metrics.get("lumen_http_requests_total")
-        if requests and any(
-            {kv.key: kv.value.string_value for kv in p.attributes} == status_labels and p.as_double > count
-            for p in requests.sum.data_points
-        ):
+        counter = _point(metrics.get("lumen_http_requests_total"), "sum", status_labels)
+        hist = _point(metrics.get("lumen_http_request_duration_seconds"), "histogram", labels)
+        if counter and counter.as_double == count + 1 and hist and hist.count == observations + 1:
             break
+    else:
+        pytest.fail("Timed out waiting for the /healthz counter and histogram")
     assert target == path
     assert headers["Content-Type"] == "application/x-protobuf"
     assert headers["X-Tenant"] == "test"
@@ -201,9 +210,11 @@ def test_worker_posts_http_metrics_with_or_without_scraping(tmp_path, monkeypatc
     assert attrs["service.name"] == "lumen"
     assert attrs["service.instance.id"]
     assert "lumen_metrics_snapshot_age_seconds" in metrics
-    counter = _point(metrics["lumen_http_requests_total"], "sum", status_labels)
-    assert counter.as_double == count + 1
-    hist = _point(metrics["lumen_http_request_duration_seconds"], "histogram", labels)
+    lifetime = _point(metrics["lumen_model_requests_total"], "sum", {"model": "test-model", "source": "api"})
+    assert lifetime.as_double == 5000
+    assert lifetime.start_time_unix_nano == 0
+    assert 0 < counter.start_time_unix_nano <= counter.time_unix_nano
+    assert hist.start_time_unix_nano == counter.start_time_unix_nano
     assert hist.count == sum(hist.bucket_counts) == observations + 1
 
     with client.get("/metrics") as response:
@@ -214,11 +225,22 @@ def test_worker_posts_http_metrics_with_or_without_scraping(tmp_path, monkeypatc
             assert "lumen_http_requests_total" in response.get_data(as_text=True)
 
 
+def test_one_off_script_skips_exporter(tmp_path, monkeypatch):
+    data = _base_config()
+    data["api"] = {"opentelemetry": {"enabled": True, "endpoint": "http://collector:4318"}}
+    start = Mock()
+    monkeypatch.setattr(otel_export, "start_otel_exporter", start)
+    monkeypatch.setenv("BACKGROUND_WORKER", "false")
+    _build(tmp_path, monkeypatch, data)
+    start.assert_not_called()
+
+
 def test_exporter_initialization_error_does_not_prevent_startup(tmp_path, monkeypatch, caplog):
     data = _base_config()
     data["api"] = {"opentelemetry": {"enabled": True, "endpoint": "http://collector:4318"}}
     monkeypatch.setattr(otel_export, "OTLPMetricExporter", Mock(side_effect=ValueError("bad settings")))
-    built = _build(tmp_path, monkeypatch, data)
+    monkeypatch.setenv("BACKGROUND_WORKER", "true")
+    built = _build(tmp_path, monkeypatch, data, record_workers=True)
     built.testing = True
     with built.test_client().get("/healthz") as response:
         assert response.status_code == HTTPStatus.OK
@@ -253,7 +275,8 @@ def test_worker_recovers_from_collector_errors(app, monkeypatch, caplog):
     exporter.shutdown.assert_called_once()
 
 
-def test_stop_waits_for_an_in_flight_export_before_shutdown(app, monkeypatch):
+@pytest.mark.parametrize("timeout", [0, 5])
+def test_stop_waits_for_an_in_flight_export_before_shutdown(app, monkeypatch, timeout):
     """Shutdown closes the HTTP session, so it must not race a running export()."""
     exporting, release = threading.Event(), threading.Event()
     calls = []
@@ -272,10 +295,17 @@ def test_stop_waits_for_an_in_flight_export_before_shutdown(app, monkeypatch):
     monkeypatch.setitem(app.config, "YAML_DATA", {"api": {"opentelemetry": {
         "enabled": True, "endpoint": "http://localhost:4318", "interval_seconds": 60,
     }}})
-    otel_export.start_otel_exporter(app)
-    assert exporting.wait(5)
-    threading.Timer(0.2, release.set).start()
-    otel_export.stop_otel_exporter()
+    thread = otel_export.start_otel_exporter(app)
+    try:
+        assert exporting.wait(5)
+        if timeout:
+            threading.Timer(0.2, release.set).start()
+        otel_export.stop_otel_exporter(timeout)
+        if not timeout:
+            exporter.shutdown.assert_not_called()
+    finally:
+        release.set()
+        thread.join(5)
     assert calls == ["export-start", "export-end", "shutdown"]
 
 

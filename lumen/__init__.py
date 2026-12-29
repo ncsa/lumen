@@ -939,7 +939,7 @@ def create_app():
         # Imported only when enabled: the OTLP exporter is slow to import.
         # The reloader's watcher would report as one more instance that never
         # serves a request.
-        if otel_enabled(app) and not _in_reloader_watcher():
+        if _run_background and otel_enabled(app) and not _in_reloader_watcher():
             from lumen.services.otel_export import start_otel_exporter
             start_otel_exporter(app)
 
