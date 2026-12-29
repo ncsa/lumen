@@ -51,6 +51,7 @@ SECRET_PATHS = frozenset({
     "oauth2.client_secret",
     "api.prometheus.token",
     "api.prometheus.debug_token",
+    "api.opentelemetry.headers",
     "api.monitoring.token",
     "rate_limiting.storage_url",
 })

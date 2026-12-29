@@ -119,6 +119,40 @@ def test_editor_saves_key_ttls_with_other_api_settings(editor):
     }
 
 
+def test_editor_round_trips_opentelemetry_with_masked_headers(editor):
+    page, cfg, posted = editor
+    data = yaml.safe_load(cfg.read_text())
+    headers = {"Authorization": "Bearer otel-test-value"}
+    data["api"]["opentelemetry"] = {"enabled": "false", "headers": headers}
+    cfg.write_text(yaml.safe_dump(data))
+    _open_api_section(page)
+    assert not page.is_checked("#otel-on")
+    page.check("#otel-on")
+    endpoint = "http://collector:4318/v1/metrics?tenant=demo"
+    page.fill("#otel-endpoint", endpoint)
+    page.fill("#otel-interval", "15")
+    _save(page)
+
+    assert posted[0]["api"]["opentelemetry"]["headers"] == "********"
+    saved = yaml.safe_load(cfg.read_text())["api"]
+    assert saved["opentelemetry"] == {
+        "enabled": True, "endpoint": endpoint, "interval_seconds": 15, "headers": headers,
+    }
+    assert saved["prometheus"] == data["api"]["prometheus"]
+    for key in ("enabled", "endpoint", "interval_seconds"):
+        assert f"api.opentelemetry.{key}" in page.inner_text("#restart-fields")
+
+    _open_api_section(page)
+    assert page.is_checked("#otel-on")
+    assert page.input_value("#otel-endpoint") == endpoint
+    assert page.input_value("#otel-interval") == "15"
+    page.uncheck("#otel-on")
+    _save(page)
+    disabled = yaml.safe_load(cfg.read_text())["api"]["opentelemetry"]
+    assert disabled.get("enabled", False) is False
+    assert disabled["headers"] == headers
+
+
 def test_editor_key_ttls_round_trip(editor):
     """Loaded values fill their fields and are saved back unchanged."""
     page, cfg, posted = editor

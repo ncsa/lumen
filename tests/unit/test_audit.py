@@ -782,6 +782,16 @@ def test_a_secret_of_any_shape_is_opaque(app, secret):
         assert {r[5] for r in audit_rows() if r[3] != "config save"} == {"(changed)"}
 
 
+def test_otel_headers_are_a_single_masked_change(app):
+    old = {"api": {"opentelemetry": {"headers": {"Authorization": KEY_A}}}}
+    new = {"api": {"opentelemetry": {"headers": {"Authorization": KEY_B, "X-Tenant": SECRET}}}}
+    assert _config_rows(app, old, new) == (1, [
+        ((None, "config", "api", "api.opentelemetry.headers", None, "(changed)", None), []),
+    ])
+    with app.app_context():
+        assert_audit_free_of(KEY_A, KEY_B, SECRET)
+
+
 def test_null_absent_and_empty_are_different_values(app):
     _config_rows(app, {"app": {"name": "L"}}, {"app": {"name": "L", "config_editor": None}})
     _config_rows(app, {"app": {"x": [], "n": 1}}, {"app": {"n": 1}})

@@ -89,7 +89,7 @@ Lumen sits between clients (browser users and API consumers) and one or more pri
 | LLM client | OpenAI SDK 1.0+ | Used both for proxying and health checks |
 | Rate limiting | Flask-Limiter 3.5+ | In-memory (single worker) or Redis (multi-worker) |
 | CSRF | Flask-WTF | Exempted on `/v1/*` routes (API clients) |
-| Metrics | prometheus-client 0.20+ | Multiprocess mode supported |
+| Metrics | prometheus-client 0.20+ · OpenTelemetry OTLP/HTTP | Prometheus scrape plus optional push export |
 | PDF handling | pypdf 4.0+ | File upload support in chat |
 | Templating | Jinja2 with custom `_ThemeLoader` | Theme overlays without forking templates |
 | Packaging / runtime | uv / pyproject.toml | Python 3.14 (3.15 experimental) |
@@ -424,7 +424,7 @@ Environment variables (`DATABASE_URL`, `LUMEN_SECRET_KEY`, `LUMEN_ENCRYPTION_KEY
 
 ### Prometheus (`/metrics`)
 
-Protected by an optional Bearer token. Aggregates across workers via `prometheus_multiproc_dir`. Metrics include:
+Requires a bearer token. Aggregates across workers via `PROMETHEUS_MULTIPROC_DIR`. Metrics include:
 
 - HTTP request count, duration, status code (per route)
 - Active entity counts, group membership counts (`LumenDBCollector`)
@@ -433,6 +433,10 @@ Protected by an optional Bearer token. Aggregates across workers via `prometheus
 - TimescaleDB health (`lumen_timescaledb_*`): extension update available, `request_logs` hypertable,
   continuous aggregates, background jobs (present, last run failed, failure count, age of last success),
   a retention policy on `request_logs`, and the age of the check; see "Prometheus metrics" in the README
+
+### OpenTelemetry (OTLP)
+
+With [OpenTelemetry export](admin/config-application.md#apiopentelemetry) enabled, each worker sends its own HTTP metrics and the cached database snapshot over OTLP/HTTP. The exporter reads the local Prometheus registries, so it works even when `/metrics` is disabled. Export is off by default.
 
 ### Request Logging
 

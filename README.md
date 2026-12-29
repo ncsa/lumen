@@ -400,7 +400,7 @@ Configured under the `api:` section:
 api:
   prometheus:
     enabled: true
-    token: "a-long-random-string"   # optional; Bearer token auth for /metrics
+    token: "a-long-random-string"   # required for /metrics
     multiproc_dir: "/tmp/prom"      # required for multi-worker aggregation (mount as shared volume)
 ```
 
@@ -469,6 +469,20 @@ lumen_timescaledb_health_age_seconds > 1200
 The failure alerts show a failing job within one check gap. A job that stops running without
 failing shows up only through the age alert. Above 60 worker processes, `7200 + T` passes
 the 3-hour window in which a refresh outage can still be recovered.
+
+### OpenTelemetry metrics
+
+Lumen can send metrics to an OpenTelemetry Collector over OTLP/HTTP, with or without Prometheus scraping. Export is off by default. To enable it, add these settings under the existing `api` section and restart Lumen.
+
+```yaml
+api:
+  opentelemetry:
+    enabled: true
+    endpoint: "http://otel-collector:4318/v1/metrics"
+    interval_seconds: 30
+```
+
+See the [Collector example and multi-worker guidance](docs/admin/config-application.md#apiopentelemetry).
 
 ## License
 

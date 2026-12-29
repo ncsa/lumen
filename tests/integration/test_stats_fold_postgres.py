@@ -111,6 +111,8 @@ def test_concurrent_folds_count_each_row_once(pg_app, pg_migrated_isolated):
                     " WHERE datname = current_database() AND wait_event_type = 'Lock'"
                     " AND query LIKE 'UPDATE stats_fold_state %'"
                 )).scalar() < 2:
+                    # pg_stat_activity is cached for the transaction. Poll a fresh snapshot.
+                    probe.rollback()
                     assert time.monotonic() < deadline, "the two fold passes never both blocked"
                     time.sleep(0.05)
             conn.commit()

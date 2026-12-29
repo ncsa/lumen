@@ -127,7 +127,7 @@ const SECTIONS = [
   { id:'app',           label:'App',           desc:'Application settings' },
   { id:'oauth2',        label:'OAuth2',         desc:'Authentication configuration' },
   { id:'admins',        label:'Admins',         desc:'Administrator email addresses' },
-  { id:'api',           label:'API',            desc:'API keys, Prometheus metrics, and monitoring' },
+  { id:'api',           label:'API',            desc:'API keys, Prometheus, OpenTelemetry, and monitoring' },
   { id:'chat',          label:'Chat',           desc:'Chat interface settings' },
   { id:'rate_limiting', label:'Rate Limiting',  desc:'Request rate limits' },
   { id:'defaults',      label:'Defaults',       desc:'Global model & token defaults' },
@@ -583,12 +583,18 @@ function renderApi() {
   const a = state.data.api || {};
   const p = a.prometheus || {};
   const m = a.monitoring || {};
+  const otel = plainObject(a.opentelemetry);
   const k = plainObject(a.keys);
   $('cfg-body').innerHTML =
     card('Prometheus Metrics', `
       ${cbi('prom-on', !!p.enabled, 'Enable /metrics endpoint')}
-      <div class="mt-2">${field('prom-tok','Auth Token',ti('prom-tok',p.token),'blank = no authentication')}</div>
+      <div class="mt-2">${field('prom-tok','Auth Token',ti('prom-tok',p.token),'required when enabled')}</div>
       ${field('prom-dir','Multiproc Dir',ti('prom-dir',p.multiproc_dir,'/tmp/prometheus_multiproc'),'required for multi-worker')}
+    `) +
+    card('OpenTelemetry', `
+      ${cbi('otel-on', otel.enabled === true, 'Export metrics over OTLP')}
+      <div class="mt-2">${field('otel-endpoint','Collector endpoint', ti('otel-endpoint', otel.endpoint, 'http://otel-collector:4318/v1/metrics'), 'required when enabled')}</div>
+      ${field('otel-interval','Interval (seconds)', ni('otel-interval', esc(otel.interval_seconds), '1'), 'minimum 1, default 30')}
     `) +
     card('Monitoring', `
       ${field('mon-tok', 'Bearer Token', ti('mon-tok', m.token), 'deprecated, removed in 2.7: use a monitoring key')}
@@ -631,9 +637,16 @@ function checkKeyTtl(id) {
 }
 function collectApi() {
   const prom = { enabled: boolVal('prom-on') || undefined, token: val('prom-tok') || undefined, multiproc_dir: val('prom-dir') || undefined };
+  const otel = {
+    enabled: boolVal('otel-on') || undefined,
+    endpoint: val('otel-endpoint').trim() || undefined,
+    interval_seconds: numVal('otel-interval'),
+  };
   const mon  = val('mon-tok') ? { token: val('mon-tok') } : undefined;
   // Keep api.* keys this section has no card for.
   const prev = state.data.api && typeof state.data.api === 'object' ? state.data.api : {};
+  // Keep optional OTLP headers this card has no field for.
+  if (prev.opentelemetry && prev.opentelemetry.headers) otel.headers = prev.opentelemetry.headers;
   // Keep api.keys settings this card has no field for; drop the deprecated ttl,
   // which the Max key TTL field took over (saving migrates it to max_ttl).
   const { ttl: _legacyTtl, ...prevKeys } = plainObject(prev.keys);
@@ -643,6 +656,7 @@ function collectApi() {
   state.data.api = {
     ...prev,
     prometheus: Object.values(prom).some(v => v !== undefined) ? prom : undefined,
+    opentelemetry: Object.values(otel).some(v => v !== undefined) ? otel : undefined,
     monitoring: mon,
     keys: keys,
   };

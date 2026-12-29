@@ -93,7 +93,7 @@ def _observe_rejection_quietly(reason: str, source: str, model: str) -> None:
 
     Never *triggers* the import of the metrics middleware — the same rule (and
     the same ``sys.modules`` lookup) as ``pool_tracker._observe_wait``: the
-    metrics middleware is only imported when Prometheus is enabled, and like the
+    metrics middleware is only imported when Prometheus or OpenTelemetry is enabled, and like the
     other quiet observers it must stay a no-op until the app imports it in the
     right order. A counter that cannot be incremented is not a reason to fail a
     request that was already being rejected cleanly.
@@ -272,19 +272,20 @@ def create_app():
         )
         sys.exit(1)
 
-    app.config["YAML_DATA"] = yaml_data
-
     # Initialize Prometheus registry with DB collector
     from prometheus_client import CollectorRegistry
 
     from lumen.blueprints.metrics.routes import LumenDBCollector
+    from lumen.services.otel_export import normalize_otel_config, otel_enabled, start_otel_exporter
+
     prom_registry = CollectorRegistry()
     prom_registry.register(LumenDBCollector())
     app.config["PROMETHEUS_REGISTRY"] = prom_registry
 
-    # Wrap wsgi_app with HTTP metrics middleware if prometheus is enabled.
-    # PROMETHEUS_MULTIPROC_DIR must be set before prometheus_client metric objects
-    # are created (imported), so we set it here before importing the middleware.
+    # Wrap wsgi_app with HTTP metrics middleware if Prometheus or OpenTelemetry
+    # is enabled. PROMETHEUS_MULTIPROC_DIR must be set before prometheus_client
+    # metric objects are created (imported), so we set it here before importing
+    # the middleware.
     prom_cfg = yaml_data.get("api", {}).get("prometheus", {})
     if prom_cfg.get("enabled", False) and not prom_cfg.get("token", ""):
         app.logger.error(
@@ -293,7 +294,8 @@ def create_app():
         prom_cfg = {**prom_cfg, "enabled": False}
         api_cfg_updated = {**yaml_data.get("api", {}), "prometheus": prom_cfg}
         yaml_data = {**yaml_data, "api": api_cfg_updated}
-        app.config["YAML_DATA"] = yaml_data
+    yaml_data = normalize_otel_config(yaml_data, app.logger)
+    app.config["YAML_DATA"] = yaml_data
     if prom_cfg.get("enabled", False):
         multiproc_dir = prom_cfg.get("multiproc_dir", "")
         if multiproc_dir:
@@ -315,6 +317,7 @@ def create_app():
                     "report only the worker that serves each scrape.",
                     detect_workers(),
                 )
+    if prom_cfg.get("enabled", False) or otel_enabled(app):
         # Before importing the middleware: importing it constructs the metric
         # objects, and prometheus_client opens each mmap eagerly at construction.
         # A recycled pid would otherwise inherit a dead worker's gauge values.
@@ -328,9 +331,9 @@ def create_app():
         reap_dead_workers()
 
     # Both hooks are registered unconditionally, NOT under the prometheus flag:
-    # the metrics middleware is only installed when prometheus is enabled, so a
-    # value captured there is absent in a default deployment, and lumen.queue_wait
-    # is needed by request logging regardless.
+    # the metrics middleware is only installed when Prometheus or OpenTelemetry
+    # is enabled, so a value captured there is absent in a default deployment,
+    # and lumen.queue_wait is needed by request logging regardless.
     @app.before_request
     def _record_queue_wait():
         # How long the request sat between arriving at the ASGI bridge and a WSGI
@@ -914,5 +917,7 @@ def create_app():
     if not non_serving_cli:
         from lumen.services.metrics_snapshot import start_snapshot_refresher
         start_snapshot_refresher(app, primed=primed)
+
+        start_otel_exporter(app)
 
     return app

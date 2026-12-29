@@ -469,6 +469,10 @@ RESTART_REQUIRED = [
     ("oauth2",),
     ("api", "prometheus", "enabled"),
     ("api", "prometheus", "multiproc_dir"),
+    ("api", "opentelemetry", "enabled"),
+    ("api", "opentelemetry", "endpoint"),
+    ("api", "opentelemetry", "interval_seconds"),
+    ("api", "opentelemetry", "headers"),
     # Read once at startup: the limiter's storage is configured on the extension,
     # and get_live_state() resolves its backend from the same URL on first use.
     # Documented as restart-required since it was introduced, but absent from
@@ -497,6 +501,7 @@ SENSITIVE_KEYS = [
     ("oauth2", "client_secret"),
     ("api", "prometheus", "token"),
     ("api", "prometheus", "debug_token"),
+    ("api", "opentelemetry", "headers"),
     ("api", "monitoring", "token"),
     ("rate_limiting", "storage_url"),
 ]

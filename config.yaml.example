@@ -70,6 +70,13 @@ api:
     multiproc_dir: ""  # Optional. Path for multi-worker aggregation (e.g. /tmp/prometheus_multiproc).
                        # For multiple containers, mount a shared volume at this path.
 
+  opentelemetry:
+    enabled: false          # Optional OTLP/HTTP metrics export. Disabled by default.
+    endpoint: ""            # Example: http://otel-collector:4318/v1/metrics
+                            # Required when enabled: a blank endpoint disables export.
+    interval_seconds: 30    # How often Lumen sends metrics. Restart required to change.
+    headers: {}             # Optional extra HTTP headers, for example Authorization.
+
   monitoring:
     token: ""   # Deprecated, removed in 2.7: use a monitoring key (sk_monitor_) created by an admin
                 # on the profile page instead. Set to a long random string; leave empty to disable.
