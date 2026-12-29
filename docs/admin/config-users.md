@@ -50,7 +50,7 @@ Rules can use two matcher types:
 | `contains` | Case-sensitive substring match | `contains: staff@illinois.edu` |
 | `equals` | Exact match | `equals: urn:mace:incommon:uiuc.edu` |
 
-There is no `group_rules:` section in `config.yaml` — rules exist only in the database. A leftover section from an older config is ignored with a startup warning; remove it and recreate the rules on each group's Rules tab.
+There is no `group_rules:` section in `config.yaml` — rules exist only in the database. A leftover section from an older config is rejected: Lumen refuses to start, and a hot reload of such a file is skipped with a logged error. Remove it and recreate the rules on each group's Rules tab.
 
 ## Everything Else Lives in the Database
 
