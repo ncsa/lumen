@@ -1,0 +1,113 @@
+"""Keep the chat input on screen when the page is zoomed or shows a banner.
+
+Windows at 150% scaling leaves about 1280x600 CSS px for the page; a phone
+with its keyboard open leaves even less. The full-height pages (chat, Help,
+the config editor) must still show the chat input bar and Send button, with
+the announcement banner shown or dismissed.
+
+Pages are served by the Flask test client through page.route, like
+test_chat_copy.py. Bootstrap's CSS is served from the pinned copy, because the
+layout is built from its flex utilities.
+"""
+from urllib.parse import urlsplit
+
+import pytest
+
+from tests.ui.test_chat_copy import VENDOR_JS
+from tests.ui.test_key_tables import ORIGIN
+from tests.ui.test_models_filter_browser import BOOTSTRAP_CSS, BOOTSTRAP_CSS_URL
+
+ANNOUNCEMENT = "Lumen will be down for scheduled maintenance on Saturday from 8 to 10 pm."
+
+# Fully inside the viewport, horizontally and vertically.
+IN_VIEW = """sel => {
+  const r = document.querySelector(sel).getBoundingClientRect();
+  return r.width > 0 && r.height > 0 && r.top >= 0 && r.left >= 0
+    && r.bottom <= innerHeight && r.right <= innerWidth;
+}"""
+NO_HORIZONTAL_OVERFLOW = "document.documentElement.scrollWidth <= document.documentElement.clientWidth"
+
+
+@pytest.fixture
+def announcement(app, monkeypatch):
+    monkeypatch.setitem(app.config, "APP_ANNOUNCEMENT", ANNOUNCEMENT)
+
+
+@pytest.fixture
+def open_page(browser):
+    """Return open(client, path, width, height, mobile=False) -> page."""
+    contexts = []
+
+    def _open(client, path, width, height, mobile=False):
+        def handle(route, request):
+            url = urlsplit(request.url)
+            if request.url == BOOTSTRAP_CSS_URL:
+                route.fulfill(status=200, content_type="text/css",
+                              headers={"Access-Control-Allow-Origin": "*"}, body=BOOTSTRAP_CSS.read_bytes())
+                return
+            if request.url in VENDOR_JS:
+                route.fulfill(status=200, content_type="application/javascript",
+                              headers={"Access-Control-Allow-Origin": "*"}, body=VENDOR_JS[request.url].read_bytes())
+                return
+            if f"{url.scheme}://{url.netloc}" != ORIGIN:
+                route.abort()
+                return
+            with client.get(url.path + (f"?{url.query}" if url.query else "")) as resp:
+                route.fulfill(status=resp.status_code, content_type=resp.content_type, body=resp.get_data())
+
+        context = browser.new_context(viewport={"width": width, "height": height},
+                                      is_mobile=mobile, has_touch=mobile)
+        contexts.append(context)
+        page = context.new_page()
+        page.set_default_timeout(10_000)
+        page.route("**/*", handle)
+        page.goto(f"{ORIGIN}{path}")
+        page.wait_for_load_state("load")
+        return page
+
+    yield _open
+    for context in contexts:
+        context.close()
+
+
+@pytest.mark.parametrize("width, height", [(1280, 800), (1280, 600)])
+@pytest.mark.parametrize("dismissed", [False, True], ids=["banner", "dismissed"])
+def test_chat_input_fits_without_scrolling(auth_client, announcement, open_page, width, height, dismissed):
+    page = open_page(auth_client, "/chat", width, height)
+    if dismissed:
+        page.click(".announcement-dismiss")
+        assert not page.is_visible(".announcement-banner")
+    else:
+        assert page.is_visible(".announcement-banner")
+    assert page.evaluate(IN_VIEW, "#chat-input")
+    assert page.evaluate(IN_VIEW, "#send-btn")
+    assert page.evaluate("scrollY") == 0
+    assert page.evaluate(NO_HORIZONTAL_OVERFLOW)
+
+
+@pytest.mark.parametrize("width, height", [(667, 375), (375, 420)], ids=["landscape", "portrait-keyboard"])
+def test_phone_input_bar_stays_in_view_while_typing(auth_client, announcement, open_page, width, height):
+    """375x420 is a portrait phone with its keyboard open (the viewport resizes)."""
+    page = open_page(auth_client, "/chat", width, height, mobile=True)
+    assert page.is_visible(".announcement-banner")
+    page.focus("#chat-input")
+    assert page.evaluate(IN_VIEW, ".chat-input-bar")
+    assert page.evaluate("scrollY") == 0
+    assert page.evaluate(NO_HORIZONTAL_OVERFLOW)
+
+
+@pytest.mark.parametrize("client_name, path", [
+    ("auth_client", "/chat"),
+    ("auth_client", "/help/"),
+    ("admin_client", "/admin/config"),
+    ("auth_client", "/profile"),
+])
+@pytest.mark.parametrize("width, height", [(1280, 800), (375, 667)])
+def test_banner_is_compact_on_full_height_pages(request, announcement, open_page, client_name, path, width, height):
+    """Full-height pages use the phone-sized banner at every width; other pages
+    keep the large banner from md up."""
+    page = open_page(request.getfixturevalue(client_name), path, width, height)
+    size = page.evaluate("parseFloat(getComputedStyle(document.querySelector('.announcement-banner')).fontSize)")
+    full_height = path != "/profile"
+    assert size == (16 if full_height or width < 768 else 24)
+    assert page.evaluate(NO_HORIZONTAL_OVERFLOW)

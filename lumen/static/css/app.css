@@ -61,7 +61,6 @@ body.fill-viewport > :has(> #main-content) > footer {
 .chat-page-layout {
     display: flex;
     flex: 1;
-    min-height: 320px;
     overflow: auto;
     margin: 0 -1.5rem;
 }
@@ -311,10 +310,12 @@ body.fill-viewport > :has(> #main-content) > footer {
 
 /* Copy-all floats over the top-right corner of the message area. It sits
    outside the scrolling #chat-messages so it stays put, clear of the scrollbar;
-   the extra right padding keeps message text out from under it. */
+   the extra right padding keeps message text out from under it. On a short
+   screen only the message list shrinks, down to about two lines; the chat
+   header and the input bar keep their size. */
 .chat-messages-wrap {
     position: relative;
-    min-height: 0;
+    min-height: 4rem;
 }
 
 .chat-messages-wrap .chat-messages {
@@ -612,6 +613,14 @@ ilw-content .btn-primary:active {
         margin: 0.5rem;
         font-size: 1rem;
     }
+}
+/* Full-height pages use the phone size at every width, leaving the height to
+   the page. The theme keeps setting the side margins. */
+body.fill-viewport .announcement-banner {
+    padding: 0.5rem 2.5rem;
+    margin-top: 0.5rem;
+    margin-bottom: 0.5rem;
+    font-size: 1rem;
 }
 .announcement-dismiss {
     position: absolute;
