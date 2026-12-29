@@ -2,12 +2,21 @@
 """Audit every page of a running dev instance at phone, tablet and desktop sizes.
 
 Visits each route as the dev_user admin (admin mode on) and as the non-admin demo
-user from screenshots.py (the landing page signed out), at 375x667, 768x1024, 1024x768 and 1280x800. For every
-page/size it reports:
+user from screenshots.py (the landing page signed out), at 375x667, 768x1024, 1024x768 and 1280x800.
+The full-height pages (chat, help, admin-config) are also visited at the CSS sizes
+a browser window on a 1920x1080 screen at 150% Windows scaling leaves for the
+page: about 1280x600, 853x400 at 150% browser zoom and 640x300 at 200%. For
+every page/size it reports:
   - horizontal overflow (document scrollWidth > clientWidth) and the elements
     that cause it (outermost elements past the viewport edge whose removal
     shrinks the page);
-  - on chat, whether the input bar is fully visible without scrolling the page;
+  - on chat, whether the input bar is fully visible without scrolling the page:
+    it has a size, and no part of it is outside the viewport or cut off by a
+    box around it (overflow other than visible, or paint containment).
+    On short desktop windows (SCROLL_MODE, the same media query as app.css) the
+    page scrolls to the bar instead: there it passes when the document scrolls
+    and the bar is fully inside the viewport after scrollIntoView, and only the
+    document scrolled to get it there (no clipping box around the bar moved);
   - on chat at tablet and desktop widths (768 and up, where the sidebar is an
     inline column), whether the #chatSidebar and .chat-main widths stay put
     (within 1px) when a long thinking block and a long answer are injected into
@@ -29,6 +38,11 @@ a running dummy backend and app with a dev config that sets `app.dev_user`, and
 Env vars: BASE_URL (default http://localhost:5001), OUTPUT_DIR (default
 responsive-audit), MODEL (default: first active model), CHROME_PATH (fallback
 browser executable), ONLY (comma-separated route names to limit the run).
+
+The audit measures the server at BASE_URL, so the announcement banner shows only
+when that server has one. To audit with the banner, set `app.announcement` in the
+dev config shared by the running app and the audit (the same CONFIG_YAML), restart
+the app, and run the audit again.
 """
 import os
 import sys
@@ -49,6 +63,11 @@ from screenshots import BASE, DEMO_USER, ensure_demo_data, launch, urlhost
 OUT = os.environ.get("OUTPUT_DIR", "responsive-audit")
 ONLY = {n for n in os.environ.get("ONLY", "").split(",") if n}
 SIZES = [(375, 667), (768, 1024), (1024, 768), (1280, 800)]
+# Extra sizes for the full-height pages: 1920x1080 at 150% Windows scaling, then 150% and 200% browser zoom.
+ZOOM_SIZES = [(1280, 600), (853, 400), (640, 300)]
+ZOOM_ROUTES = {"chat", "help", "admin-config"}
+# Short desktop windows where the full-height pages scroll to their panel (app.css).
+SCROLL_MODE = "(max-height: 30rem) and (pointer: fine)"
 
 # (name, path or None when resolved at run time, users who visit it)
 BOTH = ("admin", "user")
@@ -77,8 +96,11 @@ ROUTES = [
 EXPECTED_STATUS = {"404": HTTPStatus.NOT_FOUND}
 EXPECTED_REDIRECTS = {"/admin/analytics": "/usage"}
 
-# Returns {overflow, offenders[], chatInput} for the current page at scroll 0.
-PROBE_JS = """() => {
+# Returns {overflow, offenders[], chatInput, scrollMode} for the current page at scroll 0. chatInput is
+# whether the input bar is fully visible: it has a size, and no part of it is outside the viewport or
+# cut off by a box around it. In scroll mode that is measured after scrollIntoView, which must have
+# scrolled only the document.
+PROBE_JS = """scrollModeQuery => {
   document.documentElement.style.scrollBehavior = 'auto';  // Bootstrap's smooth scroll would delay this
   window.scrollTo(0, 0);
   const doc = document.documentElement;
@@ -114,13 +136,54 @@ PROBE_JS = """() => {
       offenders.push(`${describe(el)} (${Math.round(r.width)}px wide, right edge ${Math.round(r.right)}px)`);
     }
   }
+  const scrollMode = matchMedia(scrollModeQuery).matches;
   let chatInput = null;
   const bar = document.querySelector('.chat-input-bar');
   if (bar) {
-    const r = bar.getBoundingClientRect();
-    chatInput = r.top >= 0 && r.left >= 0 && r.bottom <= window.innerHeight + 1 && r.right <= vw + 1;
+    // The bar's containing boxes, across shadow roots (ilw-page puts the page in a slot).
+    const boxes = [];
+    for (let el = bar.parentElement; el;) {
+      if (el !== doc && el !== document.body) boxes.push(el);
+      el = el.assignedSlot || el.parentElement || el.getRootNode().host || null;
+    }
+    const clips = (st, axis) => st[axis] !== 'visible' || /paint|strict|content/.test(st.contain);
+    // Fully visible: a real box, not hidden, and wholly inside the viewport and inside every box
+    // that clips it (overflow other than visible, or paint containment). Within 1px for rounding.
+    const fullyVisible = () => {
+      const r = bar.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0 || getComputedStyle(bar).visibility !== 'visible') return false;
+      let left = 0, top = 0, right = vw, bottom = window.innerHeight;
+      for (const el of boxes) {
+        const st = getComputedStyle(el);
+        const b = el.getBoundingClientRect();
+        if (clips(st, 'overflowX')) {
+          left = Math.max(left, b.left + el.clientLeft);
+          right = Math.min(right, b.left + el.clientLeft + el.clientWidth);
+        }
+        if (clips(st, 'overflowY')) {
+          top = Math.max(top, b.top + el.clientTop);
+          bottom = Math.min(bottom, b.top + el.clientTop + el.clientHeight);
+        }
+      }
+      return r.left >= left - 1 && r.top >= top - 1 && r.right <= right + 1 && r.bottom <= bottom + 1;
+    };
+    if (scrollMode) {
+      // The user reaches the bar only with the page's own scroll bar. scrollIntoView also scrolls
+      // boxes that clip it (overflow: hidden, ilw-page's shadow DOM), so any such box that moved,
+      // or a page whose scrolling is turned off, means the bar is out of reach.
+      const before = boxes.map(el => el.scrollTop);
+      const hidden = el => ['hidden', 'clip'].includes(getComputedStyle(el).overflowY);
+      const scrolls = doc.scrollHeight > doc.clientHeight && !hidden(doc) && !hidden(document.body);
+      bar.scrollIntoView();
+      const onlyPageScrolled = boxes.every((el, i) => el.scrollTop === before[i]);
+      chatInput = scrolls && onlyPageScrolled && fullyVisible();
+      boxes.forEach((el, i) => { el.scrollTop = before[i]; });
+      window.scrollTo(0, 0);
+    } else {
+      chatInput = fullyVisible();
+    }
   }
-  return {overflow, offenders, chatInput};
+  return {overflow, offenders, chatInput, scrollMode};
 }"""
 
 
@@ -213,6 +276,10 @@ def layout_problems(layout):
     return bad
 
 
+def sizes_for(name):
+    return SIZES + ZOOM_SIZES if name in ZOOM_ROUTES else SIZES
+
+
 def unknown_routes(only):
     """Names in ONLY that match no route, so a typo fails instead of auditing nothing."""
     return sorted(only - {name for name, _, _ in ROUTES})
@@ -303,7 +370,7 @@ def problems(name, path, r):
     if name == "chat" and r["chatInput"] is None:
         bad.append("input missing")
     elif r["chatInput"] is False:
-        bad.append("input hidden")
+        bad.append("input not reachable by scrolling" if r["scrollMode"] else "input hidden")
     if "layout" in r:
         bad += layout_problems(r["layout"])
     return bad
@@ -315,7 +382,7 @@ def audit(page, user, results):
         if user not in users or (ONLY and name not in ONLY):
             continue
         path = path or dynamic[name]
-        for w, h in SIZES:
+        for w, h in sizes_for(name):
             key = (name, user, w, h)
             if not path:
                 results["rows"][key] = {"problems": problems(name, path, None),
@@ -324,7 +391,7 @@ def audit(page, user, results):
             page.set_viewport_size({"width": w, "height": h})
             resp = page.goto(BASE + path, wait_until="networkidle")
             page.wait_for_timeout(600)  # JS-rendered tables and charts
-            probe = page.evaluate(PROBE_JS)
+            probe = page.evaluate(PROBE_JS, SCROLL_MODE)
             if name == "chat" and w >= LAYOUT_MIN_WIDTH:
                 probe["layout"] = page.evaluate(LAYOUT_JS)
             probe["status"] = resp.status if resp else None
@@ -343,14 +410,16 @@ def cell(r):
 
 def write_report(results):
     rows = results["rows"]
+    columns = SIZES + ZOOM_SIZES
     lines = ["# Responsive audit", "",
-             "| Page | User | " + " | ".join(f"{w}×{h}" for w, h in SIZES) + " |",
-             "|---|---|" + "---|" * len(SIZES)]
+             "| Page | User | " + " | ".join(f"{w}×{h}" for w, h in columns) + " |",
+             "|---|---|" + "---|" * len(columns)]
     for name, _, users in ROUTES:
         for user in users:
             if (name, user, *SIZES[0]) not in rows:
                 continue
-            cells = [cell(rows[(name, user, w, h)]) for w, h in SIZES]
+            cells = [cell(rows[(name, user, w, h)]) if (name, user, w, h) in rows else "–"
+                     for w, h in columns]
             lines.append(f"| {name} | {user} | " + " | ".join(cells) + " |")
     lines += ["", "## Details", ""]
     for (name, user, w, h), r in rows.items():

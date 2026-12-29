@@ -14,6 +14,7 @@ When you start a new conversation, a notice explains that the built-in chat is i
 - **Message detail** — Each assistant message has an info icon (ⓘ). Click it to see the token counts, response duration, and output speed for that reply.
 - **Copy reply** — The copy icon under each assistant reply copies that reply as Markdown.
 - **Copy conversation** — The copy icon in the top-right corner of the chat area copies the whole conversation as Markdown: each message with its time (UTC), and the model name on each reply. Attached documents appear only as their `[Document: name]` line, and thinking text and errors are left out. The icon is greyed out while the chat is empty.
+- **Short windows and zoom** — On this page an announcement banner is shown in a compact size. When the browser window is at least about 480 pixels tall in page pixels, the message box and **Send** button stay on screen without scrolling. On a shorter desktop window the page scrolls instead: scroll down past the header and banner to reach the chat, which then fills the window with the message box at the bottom. Zooming in makes the window shorter in page pixels, so whether a given zoom level (for example 150% or 200%) needs scrolling depends on your screen and window size.
 
 ## Conversation Management
 

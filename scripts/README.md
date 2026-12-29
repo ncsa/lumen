@@ -45,9 +45,15 @@ BASE_URL=http://localhost:5001 uv run python scripts/smoke_test.py
 
 Audits every page at phone and tablet sizes (375×667, 768×1024, 1024×768) and at
 1280×800, signed in as the dev admin (admin mode on) and as the non-admin demo
-user (the landing page signed out). For each page and size it reports horizontal
+user (the landing page signed out). Chat, Help and the config editor
+(`admin-config`) are also audited at the sizes a 1920×1080 screen at 150% Windows
+scaling leaves for the page when zoomed: about 1280×600, 853×400 at 150% browser
+zoom and 640×300 at 200%. For each page and size it reports horizontal
 overflow and names the elements causing it; on chat it also checks that the input
-bar is fully visible without scrolling, and at 768 and up that the sidebar and
+bar is fully visible without scrolling. On desktop windows shorter than 30rem
+(853×400 and 640×300) these pages scroll to the input bar by design, so there the
+check passes when the page scrolls and the bar is fully visible after scrolling
+to it. At 768 and up it also checks that the sidebar and
 message pane keep their widths when a long thinking block and answer are added
 (with the conversation list empty and with conversations). It writes `report.md` (a pass/fail table)
 and full-page screenshots to `responsive-audit/` (git-ignored) and exits 1 if
@@ -63,6 +69,23 @@ ONLY=chat,models CONFIG_YAML=./dev.config.yaml uv run python scripts/responsive_
 
 Override defaults with `BASE_URL`, `OUTPUT_DIR`, `MODEL`, `CHROME_PATH`, and `ONLY`
 (comma-separated page names from the report).
+
+The audit measures the app running at `BASE_URL`, so the announcement banner shows
+only when that app has one. To audit with the banner, set `app.announcement` in the
+dev config that the running app and the audit share (the same `CONFIG_YAML`),
+restart the app, and run the audit again:
+
+```yaml
+app:
+  announcement: Scheduled maintenance on Friday from 6 to 8 pm.
+```
+
+```bash
+ONLY=chat,help,admin-config CONFIG_YAML=./dev.config.yaml uv run python scripts/responsive_check.py
+```
+
+Run it once without the announcement and once with it, in each theme you ship
+(`app.theme`), since the header and banner heights differ between themes.
 
 ## screenshots.py
 
