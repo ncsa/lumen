@@ -13,7 +13,12 @@ over that default too.
 Renders the chart with `helm template`; the helm check (skip locally, fail in CI)
 lives in test_chart_migration, whose helpers this module reuses.
 """
-from tests.unit.test_chart_migration import _deployment, _init, _job, _render
+import re
+
+import yaml
+
+from lumen.services.config_watcher import DEFAULT_GITHUB_URL
+from tests.unit.test_chart_migration import CHART, _deployment, _init, _job, _render
 
 _DEFAULT_SECURITY_CONTEXT = {
     "runAsNonRoot": True,
@@ -98,3 +103,43 @@ def test_pod_security_context_defaults_to_runtime_default_seccomp():
 def test_partial_pod_security_context_is_merged_over_the_default():
     for name, pod in _app_pods(_render({"podSecurityContext.fsGroup": "65532"})).items():
         assert pod["securityContext"] == {**_DEFAULT_POD_SECURITY_CONTEXT, "fsGroup": 65532}, name
+
+
+def _config(docs):
+    return yaml.safe_load(docs[("Secret", "rel-lumen-config")]["stringData"]["config.yaml"])
+
+
+def test_github_url_defaults_to_the_app_default():
+    assert _config(_render())["app"]["github_url"] == DEFAULT_GITHUB_URL
+
+
+def test_github_url_reaches_config_yaml():
+    config = _config(_render({"config.githubUrl": "https://git.example.com/lumen"}))
+    assert config["app"]["github_url"] == "https://git.example.com/lumen"
+
+
+def test_empty_github_url_is_left_out_of_config_yaml():
+    # The app then falls back to its own default.
+    assert "github_url" not in _config(_render({"config.githubUrl": ""}))["app"]
+
+
+def _unread_paths(node, path, templates):
+    """Value paths under `path` that no template reads.
+
+    A value is read when its own path appears, or when an ancestor is read whole
+    (for example `toYaml .Values.redis.resources`).
+    """
+    if re.search(re.escape(path) + r"(?![\w.])", templates):
+        return []
+    if isinstance(node, dict) and node:
+        return [p for key, value in node.items() for p in _unread_paths(value, f"{path}.{key}", templates)]
+    return [path]
+
+
+def test_every_redis_value_is_read_by_a_template():
+    """A redis.* value that no template reads is a setting that silently does nothing."""
+    values = yaml.safe_load((CHART / "values.yaml").read_text())
+    templates = "\n".join(p.read_text() for p in (CHART / "templates").rglob("*") if p.is_file())
+    # `(.Values.redis.persistence).size` reads the same value as `.Values.redis.persistence.size`.
+    templates = re.sub(r"\((\.Values[\w.]*)\)\.", r"\1.", templates)
+    assert _unread_paths(values["redis"], ".Values.redis", templates) == []

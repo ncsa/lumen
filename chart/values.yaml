@@ -72,8 +72,12 @@ config:
   name: "Lumen"
   # -- Application tagline shown in the UI
   tagline: "Illuminating AI"
-  # -- Announcement banner text (plain text or markdown)
+  # -- Announcement banner shown on every page. HTML is allowed but sanitized to
+  # an allowlist of tags (links, emphasis, lists and the like); it is not Markdown.
   announcement: ""
+  # -- GitHub link shown in the navbar and on the help page. Must start with
+  # http:// or https://; anything else is ignored with a warning.
+  githubUrl: "https://github.com/ncsa/lumen"
   # -- LLMHub URL linked from the Models page for launching unlisted models (empty hides the link)
   llmhubUrl: ""
   # -- List of admin email addresses
@@ -245,7 +249,7 @@ oauth2:
 
 # -- Name of a pre-existing Secret containing app credentials.
 # Must have keys: secret-key, encryption-key, oauth2-client-id, oauth2-client-secret.
-# Optionally also: database-url, redis-url.
+# Optionally also: database-url.
 existingSecret: ""
 
 ## PostgreSQL -----------------------------------------------------------------------
@@ -289,10 +293,8 @@ redis:
   # -- Container image. Pin to a specific patch version for production.
   image: "redis:7.4-alpine"
   # -- External Redis URL when redis.enabled=false. e.g. redis://:password@host:6379/0
+  # The URL is written into the config Secret as rate_limiting.storage_url.
   url: ""
-  # -- Existing Secret containing the redis URL instead of redis.url
-  existingSecret: ""
-  existingSecretKey: "redis-url"
   port: 6379
   auth:
     enabled: false

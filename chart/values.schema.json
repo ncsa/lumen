@@ -110,6 +110,7 @@
         "name": { "type": "string" },
         "tagline": { "type": "string" },
         "announcement": { "type": "string" },
+        "githubUrl": { "type": "string" },
         "llmhubUrl": { "type": "string" },
         "emailThemes": { "type": "object" },
         "logs": {
@@ -256,8 +257,6 @@
         "enabled": { "type": "boolean" },
         "image": { "type": "string" },
         "url": { "type": "string" },
-        "existingSecret": { "type": "string" },
-        "existingSecretKey": { "type": "string" },
         "port": { "type": "integer" },
         "auth": {
           "type": "object",
