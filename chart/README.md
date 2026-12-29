@@ -197,10 +197,12 @@ models:
 | `config.encryptionKey` | `""` | API key hashing secret |
 | `config.debug` | `false` | Flask debug mode |
 | `config.diagnostics` | `true` | Stack-capturing DB/context diagnostics surfaced via `/metrics/debug`; set `false` to remove the per-request capture overhead |
+| `config.announcement` | `""` | Banner shown on every page; HTML sanitized to an allowlist of tags, not Markdown |
+| `config.githubUrl` | `https://github.com/ncsa/lumen` | GitHub link in the navbar and on the help page (`app.github_url`); must start with `http://` or `https://`, otherwise the app logs a warning and keeps the default |
 | `config.llmhubUrl` | `""` | LLMHub URL linked from the Models page for launching unlisted models; empty hides the link |
 | `config.admins` | `[]` | Admin email addresses |
 | `config.configEditor` | `false` | Allow editing config.yaml from the `/admin/config` UI (read-only by default since the chart manages the config) |
-| `config.defaults.models.ackMessage` | `""` | Global acknowledgement message for `needsAck` models without their own |
+| `config.defaults.models.ackMessage` | `""` | Global acknowledgement message for `needs_ack` models without their own |
 | `config.defaults.tokens.max` / `refresh` / `starting` | `0` | Fallback coin pool for entities with no UI-set limit and no group pool |
 | `config.rateLimiting.chat` | `""` | Rate limit per key for chat, completions and messages; empty uses the deprecated `limit` if set, else `"30 per minute"`. This and the three keys below must be empty or a flask-limiter rate such as `"120 per minute"` or `"10/second; 500/hour"`, or `helm template` fails |
 | `config.rateLimiting.embedding` | `""` | Rate limit per key for `/v1/embeddings`; empty uses the chat value in its own bucket |
@@ -224,8 +226,7 @@ models:
 | `postgresql.url` | `""` | External PostgreSQL URL (when enabled=false); the database must run TimescaleDB |
 | `postgresql.existingSecret` | `""` | Secret containing database URL (when enabled=false); the database must run TimescaleDB |
 | `redis.enabled` | `false` | Deploy bundled Redis |
-| `redis.url` | `""` | External Redis URL (when enabled=false) |
-| `redis.existingSecret` | `""` | Secret containing redis URL (when enabled=false) |
+| `redis.url` | `""` | External Redis URL (when enabled=false), written into the config Secret as `rate_limiting.storage_url` |
 | `ingress.enabled` | `false` | Enable standard Ingress |
 | `ingress.host` | `""` | Ingress hostname |
 | `gateway.enabled` | `false` | Enable Gateway API HTTPRoute |
@@ -255,7 +256,7 @@ securityContext:
 Every install, upgrade and rollback creates a Job, `<fullname>-migrate-<revision>`, that runs the image's `upgrade` mode (`flask upgrade`) and exits:
 
 1. all Alembic migrations up to the image's head, including the automatic usage-stats cutover;
-2. the post-migration data steps — in 2.3.0, a backfill of every month of `request_logs` that is missing from (or only partly in) the `request_counts_hourly_by_entity` continuous aggregate. On a database where the aggregate is complete this is two indexed probes per month and refreshes nothing.
+2. the post-migration data steps: a backfill of every month of `request_logs` that is missing from (or only partly in) any of the five continuous aggregates behind the `/usage` charts: `request_counts_hourly_by_entity`, `request_counts_daily_by_entity`, `request_counts_hourly`, `request_counts_hourly_total` and `request_counts_daily`. On a database where the aggregates are complete this is two indexed probes per month for each aggregate and refreshes nothing.
 
 The Job uses the same image, environment, config Secret and `wait-for-db` initContainer as the app. Its name carries the release revision because a Job cannot be changed once created, so a config-only `helm upgrade` also runs a new Job (cheap when there is nothing to migrate or backfill). Helm deletes the previous revision's Job when it creates the new one; if that Job is still running, its pod is stopped mid-run, and the new Job resumes the work. `helm rollback` re-applies the stored manifest of the revision you roll back to, so after a rollback the Job carries that older revision number, not the new one.
 
@@ -284,5 +285,5 @@ The chart runs it as a CronJob, `<fullname>-stats-check` (the fullname is shorte
 ## Notes
 
 - **Redis and multi-replica**: With `replicaCount > 1`, configure Redis so rate-limit state is shared across pods.
-- **External secrets for Redis**: If using `redis.existingSecret`, also set `redis.url` so it appears in the config. Without the URL, rate limiting falls back to in-memory.
+- **Redis URL and secrets**: The chart has no Secret reference for the Redis URL; it writes `redis.url` (or the bundled Redis URL) into the config Secret as `rate_limiting.storage_url`. That config Secret is chart-managed, so the URL, including any password, is stored in a Kubernetes Secret, not a ConfigMap. Without a URL, rate limiting falls back to in-memory. The app-level `existingSecret` carries the app credentials and optionally `database-url`, not a Redis URL.
 - **Chat upload limits**: The chart has no values for `chat.upload` (`max_size_mb`, `max_text_chars`, `allowed_extensions`); the generated config.yaml omits the section and the application defaults apply (10 MB, 100,000 characters). Set them through `config.extraConfig` if you need different limits.
