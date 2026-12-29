@@ -202,9 +202,16 @@ def _deny_request(req: AuthRequest, reason: str, from_status: str = "pending") -
     if result.rowcount == 0:
         db.session.rollback()
         return False
-    target = g.get("entity") or (db.session.get(Entity, req.entity_id) if req.entity_id else None)
+    if from_status == "pending":
+        target = g.get("entity") or (db.session.get(Entity, req.entity_id) if req.entity_id else None)
+        actor = None
+    else:
+        # A refusal of an approved request at /oauth/token is automatic: it belongs
+        # to the approver, never to whoever's cookie came along with the poll.
+        target = db.session.get(Entity, req.entity_id) if req.entity_id else None
+        actor = SYSTEM
     if target is not None:
-        record_audit(target, "oauth_consent", None, "denied", note=f"{req.flow}, {req.client_id}")
+        record_audit(target, "oauth_consent", None, "denied", note=f"{req.flow}, {req.client_id}", actor=actor)
     db.session.commit()
     return True
 
@@ -781,7 +788,7 @@ def _mint(req: AuthRequest, polled_at=None):
             .values(revoked_at=now, revoked_by_entity_id=req.entity_id)
         ).rowcount:
             record_audit(stale, "revoked_at", None, now, note="via OAuth", actor=approver)
-    approver_email = approver.email if approver is not None else None
+    approver_email = approver.email
     db.session.commit()
     # approved_by tells the CLI whose account approved, closing the "someone
     # else approved my request with their account" confusion described in the

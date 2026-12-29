@@ -143,7 +143,7 @@ The project is looked up only once the user has signed in, so the device-flow re
 
 When the rule refuses a request, the browser shows an error page with HTTP **403**, and no key is minted. The rule is checked when the consent page opens, again on approval, and once more when your app collects the key, so a member removed in between is refused too.
 
-A deactivated account that opens `/device` or the consent page is sent to the login page and cannot approve or deny. If the approving account is deactivated after approving, no key is minted, personal or project.
+A deactivated account that opens `/device` or the consent page at `/oauth/authorize` is sent to the login page and cannot approve or deny. If the approving account is deactivated after approving, no key is minted, personal or project.
 
 When Lumen refuses a request for one of these reasons, no key is minted, and in the device flow the next poll of `/oauth/token` returns `400 {"error": "access_denied", "error_description": "…"}` with the reason:
 

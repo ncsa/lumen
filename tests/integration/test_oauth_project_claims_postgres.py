@@ -140,6 +140,7 @@ def test_project_key_refused_when_approver_deactivated_before_claim(claims_app):
     """Approve a project key, deactivate the approver, then claim: no key under the project."""
     from lumen.extensions import db
     from lumen.models.api_key import APIKey
+    from lumen.models.audit_log import AuditLog
     from lumen.models.auth_request import AuthRequest
     from lumen.models.entity import Entity
 
@@ -168,3 +169,8 @@ def test_project_key_refused_when_approver_deactivated_before_claim(claims_app):
         req = db.session.execute(select(AuthRequest).where(AuthRequest.user_code == body["user_code"])).scalar_one()
         assert (req.status, req.denial_reason) == ("denied", "the approving account is deactivated")
         assert db.session.scalar(select(func.count(APIKey.id)).where(APIKey.entity_id == project_id)) == 0
+        denied = db.session.execute(
+            select(AuditLog).where(AuditLog.key == "oauth_consent", AuditLog.new_value == "denied",
+                                   AuditLog.target_ref == entity_uuid(claims_app, approver_id))
+        ).scalars().all()
+        assert [(r.target, r.actor_entity_id, r.note) for r in denied] == [("user", None, "device, lumen-cli")]

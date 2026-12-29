@@ -878,11 +878,12 @@ def _deactivate(app, entity_id):
         db.session.commit()
 
 
-def _denied_audit_rows(app, user_uuid):
+def _denied_audit_rows(app):
+    """(target, target_ref, actor_entity_id, note) of every denied oauth_consent row."""
     with app.app_context():
-        return [(r.new_value, r.note) for r in db.session.execute(
-            select(AuditLog).where(AuditLog.target_ref == user_uuid, AuditLog.key == "oauth_consent")
-        ).scalars() if r.new_value == "denied"]
+        return [(r.target, r.target_ref, r.actor_entity_id, r.note) for r in db.session.execute(
+            select(AuditLog).where(AuditLog.key == "oauth_consent", AuditLog.new_value == "denied")
+        ).scalars()]
 
 
 @pytest.mark.parametrize("with_code", [False, True])
@@ -911,7 +912,23 @@ def test_approver_deactivated_before_claim_gets_access_denied(client, auth_clien
     assert (req.status, req.denial_reason) == ("denied", DEACTIVATED)
     with app.app_context():
         assert db.session.execute(select(APIKey)).scalars().all() == []
-    assert _denied_audit_rows(app, test_user["uuid"]) == [("denied", "device, lumen-cli")]
+    assert _denied_audit_rows(app) == [("user", test_user["uuid"], None, "device, lumen-cli")]
+
+
+def test_deactivation_denial_is_never_attributed_to_the_collector(client, auth_client, app, test_user):
+    """Approved as A, polled with B's cookie: the denied row targets A, with the system as actor."""
+    body = _issue(client).get_json()
+    assert _approve(app, auth_client, body["user_code"]).status_code == HTTPStatus.OK
+    _deactivate(app, test_user["id"])
+    collector_id = new_user(app, "collector@example.com")
+    collector = app.test_client()
+    with collector.session_transaction() as sess:
+        sess["entity_uuid"] = entity_uuid(app, collector_id)
+    token = _poll(collector, body)
+    assert token.get_json() == {"error": "access_denied", "error_description": DEACTIVATED}
+    rows = _denied_audit_rows(app)
+    assert rows == [("user", test_user["uuid"], None, "device, lumen-cli")]
+    assert entity_uuid(app, collector_id) not in {r[1] for r in rows}
 
 
 def test_approver_deactivated_before_claim_keeps_existing_key(client, auth_client, app, test_user):
