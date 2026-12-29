@@ -583,3 +583,35 @@ def test_model_endpoint(app, test_model):
         db.session.commit()
         db.session.refresh(ep)
         return {"id": ep.id, "model_config_id": ep.model_config_id, "healthy": ep.healthy}
+
+
+def stream_effective(entity_id, model_config_id):
+    """The coin pool limit the chat view hands send_message_stream as ``effective``.
+
+    The view takes it from ``check_coin_budget``; None for an anonymous stream.
+    Call inside an app context.
+    """
+    from lumen.services.llm import check_coin_budget
+    if entity_id is None:
+        return None
+    return check_coin_budget(entity_id, model_config_id).effective
+
+
+def stream_args(model_name="test-model", entity_id=None):
+    """``resolved`` and ``effective`` for send_message_stream, as the chat view builds them.
+
+    ``resolved`` is ``stream_target`` over the model's first healthy active
+    endpoint. Call inside an app context; use as ``**stream_args(...)``.
+    """
+    from sqlalchemy import select
+
+    from lumen.extensions import db
+    from lumen.models.model_config import ModelConfig
+    from lumen.models.model_endpoint import ModelEndpoint
+    from lumen.services.llm import stream_target
+    config = db.session.execute(select(ModelConfig).filter_by(model_name=model_name)).scalar_one()
+    endpoint = db.session.execute(
+        select(ModelEndpoint).filter_by(model_config_id=config.id, active=True, healthy=True)
+        .order_by(ModelEndpoint.id)
+    ).scalars().first()
+    return {"resolved": stream_target(config, endpoint), "effective": stream_effective(entity_id, config.id)}

@@ -15,10 +15,17 @@ from lumen.extensions import db
 from lumen.models.model_config import ModelConfig
 from lumen.models.model_endpoint import ModelEndpoint
 from lumen.models.request_log import RequestLog
+from lumen.services import model_cache
 from lumen.services.health import check_all_endpoints
-from lumen.services.llm import get_next_endpoint
 from lumen.services.metrics_snapshot import refresh_snapshot
 from lumen.timeutils import utcnow
+
+
+def _next_url(app, model_id):
+    """URL of the endpoint the router picks next, from a snapshot of what is committed now."""
+    model_cache.refresh(app)
+    selected = model_cache.next_endpoint(model_id)
+    return selected.url if selected else None
 
 
 def _config(*urls):
@@ -103,7 +110,7 @@ def test_duplicate_url_reduction_retires_every_stale_row(app, admin_client):
         assert [(ep.url, ep.active, ep.healthy) for ep in rows] == [
             (a, True, True), (b, True, True), (b, False, False),
         ]
-        assert {get_next_endpoint(model_id).url for _ in range(4)} == {a, b}
+        assert {_next_url(app, model_id) for _ in range(4)} == {a, b}
 
         # Remove B entirely: both duplicate rows retire and stay retired.
         sync_models_from_yaml(_config(a), "reload")
@@ -118,7 +125,7 @@ def test_duplicate_url_reduction_retires_every_stale_row(app, admin_client):
         assert [(ep.url, ep.active, ep.healthy) for ep in rows] == [
             (a, True, True), (b, False, False), (b, False, False),
         ]
-        assert {get_next_endpoint(model_id).url for _ in range(4)} == {a}
+        assert {_next_url(app, model_id) for _ in range(4)} == {a}
 
     detail = admin_client.get("/models/retirement-model")
     assert detail.status_code == HTTPStatus.OK
@@ -141,8 +148,7 @@ def test_retired_endpoint_is_excluded_from_live_consumers(app, admin_client, adm
         db.session.commit()
         model_id = model.id
         for _ in range(3):
-            selected = get_next_endpoint(model_id)
-            assert (selected.url if selected else None) == (a if active_healthy else None)
+            assert _next_url(app, model_id) == (a if active_healthy else None)
         assert [ep.url for ep in _fetch_model_context(admin_user["id"])[1][model_id]] == [a]
         assert refresh_snapshot().endpoint_health == (("retirement-model", a, active_healthy),)
 
@@ -256,8 +262,9 @@ def test_watcher_retries_failed_removal_sync_until_it_converges(
         rows = db.session.scalars(select(ModelEndpoint).order_by(ModelEndpoint.id)).all()
         assert [(ep.url, ep.active, ep.healthy) for ep in rows] == [(a, True, True), (b, False, False)]
         model_id = db.session.scalar(select(ModelConfig.id).filter_by(model_name="retirement-model"))
-    for _ in range(4):
-        assert get_next_endpoint(model_id).url == a
+    with app.app_context():
+        for _ in range(4):
+            assert _next_url(app, model_id) == a
 
     detail = admin_client.get("/models/retirement-model")
     assert detail.status_code == HTTPStatus.OK

@@ -298,12 +298,11 @@ Core proxy logic. Key functions:
 
 | Function | Purpose |
 |---|---|
-| `get_next_endpoint(model)` | Round-robin load balancing across healthy endpoints only |
 | `bulk_model_access_info(entity, models)` | Batch-resolve access + consent for many models in O(n) DB queries |
 | `get_model_access_status(entity, model)` | Access resolution: disabled/expired → no owner (public) → entity is owner |
 | `check_coin_budget(entity)` | Validate balance > 0 before forwarding; respects unlimited (-2) and blocked (0) sentinels |
 | `subtract_coins(entity, cost)` | Decrement `EntityBalance.coins_left`; uses `SELECT ... FOR UPDATE` |
-| `send_message_stream()` | Wraps OpenAI SDK streaming as SSE; accumulates token counts for post-request accounting |
+| `send_message_stream()` | Wraps OpenAI SDK streaming as SSE for the endpoint the view picked with `model_cache.next_endpoint()` (round-robin across healthy endpoints only); accumulates token counts for post-request accounting |
 | `update_stats()` | Insert the `RequestLog` row and increment `APIKey` counters; increment `ModelStat` / `EntityStat` only before the stats cutover (afterwards the stats fold adds them) |
 
 ### Background Workers

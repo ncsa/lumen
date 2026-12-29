@@ -1,7 +1,6 @@
 import logging
 import math
 import sys
-import threading
 import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -29,12 +28,10 @@ from lumen.models.group import Group
 from lumen.models.group_limit import GroupLimit
 from lumen.models.group_member import GroupMember
 from lumen.models.model_config import ModelConfig
-from lumen.models.model_endpoint import ModelEndpoint
 from lumen.models.model_stat import ModelStat
 from lumen.models.request_log import RequestLog
 from lumen.services.cost import calculate_cost, usage_tokens
 from lumen.services.crypto import cache_salt_for_entity
-from lumen.services.model_resolver import resolve_model_config
 from lumen.services.stats_cutover import cached_cutover_at
 from lumen.services.wsgi_disconnect import (
     SEND_BLOCKED_ENVIRON_KEY,
@@ -381,23 +378,6 @@ def _model_access_info(entity_id: int, model_config_id: int, model_config=None) 
     if model_config is None:
         return bulk_model_access_info(entity_id, [model_config_id])
     return _access_info(entity_id, {model_config_id: model_config})
-
-
-_rr_counters: dict = {}
-_rr_lock = threading.Lock()
-
-
-def get_next_endpoint(model_config_id: int):
-    """Return the next healthy endpoint for a model using round-robin, or None."""
-    endpoints = db.session.execute(
-        select(ModelEndpoint).filter_by(model_config_id=model_config_id, active=True, healthy=True).order_by(ModelEndpoint.id)
-    ).scalars().all()
-    if not endpoints:
-        return None
-    with _rr_lock:
-        idx = _rr_counters.get(model_config_id, 0) % len(endpoints)
-        _rr_counters[model_config_id] = idx + 1
-    return endpoints[idx]
 
 
 class StreamTarget(NamedTuple):
@@ -1278,26 +1258,22 @@ def send_message_stream(
     model: str,
     entity_id: int = None,
     source: str = "chat",
-    effective=_UNSET,
-    model_config_id: int = None,
-    resolved: StreamTarget = None,
+    *,
+    effective,
+    resolved: StreamTarget,
 ):
     """Stream messages to LLM. Yields (chunk_text, None) for each token, then (None, result_dict).
 
     ``effective`` is the coin pool limit already resolved during preflight; it is
     threaded to subtract_coins to avoid re-resolving it after the stream completes.
 
-    ``model_config_id`` carries the authorized canonical model already resolved
-    during preflight. When set, it is used to load the config instead of
-    re-resolving ``model``, so a config reload that retargets an alias after the
-    view's access check can never route or bill this request against a different
-    (possibly private) model. ``model`` is still used for display/error strings.
-
     ``resolved`` is the model and endpoint the view already picked, as a
-    StreamTarget. When set, the generator does no model or endpoint lookup at
-    all, so it checks out no DB connection before the first token. Without it,
-    the generator resolves them itself (by ``model_config_id``, else by name)
-    and re-checks there that the model is still active.
+    StreamTarget (``stream_target`` over the ``model_cache.next_endpoint()``
+    snapshot). The generator does no model or endpoint lookup at all, so it
+    checks out no DB connection before the first token, and a config reload
+    that retargets an alias after the view's access check can never route or
+    bill this request against a different model. ``model`` is only used for
+    display/error strings.
 
     Must be *called* inside an application context (view code); the returned
     generator runs without one. Each DB phase pushes its own short-lived app
@@ -1317,31 +1293,12 @@ def send_message_stream(
     # Same reason as the disconnect Event: the arrival marks live in the WSGI
     # environ and only the view can reach them.
     timing = capture_request_timing()
-    return _send_message_stream(app, messages, model, entity_id, source, effective, disconnected, timing, model_config_id, resolved)
+    return _send_message_stream(app, messages, model, entity_id, source, disconnected, timing,
+                                effective=effective, resolved=resolved)
 
 
-def _send_message_stream(app, messages, model, entity_id, source, effective, disconnected, timing, model_config_id,
-                         resolved):
+def _send_message_stream(app, messages, model, entity_id, source, disconnected, timing, *, effective, resolved):
     with app.app_context():
-        if resolved is None:
-            if model_config_id is not None:
-                config = db.session.get(ModelConfig, model_config_id)
-                if config is None or not config.active:
-                    raise ValueError(f"Unknown or inactive model: {model}")
-            else:
-                config = resolve_model_config(model)
-                if config is None:
-                    raise ValueError(f"Unknown or inactive model: {model}")
-
-            endpoint = get_next_endpoint(config.id)
-            if endpoint is None:
-                observe_rejection_quietly("no_healthy_endpoint", source, model)
-                raise RuntimeError(f"No healthy endpoints for model '{model}'")
-
-            # Extract all scalars from ORM objects before the context exits. The
-            # streaming LLM call can take minutes; the context teardown releases the
-            # session (and its pool connection) before the first token is awaited.
-            resolved = stream_target(config, endpoint)
         remote_model, ep_url, ep_api_key, ep_id, mc_id, mc_in_cost, mc_out_cost, mc_cached_cost, mc_write_cost = resolved
         # Derive the per-entity prefix-cache salt while a context is current;
         # the create() call below runs context-free (no current_app). See #36.
