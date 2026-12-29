@@ -8,6 +8,8 @@ from bs4 import BeautifulSoup
 @pytest.fixture
 def csrf_client(app, test_user):
     """Authenticated test client with CSRF protection enabled."""
+    missing = object()
+    previous = app.config.get("WTF_CSRF_ENABLED", missing)
     app.config["WTF_CSRF_ENABLED"] = True
     try:
         client = app.test_client(use_cookies=True)
@@ -18,7 +20,10 @@ def csrf_client(app, test_user):
             sess["gravatar_hash"] = test_user["gravatar_hash"]
         yield client
     finally:
-        app.config["WTF_CSRF_ENABLED"] = False
+        if previous is missing:
+            app.config.pop("WTF_CSRF_ENABLED", None)
+        else:
+            app.config["WTF_CSRF_ENABLED"] = previous
 
 
 def _extract_csrf_token(resp):
