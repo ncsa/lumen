@@ -113,24 +113,32 @@ Following rules are here to help the AI avoid the same mistakes again:
 - Any new, changed or removed official API endpoint (under `/v1/`) must be reflected in `docs/swagger.yaml`, including its `x-access` classes (`public`, `monitor`, `normal`, `admin`) and the same classes in words at the start of its `description`. Browser callback routes are not listed. `tests/unit/test_swagger.py` and the `openapi` lint job enforce this.
 - updates to config file should be reflected in the helm chart values.yaml and values.schema.json.
 
-## 6. Accessibility (WCAG 2.1 AA)
+## 6. Accessibility (WCAG 2.2 AA)
 
-**All HTML must be WCAG 2.1 AA compliant. This is not optional.**
+**All HTML must be WCAG 2.2 AA compliant. This is not optional.**
 
 You must have tests that check the code for compliance, and these tests must pass.
 
 When writing or modifying HTML/JS:
+- **Landmarks:** Every page in every theme (`default`, `illinois`, `uic`, `uis`) must expose `banner` (`<header>` or `role="banner"`), `main` (`<main>`), and `contentinfo` (`<footer>` or `role="contentinfo"`) landmarks (WCAG 2.4.1). Do not assume third-party web components expose landmarks without verifying.
 - **ARIA labels:** Every interactive element needs an accessible name. Icon-only buttons (`✕`, `☰`, `←`, `ⓘ`) require `aria-label`. Never rely on `title` alone.
 - **Form labels:** Every `<input>`, `<select>`, and `<textarea>` must have an associated `<label>` with a `for`/`id` pair. Use `class="visually-hidden"` if the label should not be visible. Placeholder text is not a label substitute.
 - **Modals:** Add `aria-labelledby` pointing to the modal title's `id`. Close buttons need `aria-label="Close"`.
 - **Dynamic content:** Use `aria-live="polite"` (or `role="log"`) for areas updated via JS (chat messages, status results). Use `role="alert" aria-live="assertive"` for error/success feedback.
 - **Keyboard access:** If an element has a click handler, it must also be focusable (`tabindex="0"`) with a `keydown` handler for Enter/Space, or use a native `<button>`/`<a>`. Hover-only visibility must also trigger on `:focus`.
-- **Color contrast:** Normal text needs 4.5:1 minimum. Do not use UIUC orange (`#e84a27`) as a background with white text (only 3.0:1). Use `#b5300c` or darker. Verify with a contrast checker.
-- **Headings:** Maintain proper hierarchy (h1 → h2 → h3). Never skip from h1 to h5.
+- **Focus indicator:** Every focusable control must show a distinct focus ring (`outline` or `box-shadow`) on `:focus-visible` across all browsers (WCAG 2.4.7). Never remove focus outlines without a high-contrast replacement, and never rely on background darkening alone.
+- **Color contrast:** Normal text needs 4.5:1 minimum, and large text, UI components, and focus indicators need 3:1 (WCAG 1.4.3, 1.4.11) in every theme. Do not use UIUC orange (`#e84a27`) as a background with white text (only 3.0:1); use `#b5300c` or darker. Watch out for `.text-muted`, `.text-white-50`, badges, code blocks, help pages, and disabled/revoked table rows. Verify with axe-core / a contrast checker.
+- **Headings:** Every page must have an `<h1>` (use `class="visually-hidden"` when the layout has no visible title, e.g., Chat) and maintain sequential hierarchy (`h1` → `h2` → `h3`) without skipping levels (WCAG 1.3.1, 2.4.6).
 - **Tables:** Data tables need `<caption>` (use `class="visually-hidden"` if needed). Empty `<th>` cells for action columns need `<span class="visually-hidden">Actions</span>`.
 - **Emoji as content:** Wrap meaningful emoji in `<span role="img" aria-label="description">`.
-- **Skip navigation:** SkipTo.js is loaded in `base.html` and `landing.html` from its CDN (`skipto-landmarks-headings.github.io/page-script-5`). Do not remove it.
+- **Skip navigation:** SkipTo.js is loaded in `base.html` and `landing.html` from its CDN (`skipto-landmarks-headings.github.io/page-script-5`). Do not remove it. The focused skip-to-main-content control must render visibly with non-empty text inside the viewport on both desktop and phones (`375×667`) (WCAG 2.4.1).
 - **Timed content:** Auto-dismiss timers must be at least 20 seconds and pause on hover/focus (WCAG 2.2.1).
-- **Overflow:** Never use `overflow:hidden` on scrollable content containers — use `overflow:auto` to prevent clipping at zoom.
+- **Overflow & zoom:** Never use `overflow:hidden` on scrollable content containers — use `overflow:auto` to prevent clipping at zoom. Pages—especially `fill-viewport` layouts (Chat, Help, Config)—must remain usable at 150%–200% zoom and with an active announcement banner so primary controls (such as Chat's message input and Send button) stay visible or reachable by scrolling, never clipped off screen (WCAG 1.4.10).
 - **Focus management:** After JS changes page content (loading data, deleting items), move focus to a logical target (e.g., input field, action button).
+- **Focus not obscured:** Focused elements must not be completely hidden by sticky headers, footers, banners, or overlays (WCAG 2.4.11). Use `scroll-margin-top`/`scroll-margin-bottom` as needed so keyboard focus stays visible.
+- **Dragging alternatives:** Any interaction that uses dragging (reordering, sliders, resize handles) must also have a single-pointer click/tap alternative unless dragging is essential (WCAG 2.5.7).
+- **Target size:** Interactive controls must be at least 24×24 CSS px, or have enough spacing so a 24px circle centered on the target does not overlap another target; inline links in text are exempt (WCAG 2.5.8).
+- **Consistent help:** Help links and support mechanisms shown across multiple pages must appear in the same relative order on every page (WCAG 3.2.6).
+- **Redundant entry:** Do not require users to re-enter information already supplied in the same multi-step flow; pre-fill or let them select it unless re-entry is essential for security (WCAG 3.3.7).
+- **Accessible authentication:** Auth and device-code flows must allow paste and password managers/autocomplete, and must not rely solely on cognitive tests without an accessible alternative (WCAG 3.3.8).
 - **Active/selected state:** Never convey state through color alone. Combine with a border, icon, bold, or `aria-selected`/`aria-current`.

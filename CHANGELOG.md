@@ -19,6 +19,7 @@ All notable changes to Lumen will be documented in this file.
 
 ### Fixed
 - Admin coin-pool edits reject `NaN` and `Infinity` with a 400 validation error instead of raising a 500.
+- Chat icon buttons (message details, copy, remove conversation, remove attachment) and the Models row toggle meet the WCAG 2.2 24×24px minimum target size, and the `/device` confirmation code input uses `autocomplete="one-time-code"` instead of `autocomplete="off"`.
 
 ## [2.5.1] - 2026-12-13
 

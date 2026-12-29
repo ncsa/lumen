@@ -6,7 +6,7 @@
 <form method="get" action="{{ url_for('oauth.device_page') }}" class="mb-4">
   <div class="mb-2" style="max-width: 16rem">
     <label for="code" class="form-label">Confirmation code</label>
-    <input class="form-control" id="code" name="code" required autocomplete="off"
+    <input class="form-control" id="code" name="code" required autocomplete="one-time-code"
            pattern="[A-Za-z0-9][A-Za-z0-9-]{6,9}" placeholder="BCDF-GHJK">
   </div>
   <button type="submit" class="btn btn-primary">Continue</button>
