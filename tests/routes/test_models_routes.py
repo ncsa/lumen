@@ -378,6 +378,24 @@ def test_model_readme_strips_front_matter(app, auth_client, test_model, monkeypa
     assert urls == ["https://huggingface.co/org/Some-Model/raw/main/README.md"]
 
 
+def test_model_readme_releases_db_connection_before_fetch(app, auth_client, test_model, monkeypatch):
+    """The Hugging Face request runs without a pooled connection."""
+    from lumen.blueprints.models_page import routes
+    from lumen.extensions import db
+    _set_model_url(app, test_model["id"], "https://huggingface.co/org/Some-Model")
+    with app.app_context():
+        pool = db.engine.pool
+
+    def fake_get(url, timeout):
+        assert pool.checkedout() == 0, "DB connection held across the Hugging Face request"
+        return _FakeReadme("---\nlicense: mit\n---\n# Title\n")
+
+    monkeypatch.setattr(routes.http_requests, "get", fake_get)
+    resp = auth_client.get(f"/models/{test_model['model_name']}/readme")
+    assert resp.status_code == HTTPStatus.OK
+    assert resp.get_data(as_text=True) == "# Title\n"
+
+
 def test_model_readme_without_front_matter_is_returned_unchanged(app, auth_client, test_model, monkeypatch):
     _set_model_url(app, test_model["id"], "https://huggingface.co/org/Some-Model")
     # Starts with "---" but never closes it: nothing is stripped.

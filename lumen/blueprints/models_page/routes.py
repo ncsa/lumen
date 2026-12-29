@@ -275,7 +275,9 @@ def detail(model_name):
 @login_required
 def model_readme(model_name):
     config, _ = _visible_model_or_404(model_name)
-    parsed = urlparse(config.url or "")
+    url = config.url or ""
+    db.session.remove()  # return connection to pool before the Hugging Face request
+    parsed = urlparse(url)
     if parsed.netloc != "huggingface.co":
         return "", HTTPStatus.NOT_FOUND
     parts = parsed.path.strip("/").split("/")[:2]

@@ -791,6 +791,7 @@ def model_access_api_patch(model_name):
 def sync_model_api():
     from lumen.services.config_watcher import MASK
     from lumen.services.model_sync import sync_model
+    db.session.remove()  # return connection to pool before slow models.dev / endpoint probes
     model_def = request.get_json(force=True, silent=True)
     if not isinstance(model_def, dict):
         return jsonify({"error": "Expected a JSON object"}), HTTPStatus.BAD_REQUEST
