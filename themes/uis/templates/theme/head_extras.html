@@ -89,7 +89,8 @@
     line-height: 1;
   }
   .uis-menu-toggle:hover { background-color: #fff; color: #003366; }
-  .uis-menu-toggle:focus-visible { outline: 3px solid #c8b18b; outline-offset: 2px; }
+  /* Navy, not gold: gold on white is under the 3:1 contrast a focus indicator needs. */
+  .uis-menu-toggle:focus-visible { outline: 3px solid #003366; outline-offset: 2px; }
   /* Phones: icon only; the label stays for screen readers. */
   @media (max-width: 599.98px) {
     .uis-menu-toggle { width: 2.25rem; padding: 0; }
@@ -147,6 +148,12 @@
     .uis-nav-collapse .uis-nav-link:hover, .uis-nav-collapse .uis-nav-link:focus,
     .uis-nav-collapse .uis-nav-link-brand:hover, .uis-nav-collapse .uis-nav-link-brand:focus {
       border-left-color: #c8b18b;
+    }
+    /* The gold border alone is under 3:1 on white, so focus also gets a navy outline. */
+    .uis-nav-collapse .uis-nav-link:focus-visible,
+    .uis-nav-collapse .uis-nav-link-brand:focus-visible {
+      outline: 2px solid #003366;
+      outline-offset: -2px;
     }
   }
 
