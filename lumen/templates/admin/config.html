@@ -3,44 +3,6 @@
 {% block body_class %}fill-viewport{% endblock %}
 
 {% block content %}
-<div class="modal fade" id="removed-fields-modal" tabindex="-1" aria-labelledby="removed-fields-title" aria-modal="true" role="dialog">
-  <div class="modal-dialog">
-    <div class="modal-content">
-      <div class="modal-header">
-        <h5 class="modal-title" id="removed-fields-title">Fields will be removed</h5>
-        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-      </div>
-      <div class="modal-body">
-        <p class="mb-2">The following fields are not recognized by the editor and will be permanently removed from the config file:</p>
-        <ul id="removed-fields-list" class="mb-0 font-monospace small"></ul>
-      </div>
-      <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-        <button type="button" class="btn btn-danger" id="btn-confirm-save">Remove and save</button>
-      </div>
-    </div>
-  </div>
-</div>
-
-<div class="modal fade" id="key-clamp-modal" tabindex="-1" aria-labelledby="key-clamp-title" aria-modal="true" role="dialog">
-  <div class="modal-dialog">
-    <div class="modal-content">
-      <div class="modal-header">
-        <h5 class="modal-title" id="key-clamp-title">Existing keys will be shortened</h5>
-        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-      </div>
-      <div class="modal-body">
-        <p class="mb-2">Lowering a maximum key TTL also shortens existing keys of that type, including keys that never expire, to at most the new maximum from now. Raising it again does not restore them.</p>
-        <ul id="key-clamp-list" class="mb-0"></ul>
-      </div>
-      <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-        <button type="button" class="btn btn-danger" id="btn-confirm-key-clamp">Shorten keys and save</button>
-      </div>
-    </div>
-  </div>
-</div>
-
 <style>
   .cfg-layout { display:flex; flex:1; min-height:0; margin:0 -1.5rem 0; overflow:auto; }
   .cfg-nav { width:155px; min-width:155px; background:#f8f9fa; border-right:1px solid #dee2e6; display:flex; flex-direction:column; flex-shrink:0; }
@@ -85,7 +47,8 @@
 
   <div class="cfg-main">
     <div class="cfg-header d-flex flex-wrap align-items-baseline column-gap-3">
-      <h5 id="cfg-section-title" class="mb-0">Loading…</h5>
+      <h1 class="h4 mb-0">Config editor</h1>
+      <h2 id="cfg-section-title" class="h5 mb-0">Loading…</h2>
       <span id="cfg-section-desc" class="text-muted small"></span>
     </div>
     {% if editor_disabled %}
@@ -104,6 +67,44 @@
     </div>
     <div id="cfg-body" class="cfg-body">
       <div class="text-center text-muted py-5">Loading configuration…</div>
+    </div>
+  </div>
+</div>
+
+<div class="modal fade" id="removed-fields-modal" tabindex="-1" aria-labelledby="removed-fields-title" aria-modal="true" role="dialog">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2 class="modal-title h5" id="removed-fields-title">Fields will be removed</h2>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        <p class="mb-2">The following fields are not recognized by the editor and will be permanently removed from the config file:</p>
+        <ul id="removed-fields-list" class="mb-0 font-monospace small"></ul>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+        <button type="button" class="btn btn-danger" id="btn-confirm-save">Remove and save</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="modal fade" id="key-clamp-modal" tabindex="-1" aria-labelledby="key-clamp-title" aria-modal="true" role="dialog">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2 class="modal-title h5" id="key-clamp-title">Existing keys will be shortened</h2>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        <p class="mb-2">Lowering a maximum key TTL also shortens existing keys of that type, including keys that never expire, to at most the new maximum from now. Raising it again does not restore them.</p>
+        <ul id="key-clamp-list" class="mb-0"></ul>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+        <button type="button" class="btn btn-danger" id="btn-confirm-key-clamp">Shorten keys and save</button>
+      </div>
     </div>
   </div>
 </div>

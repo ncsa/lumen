@@ -19,6 +19,7 @@ All notable changes to Lumen will be documented in this file.
 
 ### Fixed
 - Admin coin-pool edits reject `NaN` and `Infinity` with a 400 validation error instead of raising a 500.
+- Every page starts with a single H1 page heading, including Chat, Profile, project and group pages, Config and Help. (#800)
 
 ## [2.5.1] - 2026-12-13
 

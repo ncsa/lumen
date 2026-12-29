@@ -47,7 +47,7 @@
   <!-- Sidebar: offcanvas below md, static from md up -->
   <aside class="help-sidebar offcanvas-md offcanvas-start" id="helpSidebar" tabindex="-1" aria-label="Help navigation">
     <div class="d-flex align-items-center px-3 py-2 border-bottom">
-      <h2 class="h6 mb-0 fw-bold" id="help-nav-heading">Help</h2>
+      <div class="h6 mb-0 fw-bold" id="help-nav-heading">Help</div>
       <button type="button" class="btn-close ms-auto d-md-none" data-bs-dismiss="offcanvas" data-bs-target="#helpSidebar" aria-label="Close help topics"></button>
     </div>
     <nav aria-labelledby="help-nav-heading" style="padding:8px 0">
@@ -97,8 +97,7 @@
             aria-controls="helpSidebar" aria-label="Help topics">
       <span aria-hidden="true">☰</span> Help topics
     </button>
-    <h1 class="mb-3">{{ title }}</h1>
-    <div class="help-markdown" aria-live="polite">{{ page_content | markdown }}</div>
+    <div class="help-markdown mt-3" aria-live="polite">{{ page_content | markdown }}</div>
   </section>
 
 </div>
