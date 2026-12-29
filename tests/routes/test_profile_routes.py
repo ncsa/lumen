@@ -1550,6 +1550,34 @@ def test_usage_filter_ignored_for_non_admin(app, admin_user, test_user):
     assert _usage_filter(app, test_user["id"], f"entity={admin_user['uuid']}") == test_user["id"]
 
 
+USER_GROWTH_PATHS = ["/api/usage/users/new", "/api/usage/users/cumulative"]
+JSON = {"Accept": "application/json"}
+
+
+@pytest.mark.parametrize("path", USER_GROWTH_PATHS)
+def test_user_growth_is_forbidden_for_non_admin(auth_client, path):
+    """The org-wide sign-up counts are admin-only, like the unfiltered /usage view."""
+    resp = auth_client.get(path, headers=JSON)
+    assert resp.status_code == HTTPStatus.FORBIDDEN
+    assert resp.get_json() == {"error": "Forbidden"}
+
+
+@pytest.mark.parametrize("path", USER_GROWTH_PATHS)
+def test_user_growth_is_forbidden_without_admin_mode(admin_client_no_mode, path):
+    resp = admin_client_no_mode.get(path, headers=JSON)
+    assert resp.status_code == HTTPStatus.FORBIDDEN
+    assert resp.get_json() == {"error": "Forbidden"}
+
+
+@pytest.mark.parametrize("path", USER_GROWTH_PATHS)
+def test_user_growth_allowed_in_admin_mode(admin_client, path):
+    # SQLite short-circuits before the PostgreSQL-only query; the data itself is
+    # covered by tests/integration/test_usage_user_growth_postgres.py.
+    resp = admin_client.get(path, headers=JSON)
+    assert resp.status_code == HTTPStatus.OK
+    assert resp.get_json() == []
+
+
 def test_profile_projects_tab_uses_uuids(app, auth_client, test_user):
     """The Projects tab links by uuid and the payload carries no integer id."""
     from lumen.blueprints.profile.routes import _build_project_list
