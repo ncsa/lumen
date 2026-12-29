@@ -4,6 +4,7 @@ Structural WCAG 2.1 AA accessibility checks for every server-rendered page.
 Rules enforced (from CLAUDE.md):
 - <html> has lang attribute
 - <main> landmark present
+- Exactly one top-level banner (theme header) and one contentinfo (theme footer)
 - All <img> have non-empty alt text
 - All form controls (<input>/<select>/<textarea>, excluding hidden/button/submit/reset)
   have an associated label via for/id, aria-label, aria-labelledby, or wrapping <label>
@@ -14,6 +15,7 @@ Rules enforced (from CLAUDE.md):
 - Badges carry text, so their meaning is not conveyed by colour alone
 - A disabled button's aria-describedby points at visible text explaining why
 """
+from contextlib import contextmanager
 from datetime import datetime
 from http import HTTPStatus
 
@@ -40,6 +42,26 @@ def _assert_lang(soup, url):
 
 def _assert_main_landmark(soup, url):
     assert soup.find("main"), f"{url}: no <main> landmark"
+
+
+# A <header>/<footer> inside one of these is scoped to it and is not a page landmark.
+_SECTIONING = ("main", "nav", "section", "article", "aside")
+
+
+def _landmarks(soup, tag, role):
+    """Elements exposed as the page-level *role*: ``[role=role]``, or a *tag* outside sectioning content."""
+    found = soup.find_all(attrs={"role": role})
+    for el in soup.find_all(tag):
+        if el.get("role") is None and el.find_parent(_SECTIONING) is None:
+            found.append(el)
+    return found
+
+
+def _assert_banner_and_contentinfo(soup, url):
+    banners = _landmarks(soup, "header", "banner")
+    assert len(banners) == 1, f"{url}: expected exactly one banner landmark, found {len(banners)}"
+    footers = _landmarks(soup, "footer", "contentinfo")
+    assert len(footers) == 1, f"{url}: expected exactly one contentinfo landmark, found {len(footers)}"
 
 
 def _assert_images_have_alt(soup, url):
@@ -159,6 +181,7 @@ def _run_all_checks(html_bytes, url):
     soup = _soup(html_bytes)
     _assert_lang(soup, url)
     _assert_main_landmark(soup, url)
+    _assert_banner_and_contentinfo(soup, url)
     _assert_images_have_alt(soup, url)
     _assert_form_controls_labelled(soup, url)
     _assert_icon_buttons_labelled(soup, url)
@@ -245,6 +268,27 @@ def test_connect_page_logged_out(client):
     resp = client.get("/connect")
     assert resp.status_code == HTTPStatus.OK
     _run_all_checks(resp.data, "/connect")
+
+
+@contextmanager
+def _theme(app, name):
+    old_theme, old_name = app.config["THEME"], app.config["THEME_NAME"]
+    app.config["THEME"] = app.config["THEME_CACHE"][name]
+    app.config["THEME_NAME"] = name
+    try:
+        yield
+    finally:
+        app.config["THEME"], app.config["THEME_NAME"] = old_theme, old_name
+
+
+@pytest.mark.parametrize("theme", ["default", "illinois", "uic", "uis"])
+@pytest.mark.parametrize("path", ["/", "/connect"])
+def test_logged_out_pages_in_every_theme(app, client, theme, path):
+    """The login page and a base.html page pass every check, landmarks included, in each theme."""
+    with _theme(app, theme):
+        resp = client.get(path)
+    assert resp.status_code == HTTPStatus.OK
+    _run_all_checks(resp.data, f"{path} ({theme})")
 
 
 def test_connect_page_logged_in(auth_client, test_model):
