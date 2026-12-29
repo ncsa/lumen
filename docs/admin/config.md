@@ -21,8 +21,8 @@ Lumen 2.0 requires the integer **version 3** and refuses to start on any other v
 | `users:` | Explicit group memberships and per-user coin pools live in the database (edited from the user's profile page). For auto-assignment at login, use each group's Rules tab |
 | `projects:` | Projects live entirely in the database (see [Configuring Projects](config-projects.md)) |
 | `clients:` | Same as projects |
-| `groups:` | Groups — coin pools, memberships, and login auto-join rules — live in the database, managed on the Groups pages (a leftover `group_rules:` section is ignored with a startup warning; remove it and recreate the rules on each group's Rules tab) |
-| `access:` on a model, `model_access` on groups/users, `defaults.models.access`, legacy `whitelist`/`blacklist`/`graylist` | DB-managed model ownership (see [Model Access Resolution](#model-access-resolution)) |
+| `groups:` | Groups — coin pools, memberships, and login auto-join rules — live in the database, managed on the Groups pages (a leftover `group_rules:` section is rejected: Lumen refuses to start, and a hot reload of such a file is skipped; remove it and recreate the rules on each group's Rules tab) |
+| `access:` on a model, `model_access` on groups/users, `defaults.models.access`, legacy `whitelist`/`blacklist`/`graylist` | DB-managed model ownership (see [Model Access Resolution](#model-access-resolution)). A config that still contains them is rejected the same way |
 
 Existing database rows created by older config syncs (groups, memberships, pools) keep working and are fully manageable on the Groups pages. Login auto-join rules are edited per group on its Rules tab — see [User Groups and Access Control](config-users.md#auto-join-rules).
 
@@ -86,14 +86,16 @@ When running, Lumen watches `config.yaml` for changes and automatically reloads 
 | `models[*].disabled` | Take a model fully offline |
 | `models[*].endpoints` | Add, remove, or move model backend servers |
 | `models[*].aliases` | Add, remove, or retarget the alternative names a model answers to |
-| `models[*].input_cost_per_million` / `cached_input_cost_per_million` / `cache_write_cost_per_million` / `output_cost_per_million` | Change pricing |
+| `models[*].input_cost_per_million` / `cached_input_cost_per_million` / `cache_write_cost_per_million` / `output_cost_per_million` / `audio_cost_per_hour` | Change pricing |
 | `admins` | Update the list of administrator email addresses |
-| `chat.remove` | Change conversation soft-delete vs hard-delete mode |
 | `chat.upload` | Adjust upload file size limits and allowed file types |
 | `rate_limiting.chat` / `embedding` / `audio` (and the deprecated `limit`) | Change request rate limits |
 | `stats.fold_interval` / `stats.fold_lag` | Change how often usage totals are folded and how far behind now they end (next fold pass) |
 | `api.keys.max_ttl` / `max_admin_ttl` / `max_monitor_ttl` / `default_ttl` | Change the maximum API key lifetime per key type and the default lifetime (lowering a maximum also shortens existing live keys of that type within a minute, to at most the new maximum from then; raising it does not lengthen them; the editor asks for confirmation with the number of keys) |
 | `app.llmhub_url` | Show, change or hide the LLMHub link on the Models page |
+| `app.announcement` | Change or remove the announcement banner |
+| `app.email_themes` | Change the per-email and per-domain theme overrides (applied on the next request) |
+| `llm.connect_timeout` / `read_timeout` / `request_timeout` / `max_retries` | Change the timeouts and retries of upstream model calls (applied to new requests) |
 | `models[*].auto_cache_price` | Turn models.dev cache-price autofill on or off (applies on the next Update) |
 
 ## Changes That Require a Restart
@@ -106,8 +108,9 @@ Some settings are read only at startup and cannot be hot-reloaded. Lumen logs a 
 | `app.encryption_key` | API key hashing secret, read once at startup — rotating it invalidates every stored API key |
 | `app.database` | Database connection URL and pool settings are established at startup |
 | `app.debug` | Debug flag affects core application initialization |
+| `app.diagnostics` | Connection-pool checkout tracking and app-context probes are installed at startup |
 | `app.logs.level` | The application log level is set on the logger at startup (`app.logs.access` and `app.logs.model` do hot-reload) |
-| `oauth2.*` | OAuth client ID, secret, and server metadata are used during session setup |
+| `oauth2` (any field) | OAuth client ID, secret, server metadata and scopes are registered at startup; any change under `oauth2` is flagged as restart-required (see [oauth2](config-application.md#oauth2)) |
 | `api.prometheus.enabled` | Metrics collector is initialized at startup |
 | `api.prometheus.multiproc_dir` | Multi-process aggregation directory |
 | `rate_limiting.storage_url` | Redis connection is established at startup, and it also selects the live-state backend |

@@ -35,7 +35,8 @@ app:
   # email_themes:    # per-email/domain theme override, checked before app.theme
   #   "@illinois.edu": illinois
   #   someone@example.com: uic
-  # announcement: ""  # WARNING: rendered as raw HTML — trusted operator input only; never accept user content here.
+  # announcement: ""  # banner on every page; HTML is sanitized to an allowlist (a, b, br, em, i, li, ol, p, strong, ul;
+                     # href/title/target on a); other tags are stripped. Empty hides the banner.
   # theme: illinois  # Theme to use; themes live in themes/<name>/. Built-in: default, illinois, uic, uis
   # dev_user: dev@example.com  # Allows bypass of OAuth; can log in as this email directly
   # dev_user:                  # Extended form: also assigns group memberships on every login
@@ -150,7 +151,7 @@ rate_limiting:
   embedding: "500 per minute"
   audio: "20 per minute"
 
-# Groups — memberships, coin pools, model grants, and auto-join rules — are
+# Groups — memberships, coin pools, and auto-join rules — are
 # managed in the app (each group's page), not here. There is no group_rules
 # config section. Auto-join rules match
 # CILogon userinfo fields at login (requires org.cilogon.userinfo scope).
@@ -169,9 +170,7 @@ models:
     output_cost_per_million: 15.0   # coins per 1M output tokens
     # auto_price: true                # optional; let the model update action set prices from models.dev (default: manual)
     # auto_cache_price: true          # optional; also let the model update action set cache prices from models.dev (independent of auto_price; default: manual)
-    # max_input_tokens: 128000        # optional; context window size
     # supports_function_calling: true # optional; tool/function call support
-    # supports_vision: true           # optional; image input support (used by upload UI)
     endpoints:
       - url: https://api.openai.com/v1
         api_key: sk-abc123

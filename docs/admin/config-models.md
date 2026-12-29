@@ -25,7 +25,7 @@ models:
 
 ## Access Control
 
-Who may use a model is **not** configured in `config.yaml`. A model may have an **owner** (a user): a model with no owner is available to everyone (users and projects), while an owned model is available only to its owner. Other users and projects cannot list the model or retrieve its detail-page or README metadata. Models awaiting acknowledgment remain visible because acknowledgment is a consent requirement, not an access grant. Ownership lives in the database and is edited by admins via the **Access** card on the model detail page (`/models/<name>`) — see [Model Detail](../models/model-detail.md#access-admin-only). Config sync never touches it; the per-model `access:` key was removed in config version 3. If it remains in a config, Lumen ignores it and it does not restrict access; assign an owner in the UI instead.
+Who may use a model is **not** configured in `config.yaml`. A model may have an **owner** (a user): a model with no owner is available to everyone (users and projects), while an owned model is available only to its owner. Other users and projects cannot list the model or retrieve its detail-page or README metadata. Models awaiting acknowledgment remain visible because acknowledgment is a consent requirement, not an access grant. Ownership lives in the database and is edited by admins via the **Access** card on the model detail page (`/models/<name>`) — see [Model Detail](../models/model-detail.md#access-admin-only). Config sync never touches it; the per-model `access:` key was removed in config version 3. If it remains in a config, Lumen refuses to start, and a hot reload of such a file is skipped with a logged error; remove it and assign an owner in the UI instead.
 
 > **Upgrading:** after upgrading from a version that used the config-based allow/block system, all non-disabled models are **public** until an admin assigns owners.
 
@@ -95,7 +95,7 @@ How aliases behave:
 - **Discovery.**
   - `GET /v1/models` lists each permitted canonical model **and** each of its aliases, so clients that validate their configured model ID against discovery keep working.
   - `GET /v1/models/<alias>` returns the target's metadata under the requested alias ID.
-  - `GET /v1/models/<requested>` responds with the **requested** name in the `model` field (whether canonical or an alias); the backend is always called with the canonical name (or the endpoint's `model` override), never the alias.
+  - Inference requests (`POST /v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/embeddings`, `/v1/systemone`, `/v1/decisions`) respond with the **requested** name in the `model` field (whether canonical or an alias); the backend is always called with the canonical name (or the endpoint's `model` override), never the alias.
 - **Validation.** Alias names are exact and case-sensitive, capped at 128 characters. The config is rejected if an alias is empty, duplicates another alias, equals its own model's name, or collides with *any* canonical model name — in the config editor, a save that would produce an invalid set is rejected before anything is written. An invalid reload is skipped, leaving the last valid routing intact.
 
 ## Pricing
@@ -106,6 +106,7 @@ Fields shown to users on the Models page:
 |-------|-------------|---------|
 | `input_cost_per_million` | Coins charged per 1M input tokens | 0.0 |
 | `output_cost_per_million` | Coins charged per 1M output tokens | 0.0 |
+| `audio_cost_per_hour` | Coins charged per hour of audio, for speech-to-text models on `/v1/audio/transcriptions` and `/v1/audio/translations`. Unset bills audio at zero cost and logs a warning. The deprecated `audio_cost_per_minute` is still read (multiplied by 60) with a warning | unset |
 | `auto_price` | Take input/output prices from models.dev on Update (admin only, not shown to users) | `false` |
 | `auto_cache_price` | Take cached input / cache write prices from models.dev on Update, independently of `auto_price` (admin only, not shown to users) | `false` |
 
