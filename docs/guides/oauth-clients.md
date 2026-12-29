@@ -19,7 +19,7 @@ Best for anything without a browser callback. Follows the shape of RFC 8628 with
    |-------|---------|
    | `client_id` | Your application label (required) |
    | `name` | Name the user's new key will get (required) |
-   | `author` | Optional free-form label shown to the approver (e.g. the OS user running the CLI) |
+   | `author` | Optional free-form label shown to the approver (e.g. the OS user running the CLI): at most 128 characters, spaces allowed, no control characters (such as NUL, tab or newline); otherwise `invalid_request` |
    | `ttl` | Optional key lifetime in whole seconds; `0` means never. See [Key expiry](#key-expiry) |
    | `project` | Optional project UUID or exact project name: request a key for that project instead of a personal key. See [Project keys](#project-keys) |
 
@@ -61,7 +61,7 @@ For apps that can receive a browser redirect. Public clients only: no `client_se
        &state=<random>&code_challenge=<S256>&code_challenge_method=S256
    ```
 
-   `author`, `ttl` and `project` are optional, as in the device flow. `redirect_uri` must be absolute `https` (or `http` to a localhost port for development) with no fragment or credentials. Validation failures (including a `ttl` the server does not allow) render an error page and **never** redirect, since the destination is unverified at that point.
+   `author`, `ttl` and `project` are optional, as in the device flow. `redirect_uri` must be absolute `https` (or `http` to `localhost`, `127.0.0.1` or `[::1]` for development) with no fragment or credentials. Any port must be a valid number (0–65535). The host must be an IP address or a plain ASCII host name of letters, digits and hyphens (send an internationalized domain name in its punycode `xn--` form). Backslashes, spaces, tabs, newlines and other control characters are refused anywhere in the URI. Validation failures (including a `ttl` the server does not allow) render an error page and **never** redirect, since the destination is unverified at that point.
 
 2. The user signs in (you get bounced through login and back), sees the consent page — destination origin shown prominently, models with per-model consent, replace checkbox when relevant — and approves or denies.
 

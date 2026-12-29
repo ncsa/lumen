@@ -20,6 +20,10 @@ All notable changes to Lumen will be documented in this file.
 ### Fixed
 - Admin coin-pool edits reject `NaN` and `Infinity` with a 400 validation error instead of raising a 500.
 
+### Security
+
+- Restrict `/api/usage/users/*` to admins, refuse OAuth consent and key minting for deactivated accounts, and reject malformed OAuth `redirect_uri` and `author` values (#897)
+
 ## [2.5.1] - 2026-12-13
 
 **Upgrade:** API keys that expire later than now plus their type's maximum TTL (`api.keys.max_ttl`, or the deprecated `api.keys.ttl`), Never keys included, are shortened to that within a minute of startup and whenever a maximum is lowered; the config editor shows how many keys a change shortens. Admins must join a project to create keys in it. `POST /v1/models/<id>/acknowledge` with a project key returns 403 unless a project owner or manager created the key. An unparseable `rate_limiting.limit` stops Lumen from starting and is rejected on save and reload (2.5.0 ran the routes without a limit), and the Helm chart rejects unknown keys under `config.rateLimiting`. (#756, #758, #760, #829, #845)
