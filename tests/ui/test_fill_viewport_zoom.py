@@ -31,6 +31,22 @@ NO_HORIZONTAL_OVERFLOW = "document.documentElement.scrollWidth <= document.docum
 # is the same height in both themes. Growing the navbar to that height gives the
 # chat the space it has under the Illinois theme.
 ILLINOIS_HEADER = "body > :has(> #main-content) > nav.navbar { min-height: 135px; }"
+# The floating copy-all button must not cover any part of Send: the two boxes do
+# not intersect and every point of Send hit-tests to Send.
+SEND_UNCOVERED = """() => {
+  const send = document.getElementById("send-btn").getBoundingClientRect();
+  const copy = document.getElementById("copy-chat-btn").getBoundingClientRect();
+  const apart = copy.right <= send.left || send.right <= copy.left
+    || copy.bottom <= send.top || send.bottom <= copy.top;
+  // A 4px grid over Send, kept 2px inside its fractional edges.
+  for (let x = send.left + 2; x <= send.right - 2; x += 4) {
+    for (let y = send.top + 2; y <= send.bottom - 2; y += 4) {
+      const hit = document.elementFromPoint(x, y);
+      if (!hit || !hit.closest("#send-btn")) return `${x},${y} hits ${hit && (hit.id || hit.className)}`;
+    }
+  }
+  return apart || "copy-all intersects Send";
+}"""
 
 
 @pytest.fixture
@@ -85,6 +101,7 @@ def test_chat_input_fits_without_scrolling(auth_client, announcement, open_page,
         assert page.is_visible(".announcement-banner")
     assert page.evaluate(IN_VIEW, "#chat-input")
     assert page.evaluate(IN_VIEW, "#send-btn")
+    assert page.evaluate(SEND_UNCOVERED) is True
     assert page.evaluate("scrollY") == 0
     assert page.evaluate(NO_HORIZONTAL_OVERFLOW)
 
@@ -102,6 +119,15 @@ def test_phone_input_bar_stays_in_view_while_typing(auth_client, announcement, o
     assert page.evaluate(IN_VIEW, ".chat-input-bar")
     assert page.evaluate("scrollY") == 0
     assert page.evaluate(NO_HORIZONTAL_OVERFLOW)
+    # Both actions stay reachable and apart; a tap at Send's top-right corner,
+    # where the floating copy-all button would sit, reaches Send.
+    assert page.evaluate(IN_VIEW, "#copy-chat-btn")
+    assert page.evaluate(SEND_UNCOVERED) is True
+    page.evaluate("""() => document.addEventListener("pointerdown",
+      e => { window.__tapped = e.target.closest("button")?.id; }, {capture: true})""")
+    box = page.locator("#send-btn").bounding_box()
+    page.touchscreen.tap(box["x"] + box["width"] - 4, box["y"] + 4)
+    assert page.evaluate("window.__tapped") == "send-btn"
 
 
 @pytest.mark.parametrize("client_name, path", [
