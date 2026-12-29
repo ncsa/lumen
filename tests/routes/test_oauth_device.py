@@ -109,6 +109,31 @@ def test_device_authorization_validation(client, data):
     assert resp.get_json()["error"] == "invalid_request"
 
 
+@pytest.mark.parametrize("author", [
+    "al\x00ice", "al\nice", "al\tice", "al\x7fice", "a" * 129,
+    "\n", "\nalice", "alice\t", "\x00alice\x00",  # control characters strip() would drop
+])
+def test_device_authorization_rejects_bad_author(client, app, author):
+    resp = client.post("/oauth/device_authorization", data={
+        "client_id": "lumen-cli", "name": "opencode", "author": author,
+    })
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    body = resp.get_json()
+    assert body["error"] == "invalid_request"
+    assert body["error_description"] == "author must be at most 128 characters, without control characters"
+    with app.app_context():
+        assert db.session.execute(select(AuthRequest)).scalars().first() is None
+
+
+def test_device_authorization_author_with_spaces_allowed(client, app):
+    resp = client.post("/oauth/device_authorization", data={
+        "client_id": "lumen-cli", "name": "opencode", "author": "Alice Smith (laptop)",
+    })
+    assert resp.status_code == HTTPStatus.OK
+    with app.app_context():
+        assert db.session.execute(select(AuthRequest)).scalars().one().author == "Alice Smith (laptop)"
+
+
 def test_device_authorization_response_shape(client, app):
     resp = _issue(client)
     body = resp.get_json()

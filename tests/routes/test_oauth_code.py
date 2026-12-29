@@ -124,28 +124,81 @@ def _redeem(client, code, verifier, redirect=REDIRECT, client_id="web-portal"):
     lambda p: p.update({"redirect_uri": "https://user:pw@x.example.com/cb"}),     # userinfo
     lambda p: p.update({"redirect_uri": "not-a-url"}),
     lambda p: p.update({"redirect_uri": "/relative"}),
+    lambda p: p.update({"redirect_uri": "https://x.example.com:99999/cb"}),     # port out of range
+    lambda p: p.update({"redirect_uri": "https://x.example.com:abc/cb"}),       # non-numeric port
+    lambda p: p.update({"redirect_uri": "https://x.example.com/c\x00b"}),       # NUL
+    lambda p: p.update({"redirect_uri": "https://evil.com\\trusted.edu/cb"}),   # backslash
+    lambda p: p.update({"redirect_uri": "https://x.example.com/a b"}),          # space
+    lambda p: p.update({"redirect_uri": "https://x.example.com/a\tb"}),         # tab
+    lambda p: p.update({"redirect_uri": "https://x.example.com/a\nb"}),         # newline
+    lambda p: p.update({"redirect_uri": "https://x.example.com/a\x7fb"}),       # DEL
+    lambda p: p.update({"redirect_uri": "https://x_y.example.com/cb"}),         # underscore in host
+    lambda p: p.update({"redirect_uri": "https://-x.example.com/cb"}),          # leading hyphen
+    lambda p: p.update({"redirect_uri": "https://x-.example.com/cb"}),          # trailing hyphen
+    lambda p: p.update({"redirect_uri": "https://b\u00fccher.example/cb"}),     # raw IDN (punycode required)
+    lambda p: p.update({"redirect_uri": f"https://{'a' * 64}.example.com/cb"}),  # label over 63
+    lambda p: p.update({"redirect_uri": "https://x..example.com/cb"}),          # empty label
+    lambda p: p.update({"redirect_uri": "http://[fe80::1%25eth0]:8080/cb"}),    # IPv6 zone ID
+    lambda p: p.update({"author": "al\x00ice"}),                               # NUL in author
+    lambda p: p.update({"author": "al\nice"}),                                 # newline in author
+    lambda p: p.update({"author": "\n"}),                                      # newline-only author
+    lambda p: p.update({"author": "\nalice"}),                                 # leading newline
+    lambda p: p.update({"author": "alice\t"}),                                 # trailing tab
+    lambda p: p.update({"author": "\x00alice\x00"}),                           # NUL at both ends
+    lambda p: p.update({"redirect_uri": "https://[v1.foo]/cb"}),               # IPvFuture literal
+    lambda p: p.update({"redirect_uri": "https://\u212a.example/cb"}),         # Kelvin sign lowercases to "k"
+    lambda p: p.update({"redirect_uri": "https://[portal.example.org]/cb"}),   # bracketed DNS name
+    lambda p: p.update({"author": "a" * 129}),                                 # author too long
     lambda p: p.update({"code_challenge_method": "plain"}),
     lambda p: p.pop("code_challenge"),
     lambda p: p.update({"code_challenge": "short"}),
     lambda p: p.pop("state"),
     lambda p: p.update({"state": "x" * 513}),
 ])
-def test_authorize_invalid_never_redirects(client, mutate):
+def test_authorize_invalid_never_redirects(auth_client, app, mutate):
     """No registry => errors render an error page; nothing redirects pre-consent."""
     url = _authorize_url()[0]
     from urllib.parse import parse_qsl, urlencode
     parsed = dict(parse_qsl(urlsplit(url).query))
     mutate(parsed)
     url = "/oauth/authorize?" + urlencode(parsed)
-    resp = client.get(url)
+    resp = auth_client.get(url)
     assert resp.status_code == HTTPStatus.BAD_REQUEST
     assert "Location" not in resp.headers
     assert b"Invalid authorization request" in resp.data
+    with app.app_context():
+        assert db.session.execute(select(AuthRequest)).scalars().first() is None
 
 
-def test_loopback_http_redirect_uri_allowed(auth_client):
-    url, _ = _authorize_url(redirect_uri="http://localhost:8000/callback")
+def test_authorize_author_error_message(auth_client):
+    url, _ = _authorize_url(author=quote("al\x00ice", safe=""))
+    resp = auth_client.get(url)
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    assert b"author must be at most 128 characters, without control characters" in resp.data
+
+
+@pytest.mark.parametrize("redirect_uri", [
+    "https://portal.example.org/cb?x=1",
+    "http://localhost:8000/callback",
+    "http://127.0.0.1:1/cb",
+    "http://[::1]:8080/cb",
+    "https://192.0.2.10/cb",
+    "https://portal.example.org:443/cb",
+    "https://xn--bcher-kva.example/cb",
+])
+def test_redirect_uri_allowed(auth_client, app, redirect_uri):
+    url, _ = _authorize_url(redirect_uri=quote(redirect_uri, safe=""))
     assert auth_client.get(url).status_code == HTTPStatus.OK
+    with app.app_context():
+        req = db.session.execute(select(AuthRequest)).scalars().one()
+        assert req.redirect_uri == redirect_uri
+
+
+def test_authorize_author_with_spaces_allowed(auth_client, app):
+    url, _ = _authorize_url(author=quote("Alice Smith (laptop)", safe=""))
+    assert auth_client.get(url).status_code == HTTPStatus.OK
+    with app.app_context():
+        assert db.session.execute(select(AuthRequest)).scalars().one().author == "Alice Smith (laptop)"
 
 
 def test_authorize_requires_login_stashes_query(client):

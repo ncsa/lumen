@@ -12,6 +12,7 @@ POST bodies only. See the security model in the issue #67 plan.
 import base64
 import hashlib
 import hmac
+import ipaddress
 import logging
 import re
 import secrets
@@ -55,6 +56,7 @@ CLAIM_WINDOW = 60
 CLEANUP_GRACE = 300
 
 _LABEL_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
+AUTHOR_ERROR = "author must be at most 128 characters, without control characters"
 _VERIFIER_RE = re.compile(r"[A-Za-z0-9_-]{43,128}")
 _TTL_RE = re.compile(r"[0-9]{1,10}")
 PROJECT_MAX_LENGTH = 256
@@ -231,19 +233,61 @@ def _no_store(resp):
     return resp
 
 
+_DNS_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def _has_control_chars(s: str) -> bool:
+    """True if s holds an ASCII control character (C0 range, NUL included, or DEL)."""
+    return any(ord(c) <= 0x1F or ord(c) == 0x7F for c in s)
+
+
+def _valid_host(host: str, bracketed: bool) -> bool:
+    """An IP literal, or an ASCII DNS name of [a-z0-9-] labels (IDNs as punycode).
+
+    A bracketed host must be an IP address: urlsplit() unwraps IPvFuture
+    literals such as ``[v1.foo]``, which would otherwise pass as a DNS name.
+    """
+    if "%" not in host:  # no IPv6 zone IDs
+        try:
+            ipaddress.ip_address(host)
+            return True
+        except ValueError:
+            pass
+    if bracketed:
+        return False
+    return all(_DNS_LABEL_RE.fullmatch(label) for label in host.split("."))
+
+
 def _valid_redirect_uri(uri: str) -> bool:
-    """https, or http only to a loopback host; no fragment, userinfo, or bloat."""
+    """https, or http only to a loopback host; no fragment, userinfo, or bloat.
+
+    Backslashes, spaces and control characters are refused outright: browsers
+    turn ``\\`` into ``/``, so ``https://evil.com\\trusted.edu/cb`` would show
+    one origin on the consent page and send the browser to another, and a NUL
+    cannot be stored. The port must parse and the host must be an IP literal
+    or a plain ASCII DNS name, so the consent page never shows a host the
+    browser reads differently.
+    """
     if not uri or len(uri) > 2048:
+        return False
+    if "\\" in uri or " " in uri or _has_control_chars(uri):
         return False
     try:
         parts = urlsplit(uri)
+        parts.port  # noqa: B018 - raises ValueError for a non-numeric or out-of-range port
     except ValueError:
         return False
     if not parts.scheme or not parts.hostname:
         return False
+    # parts.hostname lowercases Unicode (the Kelvin sign U+212A becomes ASCII
+    # "k"), so check the raw authority: a non-ASCII host must arrive as punycode.
+    if not parts.netloc.isascii():
+        return False
     if parts.fragment or parts.username or parts.password:
         return False
     host = parts.hostname.lower()
+    if not _valid_host(host, "[" in parts.netloc):
+        return False
     if parts.scheme == "https":
         return True
     return parts.scheme == "http" and host in ("localhost", "127.0.0.1", "::1")
@@ -293,11 +337,14 @@ def start_auth_request_janitor(app):
 def device_authorization():
     client_id = (request.form.get("client_id") or "").strip()
     name = (request.form.get("name") or "").strip()
-    author = (request.form.get("author") or "").strip() or None
+    raw_author = request.form.get("author") or ""
+    author = raw_author.strip() or None
     if not _LABEL_RE.fullmatch(client_id) or not _LABEL_RE.fullmatch(name):
         return _oauth_error("invalid_request", "client_id and name are required, matching [A-Za-z0-9._-]{1,128}")
-    if author and (len(author) > 128 or not re.fullmatch(r".{1,128}", author)):
-        return _oauth_error("invalid_request", "author must be at most 128 characters")
+    # Control characters are checked before strip() so a leading or trailing
+    # newline is refused rather than silently dropped.
+    if _has_control_chars(raw_author) or (author and len(author) > 128):
+        return _oauth_error("invalid_request", AUTHOR_ERROR)
     try:
         ttl = _parse_ttl(request.form.get("ttl"))
         requested_project = _parse_project(request.form.get("project"))
@@ -391,7 +438,8 @@ def authorize():
     error = None
     client_id = (request.args.get("client_id") or "").strip()
     name = (request.args.get("name") or "").strip()
-    author = (request.args.get("author") or "").strip() or None
+    raw_author = request.args.get("author") or ""
+    author = raw_author.strip() or None
     redirect_uri = request.args.get("redirect_uri") or ""
     state = request.args.get("state") or ""
     challenge = request.args.get("code_challenge") or ""
@@ -403,8 +451,8 @@ def authorize():
         error = "response_type must be 'code'"
     elif not _LABEL_RE.fullmatch(client_id) or not _LABEL_RE.fullmatch(name):
         error = "client_id and name are required, matching [A-Za-z0-9._-]{1,128}"
-    elif author and len(author) > 128:
-        error = "author must be at most 128 characters"
+    elif _has_control_chars(raw_author) or (author and len(author) > 128):
+        error = AUTHOR_ERROR
     elif not _valid_redirect_uri(redirect_uri):
         # redirect_uri is untrusted (no client registry yet) and errors arrive
         # before the user has seen any destination, so never redirect on error.
