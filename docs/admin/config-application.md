@@ -14,6 +14,8 @@ These are the core settings that make Lumen work: database, authentication, and 
 | `encryption_key` | Used to hash user API keys and encrypt upstream endpoint API keys stored in the database. See **Security Notes** |
 | `database.url` | SQLAlchemy connection URL — PostgreSQL (`postgresql://...`) in production, or SQLite (`sqlite:///lumen.db`) for local development |
 | `debug` | Enable debug mode (set to `false` in production) |
+| `announcement` | Optional banner shown at the top of every page. HTML is sanitized with `bleach` to an allowlist: the tags `a`, `b`, `br`, `em`, `i`, `li`, `ol`, `p`, `strong`, `ul`, and only the `href`, `title` and `target` attributes on `a`; any other tag is stripped (its text is kept). Empty or unset hides the banner |
+| `email_themes` | Optional map of email address or `@domain` to theme name, checked before `theme` on each request for a logged-in user. A key starting with `@` matches every address in that domain; matching is case-insensitive. A theme name that is not installed is skipped |
 | `diagnostics` | Optional (default: `true`) — stack-capturing DB/context diagnostics (connection-pool checkout tracking and app-context probes, surfaced via `/metrics/debug`). Set to `false` to remove the per-request capture overhead. Restart required. |
 | `theme` | Institutional theme. Themes live in `themes/<name>/`. Built-in: `default`, `illinois`, `uic`, `uis`. Falls back to `default` if not found. |
 | `github_url` | Optional — overrides the default GitHub link in the navbar; must start with `http://` or `https://`, otherwise Lumen logs a warning and keeps the default |
@@ -127,7 +129,7 @@ oauth2:
     idphint: urn:mace:incommon:uiuc.edu
 ```
 
-> **Restart required:** Changing any `oauth2` field requires a restart, except `allow_unverified_email`, which is hot-reloaded.
+> **Restart required:** `oauth2` is listed as a whole section in Lumen's restart-required settings, so a change to any field under it, `params` and `allow_unverified_email` included, logs a restart warning on reload and is flagged by the config editor. `client_id`, `client_secret`, `server_metadata_url` and `scopes` only take effect after a restart. `params` and `allow_unverified_email` are re-read on reload and apply to the next login even before you restart.
 
 ## chat
 
@@ -135,7 +137,6 @@ Controls behavior of the web chat interface:
 
 ```yaml
 chat:
-  remove: hide
   upload:
     max_size_mb: 10
     max_text_chars: 100000
@@ -161,7 +162,6 @@ chat:
 
 | Field | Description |
 |-------|-------------|
-| `remove` | `hide` = soft-delete (recoverable) / `delete` = hard delete |
 | `upload.max_size_mb` | Maximum file upload size in MB |
 | `upload.max_text_chars` | Maximum extracted text characters before truncation |
 | `upload.allowed_extensions` | Allowed file extensions (uncomment to customize; backend uses magic-byte detection to classify each file) |
@@ -207,6 +207,27 @@ Totals lag real time by about `fold_lag + fold_interval`. Rows that commit more 
 
 Changes take effect without a restart, from the next fold pass. An invalid value (not a positive number of seconds) is logged as a warning and the default (`60` / `300`) is used; the rest of the reload still applies. In the Helm chart these are `config.stats.foldInterval` and `config.stats.foldLag`. The keys are not in the config editor.
 
+## llm
+
+Bounds on the calls Lumen makes to the upstream model endpoints:
+
+```yaml
+llm:
+  connect_timeout: 5    # seconds to establish the upstream connection
+  read_timeout: 300     # streaming: maximum gap between chunks
+  request_timeout: 600  # non-streaming: read/write timeout per attempt
+  max_retries: 1        # non-streaming calls only
+```
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `connect_timeout` | `5` | Seconds to establish the connection to an upstream endpoint |
+| `read_timeout` | `300` | For a streaming response, the maximum gap **between chunks**, not the total duration: a long generation is fine as long as tokens keep arriving |
+| `request_timeout` | `600` | Read and write timeout of each attempt of a non-streaming upstream call (for example `/v1/completions`, non-streaming `/v1/chat/completions`, `/v1/embeddings` and `/v1/audio/*`): the longest wait for the next piece of the response, or for sending the next piece of the request such as an audio upload. It is not a deadline for the whole call: a response that keeps arriving in pieces can take longer, and each retry gets its own timeouts. Much larger than `read_timeout` because a non-streaming backend usually sends nothing until the whole generation or transcription is done |
+| `max_retries` | `1` | Retries of a failed non-streaming call; `0` never retries. Streaming calls are never retried |
+
+Changes take effect without a restart, for new requests. An invalid value (a timeout that is not a positive number of seconds, or a negative `max_retries`) is logged as a warning and the default is used; a key that is present but blank counts as unset.
+
 ## api
 
 Settings for the OpenAI-compatible API and operational endpoints. **Note:** monitoring and Prometheus
@@ -225,7 +246,7 @@ api:
 
   prometheus:
     enabled: false
-    token: ""          # set to a long random string to require Bearer token auth
+    token: ""          # required: a long random string; empty disables /metrics
     debug_token: ""    # separate token for /metrics/debug; empty = use `token`
     multiproc_dir: ""  # path for multi-worker aggregation (e.g. /tmp/prometheus_multiproc)
 ```
@@ -275,11 +296,11 @@ Optional Prometheus metrics endpoint at `/metrics`:
 | Field | Description |
 |-------|-------------|
 | `enabled` | Enable or disable the metrics endpoint |
-| `token` | Bearer token for auth; empty = no auth required |
+| `token` | Bearer token required to scrape `/metrics`. Required: when `enabled` is `true` but `token` is empty, Lumen logs an error at startup and disables Prometheus, so `/metrics` is not served |
 | `debug_token` | Separate, stronger bearer token required for `/metrics/debug` (it exposes thread dumps and deployment details); empty = `/metrics/debug` uses `token` |
 | `multiproc_dir` | Shared directory for multi-worker aggregation; mount a shared volume here in container deployments |
 
-> **Restart required:** Changing `api.prometheus.enabled` or `api.prometheus.multiproc_dir` requires a restart. `api.prometheus.token` is read on each request and takes effect immediately.
+> **Restart required:** Changing `api.prometheus.enabled` or `api.prometheus.multiproc_dir` requires a restart. A change to `api.prometheus.token` takes effect immediately while Prometheus is running; if it was empty at startup, Prometheus stayed disabled, so setting it then needs a restart.
 
 `GET /metrics/debug` uses `debug_token` when set (falling back to the scrape `token` otherwise) and returns a plain-text diagnostic dump: every outstanding DB connection-pool checkout (with the endpoint, thread and stack that took it) plus a stack dump of every live thread. Use it when `lumen_db_pool_connections{state="checked_out"}` or `{state="stranded"}` climbs and never falls back — whatever is still listed after several minutes is holding a connection it never returned.
 

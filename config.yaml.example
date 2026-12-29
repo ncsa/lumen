@@ -35,7 +35,8 @@ app:
   # email_themes:    # per-email/domain theme override, checked before app.theme
   #   "@illinois.edu": illinois
   #   someone@example.com: uic
-  # announcement: ""  # WARNING: rendered as raw HTML — trusted operator input only; never accept user content here.
+  # announcement: ""  # banner on every page; HTML is sanitized to an allowlist (a, b, br, em, i, li, ol, p, strong, ul;
+                     # href/title/target on a); other tags are stripped. Empty hides the banner.
   # theme: illinois  # Theme to use; themes live in themes/<name>/. Built-in: default, illinois, uic, uis
   # dev_user: dev@example.com  # Allows bypass of OAuth; can log in as this email directly
   # dev_user:                  # Extended form: also assigns group memberships on every login
@@ -97,8 +98,10 @@ llm:
                         # goes quiet while thinking before emitting its first content
                         # token; lower it only if your backends always stream promptly.
   request_timeout: 600  # NON-streaming calls (/v1/completions, non-streaming
-                        # /v1/chat/completions, /v1/audio/*) have no chunks to pace them,
-                        # so this bounds the whole generation. Much larger than
+                        # /v1/chat/completions, /v1/audio/*): read/write timeout of each
+                        # attempt, i.e. the longest wait for the next piece of the response
+                        # (usually the whole of it) or of the upload. Not a whole-call
+                        # deadline; each retry starts its own. Much larger than
                         # read_timeout on purpose: a long completion or a large audio
                         # transcription can legitimately take minutes.
   max_retries: 1        # retries for non-streaming upstream calls. Streaming calls are
@@ -150,7 +153,7 @@ rate_limiting:
   embedding: "500 per minute"
   audio: "20 per minute"
 
-# Groups — memberships, coin pools, model grants, and auto-join rules — are
+# Groups — memberships, coin pools, and auto-join rules — are
 # managed in the app (each group's page), not here. There is no group_rules
 # config section. Auto-join rules match
 # CILogon userinfo fields at login (requires org.cilogon.userinfo scope).
@@ -169,9 +172,7 @@ models:
     output_cost_per_million: 15.0   # coins per 1M output tokens
     # auto_price: true                # optional; let the model update action set prices from models.dev (default: manual)
     # auto_cache_price: true          # optional; also let the model update action set cache prices from models.dev (independent of auto_price; default: manual)
-    # max_input_tokens: 128000        # optional; context window size
     # supports_function_calling: true # optional; tool/function call support
-    # supports_vision: true           # optional; image input support (used by upload UI)
     endpoints:
       - url: https://api.openai.com/v1
         api_key: sk-abc123

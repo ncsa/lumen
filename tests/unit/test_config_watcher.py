@@ -889,16 +889,17 @@ def test_shipped_configs_have_stats_section(app, restore_config):
 
 
 def test_shipped_config_example_has_no_removed_keys():
-    """config.yaml.example must not ship a key that startup rejects."""
+    """config.yaml.example must not ship a key or version that startup rejects."""
     from pathlib import Path
 
     import yaml as _yaml
 
-    from lumen.services.config_watcher import removed_config_key_errors
+    from lumen.services.config_watcher import config_version_ok, removed_config_key_errors
     root = Path(__file__).resolve().parents[2]
     data = _yaml.safe_load((root / "config.yaml.example").read_text())
     assert "consent" not in data["api"]
     assert removed_config_key_errors(data) == []
+    assert config_version_ok(data)
 
 
 def test_apply_hot_config_does_not_set_api_consent(app, restore_config):
