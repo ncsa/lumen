@@ -18,7 +18,7 @@ All notable changes to Lumen will be documented in this file.
 - The Lumen image's entrypoint is a Python module (`python -m lumen.entrypoint`) instead of a shell script. The Lumen and monitor images run as UID/GID 65532. Published images are built on Docker Hardened Images and have no shell; local builds use `python:3.14-slim`. The entrypoint's `bash` mode is gone: use `docker debug` or `kubectl debug`. The monitor image runs the new `monitor start` (migrate, then serve). (#816)
 
 ### Fixed
-- UIC theme: on phones and narrow windows the menu collapses behind a menu button, like the Illinois theme, so Profile, Help, Log Out and the other links are reachable again. (#916)
+- UIC and UIS themes: on phones and narrow windows the menu collapses behind a menu button, like the Illinois theme, so Profile, Help, Log Out and the other links are reachable again. (#916)
 - Admin coin-pool edits reject `NaN` and `Infinity` with a 400 validation error instead of raising a 500.
 - Chat no longer lets model output inject HTML through math rendering, and a literal `%%MATH_N%%` in a reply no longer breaks the message. (#893)
 - `seed_analytics.py` runs again against the current schema and reports its progress correctly. (#913)

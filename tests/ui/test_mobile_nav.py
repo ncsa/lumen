@@ -1,4 +1,4 @@
-"""Collapsible header menu of the UIC theme on phones and narrow windows (#916).
+"""Collapsible header menu of the UIC and UIS themes on phones and narrow windows (#916).
 
 Below 1200px the header links go behind a menu button; from 1200px up they show
 inline as before. Pages are served hermetically: same-origin requests go to the
@@ -12,7 +12,7 @@ from tests.routes.test_theme_favicon import _theme
 from tests.ui.test_key_tables import BOOTSTRAP_JS, BOOTSTRAP_JS_URL, ORIGIN
 from tests.ui.test_models_filter_browser import BOOTSTRAP_CSS, BOOTSTRAP_CSS_URL
 
-THEMES = ["uic"]
+THEMES = ["uic", "uis"]
 
 PHONE = {"width": 375, "height": 667}
 SMALL_PHONE = {"width": 320, "height": 568}
@@ -207,3 +207,48 @@ def test_desktop_shows_links_inline(app, open_page, theme, case):
     assert header["height"] >= 80
     assert nav["bottom"] <= header["bottom"]
     assert page.errors == []
+
+
+# Best contrast of the focused element's focus cues (its outline, plus the left border
+# when withBorder) against the background behind it (WCAG 2.1 1.4.11 asks for 3:1).
+_FOCUS_CONTRAST = """([el, withBorder]) => {
+    const rgb = c => (c.match(/[\\d.]+/g) || []).slice(0, 4).map(Number);
+    const lum = ([r, g, b]) => {
+        const f = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+        return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+    };
+    const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
+    let bgEl = el.parentElement, bg;
+    while (bgEl) {
+        bg = rgb(getComputedStyle(bgEl).backgroundColor);
+        if (bg.length === 3 || bg[3] > 0) break;
+        bgEl = bgEl.parentElement;
+    }
+    const s = getComputedStyle(el);
+    const cues = [];
+    if (s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) >= 2) cues.push(s.outlineColor);
+    if (withBorder && s.borderLeftStyle !== 'none' && parseFloat(s.borderLeftWidth) >= 2) cues.push(s.borderLeftColor);
+    const opaque = cues.map(rgb).filter(c => c.length === 3 || c[3] > 0);
+    return {focusVisible: el.matches(':focus-visible'), best: Math.max(0, ...opaque.map(c => ratio(c, bg)))};
+}"""
+
+
+def test_keyboard_focus_cues_have_3_to_1_contrast(open_page, theme):
+    page = open_page("profile", PHONE)
+    toggle = _toggle(theme)
+    page.focus(toggle)
+    page.keyboard.press("Tab")
+    page.keyboard.press("Shift+Tab")
+    result = page.evaluate(_FOCUS_CONTRAST, [page.query_selector(toggle), False])
+    assert result["focusVisible"]
+    assert result["best"] >= 3, result
+
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelector('.collapse.show') && !document.querySelector('.collapsing')")
+    page.keyboard.press("Tab")
+    link = f"#{theme}Nav a"
+    assert page.eval_on_selector(link, "a => a === document.activeElement")
+    page.wait_for_timeout(300)  # let the border-colour transition finish
+    result = page.evaluate(_FOCUS_CONTRAST, [page.query_selector(link), True])
+    assert result["focusVisible"]
+    assert result["best"] >= 3, result
