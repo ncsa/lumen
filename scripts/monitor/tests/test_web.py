@@ -124,6 +124,7 @@ def test_detail_page_accessibility_markup(make_client):
     assert markup.find("html", lang="en")
     assert len(markup.find("h1")) == 1
     assert markup.find("main", id="main-content")
+    assert len(markup.find("ilw-header", role="banner")) == len(markup.find("ilw-header")) == 1
     assert markup.find("p", id="updated")[0]["aria-live"] == "polite"
     assert markup.find("div", id="load-error")[0]["role"] == "alert"
     assert markup.find("div", role="group")[0]["aria-label"] == "Time range"
@@ -150,6 +151,7 @@ def test_page_accessibility_markup(make_client):
     assert markup.find("html", lang="en")
     assert len(markup.find("h1")) == 1
     assert markup.find("main", id="main-content")
+    assert len(markup.find("ilw-header", role="banner")) == len(markup.find("ilw-header")) == 1
     assert markup.find("caption", **{"class": "visually-hidden"})
     assert markup.find("div", **{"class": "table-responsive"})
     assert markup.find("p", id="updated")[0]["aria-live"] == "polite"
