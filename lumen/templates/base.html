@@ -11,12 +11,14 @@
   {% include '_favicon.html' %}
   {% include 'theme/head_extras.html' %}
   <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+  {# onfocus, not popup: SkipTo's popup mode on iPhone/iPad hides its button and adds an off-screen link (#802). #}
   <script src="https://skipto-landmarks-headings.github.io/page-script-5/dist/skipto.min.js"
-          data-skipto="colorTheme:illinois; displayOption:popup"></script>
+          data-skipto="colorTheme:illinois; displayOption:onfocus"></script>
   {% block head %}{% endblock %}
 </head>
 <body class="{% block body_class %}{% endblock %}">
 
+<a class="skip-link" href="#main-content">Skip to main content</a>
 {% include 'theme/page_open.html' %}
   {# OAuth key-request pages set hide_nav: the header stays but its menu links
      are left out, so an approval prompt does not look like a page you navigate to. #}
@@ -35,7 +37,7 @@
   </div>
   {% endif %}
 
-  <main id="main-content" style="flex:1;overflow:auto;display:flex;flex-direction:column">
+  <main id="main-content" tabindex="-1" style="flex:1;overflow:auto;display:flex;flex-direction:column">
     <div class="container-fluid mt-3 px-2 px-md-4" style="flex:1;overflow:auto">
       {% with messages = get_flashed_messages(with_categories=true) %}
       {% if messages %}
