@@ -16,7 +16,7 @@ from pathlib import Path
 import click
 import pytest
 
-from lumen import _loaded_by_non_serving_cli
+from lumen import _in_reloader_watcher, _loaded_by_non_serving_cli
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -87,3 +87,35 @@ def test_real_cli_invocation_starts_no_threads(tmp_path):
         f"a flask CLI command started background threads.\n"
         f"stdout: {result.stdout}\nstderr: {result.stderr[-2000:]}"
     )
+
+
+@pytest.mark.parametrize(("reload", "debug", "run_main", "watcher"), [
+    (True, "0", None, True),
+    (None, "1", None, True),  # --debug turns the reloader on by default
+    (None, "0", None, False),
+    (False, "1", None, False),
+    (True, "0", "true", False),  # the child that serves
+])
+def test_reloader_watcher_is_detected(monkeypatch, reload, debug, run_main, watcher):
+    """`flask run --reload` loads the app in a parent that only watches files."""
+    monkeypatch.setenv("FLASK_RUN_FROM_CLI", "true")
+    monkeypatch.setenv("FLASK_DEBUG", debug)
+    if run_main is None:
+        monkeypatch.delenv("WERKZEUG_RUN_MAIN", raising=False)
+    else:
+        monkeypatch.setenv("WERKZEUG_RUN_MAIN", run_main)
+    with click.Context(click.Command("run"), info_name="run") as ctx:
+        ctx.params["reload"] = reload
+        assert _in_reloader_watcher() is watcher
+
+
+@pytest.mark.parametrize("cli", [False, True])
+def test_reloader_watcher_needs_the_flask_run_command(monkeypatch, cli):
+    monkeypatch.delenv("WERKZEUG_RUN_MAIN", raising=False)
+    if cli:
+        monkeypatch.setenv("FLASK_RUN_FROM_CLI", "true")
+    else:
+        monkeypatch.delenv("FLASK_RUN_FROM_CLI", raising=False)
+    with click.Context(click.Command("upgrade" if cli else "run"), info_name="upgrade" if cli else "run") as ctx:
+        ctx.params["reload"] = True
+        assert _in_reloader_watcher() is False

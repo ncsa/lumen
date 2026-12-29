@@ -12,6 +12,7 @@ All notable changes to Lumen will be documented in this file.
 - `POST /v1/systemone` and `POST /v1/decisions` for decision models, marked with `output_modalities: ["decision"]`; they are hidden from chat and client configs and have an output price of 0. (#804)
 - Append-only audit log at **Admin → Audit log**: each action summarized in one row that expands (one open at a time) to show its individual changes (target, id, key, old and new value, note), covering users, groups, projects, keys, coins, models, consent, config and system maintenance, plus chat deletions; users are recorded by ID only. (#862)
 - Add `examples/`: the RAG helper and the browser OAuth example move there from `scripts/` (now `examples/rag`, `examples/auth`), joined by chat clients in plain Python, the OpenAI SDK, curl and R, each with its own README. (#872)
+- Optional OpenTelemetry metrics export over OTLP, alongside Prometheus and disabled by default. (#865)
 
 ### Changed
 

@@ -13,6 +13,7 @@ from lumen.extensions import db, is_valid_rate_limit
 from lumen.services import model_cache
 from lumen.services.audit import SYSTEM, audit_action, record_config_change
 from lumen.services.key_expiry import ADMIN_KEY_MAX_TTL, parse_key_ttl
+from lumen.services.otel_config import otel_config_errors
 from lumen.services.stats_fold import DEFAULT_FOLD_INTERVAL, DEFAULT_FOLD_LAG
 
 _ANNOUNCEMENT_ALLOWED_TAGS = {"a", "b", "br", "em", "i", "li", "ol", "p", "strong", "ul"}
@@ -134,6 +135,7 @@ def validate_config_structure(data) -> list:
         errors.append("version: 3 is required")
     errors.extend(removed_config_key_errors(data))
     errors.extend(rate_limiting_config_errors(data))
+    errors.extend(otel_config_errors(data))
     keys_cfg = _resolve_path(data, ("api", "keys"))
     if isinstance(keys_cfg, dict):
         for name in KEY_TTL_SETTINGS:
@@ -469,6 +471,10 @@ RESTART_REQUIRED = [
     ("oauth2",),
     ("api", "prometheus", "enabled"),
     ("api", "prometheus", "multiproc_dir"),
+    ("api", "opentelemetry", "enabled"),
+    ("api", "opentelemetry", "endpoint"),
+    ("api", "opentelemetry", "interval_seconds"),
+    ("api", "opentelemetry", "headers"),
     # Read once at startup: the limiter's storage is configured on the extension,
     # and get_live_state() resolves its backend from the same URL on first use.
     # Documented as restart-required since it was introduced, but absent from
@@ -497,6 +503,7 @@ SENSITIVE_KEYS = [
     ("oauth2", "client_secret"),
     ("api", "prometheus", "token"),
     ("api", "prometheus", "debug_token"),
+    ("api", "opentelemetry", "headers"),
     ("api", "monitoring", "token"),
     ("rate_limiting", "storage_url"),
 ]

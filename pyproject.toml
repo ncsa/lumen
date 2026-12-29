@@ -26,6 +26,9 @@ dependencies = [
     "bleach>=6.0",
     "psutil>=7",
     "cryptography>=42",
+    "opentelemetry-api>=1.39",
+    "opentelemetry-sdk>=1.39",
+    "opentelemetry-exporter-otlp-proto-http>=1.39",
 ]
 
 [project.scripts]

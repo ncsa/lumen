@@ -127,7 +127,7 @@ const SECTIONS = [
   { id:'app',           label:'App',           desc:'Application settings' },
   { id:'oauth2',        label:'OAuth2',         desc:'Authentication configuration' },
   { id:'admins',        label:'Admins',         desc:'Administrator email addresses' },
-  { id:'api',           label:'API',            desc:'API keys, Prometheus metrics, and monitoring' },
+  { id:'api',           label:'API',            desc:'API keys, Prometheus, OpenTelemetry, and monitoring' },
   { id:'chat',          label:'Chat',           desc:'Chat interface settings' },
   { id:'rate_limiting', label:'Rate Limiting',  desc:'Request rate limits' },
   { id:'defaults',      label:'Defaults',       desc:'Global model & token defaults' },
@@ -152,8 +152,9 @@ function field(id, label, inputHtml, hint = '') {
 function ti(id, v, ph = '') {
   return `<input type="text" class="form-control form-control-sm" id="${esc(id)}" value="${esc(String(v ?? ''))}" placeholder="${esc(ph)}">`;
 }
-function ni(id, v, step = 'any') {
-  return `<input type="number" class="form-control form-control-sm" id="${esc(id)}" value="${v ?? ''}" step="${step}">`;
+function ni(id, v, step = 'any', min) {
+  const minAttr = min === undefined ? '' : ` min="${min}"`;
+  return `<input type="number" class="form-control form-control-sm" id="${esc(id)}" value="${v ?? ''}" step="${step}"${minAttr}>`;
 }
 function si(id, v, opts) {
   const html = opts.map(o => {
@@ -262,6 +263,7 @@ function confirmPendingSave(modalId, okId, onConfirm) {
 async function saveConfig() {
   if (CONFIG_READONLY) { showToast('Config is read-only and cannot be saved.', 'warning'); return; }
   if (pendingSave) return;
+  if ($('otel-interval') && !$('otel-interval').reportValidity()) return;
   collectCurrentSection();
   const keysCfg = state.data.api?.keys || {};
   const badTtl = KEY_TTL_FIELDS.find(f => !keyTtlValid(keysCfg[f.key]));
@@ -441,6 +443,7 @@ function renderSection(id) { (RENDERERS[id] || (() => {}))(); }
 function collectCurrentSection() { (COLLECTORS[state.currentSection] || (() => {}))(); }
 
 // ── App ────────────────────────────────────────────────────────────────────
+let renderedApp;
 function renderApp() {
   const a = state.data.app || {};
   const db = a.database || {};
@@ -493,9 +496,19 @@ function renderApp() {
       <div class="mt-2">${cbi('log-model',!!logs.model,'Log per-endpoint health check results')}</div>
     `)}
   `;
+  // App opens first. Visiting API must not write the displayed defaults
+  // (such as logs.level) or drop settings that have no field here.
+  renderedApp = JSON.stringify(readApp());
 }
 
 function collectApp() {
+  const app = readApp();
+  const current = JSON.stringify(app);
+  if (current !== renderedApp) state.data.app = app;
+  renderedApp = current;
+}
+
+function readApp() {
   const a = {};
   a.name             = val('a-name')   || undefined;
   a.tagline          = val('a-tagline')|| undefined;
@@ -537,7 +550,7 @@ function collectApp() {
   const mod = boolVal('log-model');
   a.logs = (lvl || acc || mod) ? { level: lvl || undefined, access: acc || undefined, model: mod || undefined } : undefined;
 
-  state.data.app = a;
+  return a;
 }
 
 // ── OAuth2 ─────────────────────────────────────────────────────────────────
@@ -583,12 +596,18 @@ function renderApi() {
   const a = state.data.api || {};
   const p = a.prometheus || {};
   const m = a.monitoring || {};
+  const otel = plainObject(a.opentelemetry);
   const k = plainObject(a.keys);
   $('cfg-body').innerHTML =
     card('Prometheus Metrics', `
       ${cbi('prom-on', !!p.enabled, 'Enable /metrics endpoint')}
-      <div class="mt-2">${field('prom-tok','Auth Token',ti('prom-tok',p.token),'blank = no authentication')}</div>
+      <div class="mt-2">${field('prom-tok','Auth Token',ti('prom-tok',p.token),'required when enabled')}</div>
       ${field('prom-dir','Multiproc Dir',ti('prom-dir',p.multiproc_dir,'/tmp/prometheus_multiproc'),'required for multi-worker')}
+    `) +
+    card('OpenTelemetry', `
+      ${cbi('otel-on', otel.enabled === true, 'Export metrics over OTLP')}
+      <div class="mt-2">${field('otel-endpoint','Collector endpoint', ti('otel-endpoint', otel.endpoint, 'http://otel-collector:4318/v1/metrics'), 'required when enabled')}</div>
+      ${field('otel-interval','Interval (seconds)', ni('otel-interval', esc(otel.interval_seconds), 'any', 1), 'minimum 1, default 30')}
     `) +
     card('Monitoring', `
       ${field('mon-tok', 'Bearer Token', ti('mon-tok', m.token), 'deprecated, removed in 2.7: use a monitoring key')}
@@ -630,10 +649,32 @@ function checkKeyTtl(id) {
   $(`${id}-err`).textContent = ok ? '' : 'Enter 0 or a whole number of hours, days or weeks, such as 12h, 30d or 8w.';
 }
 function collectApi() {
-  const prom = { enabled: boolVal('prom-on') || undefined, token: val('prom-tok') || undefined, multiproc_dir: val('prom-dir') || undefined };
-  const mon  = val('mon-tok') ? { token: val('mon-tok') } : undefined;
-  // Keep api.* keys this section has no card for.
-  const prev = state.data.api && typeof state.data.api === 'object' ? state.data.api : {};
+  const prev = plainObject(state.data.api);
+  // The shipped configs also have explicit false and empty Prometheus values.
+  // Keep them on unrelated saves without adding settings that were absent.
+  const prevProm = plainObject(prev.prometheus);
+  const promOn = boolVal('prom-on');
+  const prom = {
+    ...prevProm,
+    enabled: (promOn || 'enabled' in prevProm) ? promOn : undefined,
+    token: val('prom-tok') || ('token' in prevProm ? '' : undefined),
+    multiproc_dir: val('prom-dir') || ('multiproc_dir' in prevProm ? '' : undefined),
+  };
+  const token = val('mon-tok');
+  const mon = (token || prev.monitoring?.token !== undefined) ? { token } : undefined;
+  // Write enabled: false and a blank endpoint back when config.yaml has them, so
+  // saving another setting does not drop them and flag a restart.
+  const prevOtel = plainObject(prev.opentelemetry);
+  const otelOn = boolVal('otel-on');
+  const endpoint = val('otel-endpoint').trim();
+  const prevEndpoint = typeof prevOtel.endpoint === 'string' ? prevOtel.endpoint : undefined;
+  const otel = {
+    enabled: (otelOn || 'enabled' in prevOtel) ? otelOn : undefined,
+    endpoint: endpoint === (prevEndpoint ?? '').trim() ? prevEndpoint : endpoint || undefined,
+    interval_seconds: numVal('otel-interval'),
+  };
+  // Keep optional OTLP headers this card has no field for.
+  if (prevOtel.headers) otel.headers = prevOtel.headers;
   // Keep api.keys settings this card has no field for; drop the deprecated ttl,
   // which the Max key TTL field took over (saving migrates it to max_ttl).
   const { ttl: _legacyTtl, ...prevKeys } = plainObject(prev.keys);
@@ -643,6 +684,7 @@ function collectApi() {
   state.data.api = {
     ...prev,
     prometheus: Object.values(prom).some(v => v !== undefined) ? prom : undefined,
+    opentelemetry: Object.values(otel).some(v => v !== undefined) ? otel : undefined,
     monitoring: mon,
     keys: keys,
   };

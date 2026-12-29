@@ -458,6 +458,9 @@ api:
   prometheus:
     enabled: true
     token: real-prom-token
+  opentelemetry:
+    headers:
+      Authorization: Bearer otel-test-value
   monitoring:
     token: real-mon-token
 rate_limiting:
@@ -494,6 +497,7 @@ def test_config_get_masks_secrets(app, admin_client, tmp_path):
         assert data["app"]["database"]["url"] == "********"
         assert data["oauth2"]["client_secret"] == "********"
         assert data["api"]["prometheus"]["token"] == "********"
+        assert data["api"]["opentelemetry"]["headers"] == "********"
         assert data["api"]["monitoring"]["token"] == "********"
         assert data["rate_limiting"]["storage_url"] == "********"
         assert data["models"][0]["endpoints"][0]["api_key"] == "********"
@@ -545,6 +549,7 @@ def test_config_post_preserves_masked_secrets(app, admin_client, tmp_path):
         assert "realpass@host" in on_disk
         assert "real-oauth-secret" in on_disk
         assert "real-prom-token" in on_disk
+        assert "Bearer otel-test-value" in on_disk
         assert "real-mon-token" in on_disk
         assert "realredis@host" in on_disk
         assert "sk-real-openai" in on_disk

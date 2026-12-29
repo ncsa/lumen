@@ -51,6 +51,22 @@ def test_prometheus_multiproc_dir_change_warns(caplog):
     assert any("multiproc_dir" in r.message for r in caplog.records)
 
 
+@pytest.mark.parametrize(("field", "old", "new"), [
+    ("enabled", False, True),
+    ("endpoint", "http://a:4318/v1/metrics", "http://b:4318/v1/metrics"),
+    ("interval_seconds", 30, 15),
+    ("headers", {}, {"X-Tenant": "demo"}),
+])
+def test_opentelemetry_change_warns(caplog, field, old, new):
+    _check(
+        {"api": {"opentelemetry": {field: old}}},
+        {"api": {"opentelemetry": {field: new}}},
+        caplog,
+    )
+    assert f"api.opentelemetry.{field}" in caplog.text
+    assert "requires a restart" in caplog.text
+
+
 def test_oauth2_client_id_change_warns(caplog):
     _check({"oauth2": {"client_id": "aaa"}}, {"oauth2": {"client_id": "bbb"}}, caplog)
     assert any("oauth2" in r.message for r in caplog.records)

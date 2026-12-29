@@ -360,6 +360,19 @@
             "multiprocDir": { "type": "string" }
           }
         },
+        "opentelemetry": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "endpoint": { "type": "string" },
+            "intervalSeconds": { "type": "integer", "minimum": 1 },
+            "headers": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            }
+          }
+        },
         "monitoring": {
           "type": "object",
           "additionalProperties": false,

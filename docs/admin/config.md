@@ -110,6 +110,10 @@ Some settings are read only at startup and cannot be hot-reloaded. Lumen logs a 
 | `oauth2.*` | OAuth client ID, secret, and server metadata are used during session setup |
 | `api.prometheus.enabled` | Metrics collector is initialized at startup |
 | `api.prometheus.multiproc_dir` | Multi-process aggregation directory |
+| `api.opentelemetry.enabled` | OTLP metrics exporter is started at boot |
+| `api.opentelemetry.endpoint` | Collector URL is read at startup |
+| `api.opentelemetry.interval_seconds` | Export interval is read at startup |
+| `api.opentelemetry.headers` | Export headers are read at startup |
 | `rate_limiting.storage_url` | Redis connection is established at startup, and it also selects the live-state backend |
 
 > **`app.encryption_key`** is as dangerous to rotate at runtime as it is to change at all — a new value invalidates every stored API key hash. See [Security Notes](#security-notes).

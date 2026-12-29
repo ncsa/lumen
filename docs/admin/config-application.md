@@ -209,8 +209,7 @@ Changes take effect without a restart, from the next fold pass. An invalid value
 
 ## api
 
-Settings for the OpenAI-compatible API and operational endpoints. **Note:** monitoring and Prometheus
-config live **under `api:`** (e.g. `api.monitoring.token`, `api.prometheus.enabled`).
+Settings for the OpenAI-compatible API, monitoring, Prometheus and OpenTelemetry all live under `api`.
 
 ```yaml
 api:
@@ -225,9 +224,15 @@ api:
 
   prometheus:
     enabled: false
-    token: ""          # set to a long random string to require Bearer token auth
+    token: ""          # required when Prometheus is enabled
     debug_token: ""    # separate token for /metrics/debug; empty = use `token`
     multiproc_dir: ""  # path for multi-worker aggregation (e.g. /tmp/prometheus_multiproc)
+
+  opentelemetry:
+    enabled: false
+    endpoint: ""            # e.g. http://otel-collector:4318/v1/metrics
+    interval_seconds: 30
+    headers: {}
 ```
 
 API requests always require model acknowledgment, just like the web UI: an API key cannot list or use a model with `needs_ack` or `early_access` until its user or project has acknowledged it. See [API access to models awaiting acknowledgment](../guides/connect.md#models-awaiting-acknowledgment).
@@ -275,13 +280,48 @@ Optional Prometheus metrics endpoint at `/metrics`:
 | Field | Description |
 |-------|-------------|
 | `enabled` | Enable or disable the metrics endpoint |
-| `token` | Bearer token for auth; empty = no auth required |
+| `token` | Bearer token for scrapes. A blank token disables the endpoint at startup |
 | `debug_token` | Separate, stronger bearer token required for `/metrics/debug` (it exposes thread dumps and deployment details); empty = `/metrics/debug` uses `token` |
 | `multiproc_dir` | Shared directory for multi-worker aggregation; mount a shared volume here in container deployments |
 
 > **Restart required:** Changing `api.prometheus.enabled` or `api.prometheus.multiproc_dir` requires a restart. `api.prometheus.token` is read on each request and takes effect immediately.
 
 `GET /metrics/debug` uses `debug_token` when set (falling back to the scrape `token` otherwise) and returns a plain-text diagnostic dump: every outstanding DB connection-pool checkout (with the endpoint, thread and stack that took it) plus a stack dump of every live thread. Use it when `lumen_db_pool_connections{state="checked_out"}` or `{state="stranded"}` climbs and never falls back — whatever is still listed after several minutes is holding a connection it never returned.
+
+### api.opentelemetry
+
+Lumen can push metrics to a Collector over OTLP/HTTP. Export is off by default and works independently of the Prometheus `/metrics` endpoint. Set `BACKGROUND_WORKER=false` to skip export in one-off scripts.
+
+| Field | Description |
+|-------|-------------|
+| `enabled` | Set to the YAML boolean `true` to start export. Quoted strings leave export off. |
+| `endpoint` | Collector URL. A blank value disables export. Lumen adds `/v1/metrics` to a bare origin and preserves any explicit path and query string. |
+| `interval_seconds` | Seconds between batches, at least `1`. The config editor rejects smaller values. At startup, a missing or invalid interval uses `30`. |
+| `headers` | Optional HTTP headers such as `Authorization`. Lumen masks the entire map in the config editor and audit log. |
+
+Each worker reports its own HTTP metrics with a distinct `service.instance.id`. Sum HTTP request counts across workers for the fleet total. Each worker also exports the same shared database totals, including the cumulative counter `lumen_model_requests_total` (an OTLP monotonic Sum). Use `max` across worker IDs for those counters to avoid counting requests more than once. These database totals carry an unknown start time (`0`) because they count from before the worker started, so a restart does not show up as a burst. HTTP metrics start when their worker starts.
+
+The following Collector configuration prints received metrics.
+
+```yaml
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+exporters:
+  debug:
+    verbosity: detailed
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      exporters: [debug]
+```
+
+In **Admin → Config → API → OpenTelemetry**, you can enable export and edit the endpoint and interval. Set headers in `config.yaml` or Helm. The editor preserves existing headers, `enabled: false` and a blank endpoint when saving. The Helm keys under `api.opentelemetry` are `enabled`, `endpoint`, `intervalSeconds` and `headers`.
+
+**Restart Lumen** after changing any of these settings.
 
 ## Environment Variables
 

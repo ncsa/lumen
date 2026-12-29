@@ -119,6 +119,89 @@ def test_editor_saves_key_ttls_with_other_api_settings(editor):
     }
 
 
+def test_editor_round_trips_opentelemetry_with_masked_headers(editor):
+    page, cfg, posted = editor
+    data = yaml.safe_load(cfg.read_text())
+    headers = {"Authorization": "Bearer otel-test-value"}
+    data["api"]["opentelemetry"] = {"enabled": "false", "headers": headers}
+    cfg.write_text(yaml.safe_dump(data))
+    _open_api_section(page)
+    assert not page.is_checked("#otel-on")
+    page.check("#otel-on")
+    endpoint = "http://collector:4318/v1/metrics?tenant=demo"
+    page.fill("#otel-endpoint", endpoint)
+    page.fill("#otel-interval", "15")
+    _save(page)
+
+    assert posted[0]["api"]["opentelemetry"]["headers"] == "********"
+    saved = yaml.safe_load(cfg.read_text())["api"]
+    assert saved["opentelemetry"] == {
+        "enabled": True, "endpoint": endpoint, "interval_seconds": 15, "headers": headers,
+    }
+    assert saved["prometheus"] == data["api"]["prometheus"]
+    for key in ("enabled", "endpoint", "interval_seconds"):
+        assert f"api.opentelemetry.{key}" in page.inner_text("#restart-fields")
+
+    _open_api_section(page)
+    assert page.is_checked("#otel-on")
+    assert page.input_value("#otel-endpoint") == endpoint
+    assert page.input_value("#otel-interval") == "15"
+    page.uncheck("#otel-on")
+    _save(page)
+    disabled = yaml.safe_load(cfg.read_text())["api"]["opentelemetry"]
+    assert disabled["enabled"] is False
+    assert disabled["headers"] == headers
+
+
+@pytest.mark.parametrize("api", [
+    {
+        "prometheus": {"enabled": False, "token": "", "multiproc_dir": ""},
+        "opentelemetry": {"enabled": False, "endpoint": "", "interval_seconds": 30, "headers": {}},
+        "monitoring": {"token": ""},
+    },
+    {"prometheus": {"enabled": False}, "opentelemetry": {"enabled": False, "interval_seconds": 30}},
+], ids=["example", "helm"])
+def test_editor_keeps_disabled_opentelemetry_defaults(editor, api):
+    """Saving another setting keeps the shipped metrics defaults without a restart warning."""
+    page, cfg, posted = editor
+    app = {"debug": False, "diagnostics": True}
+    cfg.write_text(yaml.safe_dump({"version": 3, "app": app, "api": api}))
+    _open_api_section(page)
+    assert page.get_attribute("#otel-interval", "min") == "1"
+    page.fill("#keys-max-ttl", "30d")
+    _save(page)
+
+    expected = {**api, "keys": {"max_ttl": "30d"}}
+    assert posted[0]["api"] == expected
+    assert yaml.safe_load(cfg.read_text()) == {"version": 3, "app": app, "api": expected}
+    # CDN styles are blocked in this browser. Check the class that hides the banner.
+    assert "d-none" in page.get_attribute("#restart-banner", "class")
+    assert not page.inner_text("#restart-fields").strip()
+
+
+def test_editor_keeps_app_edits_when_navigating_to_api(editor):
+    page, cfg, _ = editor
+    page.goto(f"{ORIGIN}/admin/config")
+    page.select_option("#log-level", "debug")
+    page.click("#nav-api")
+    _save(page)
+    assert yaml.safe_load(cfg.read_text())["app"]["logs"]["level"] == "debug"
+    assert "app.logs.level" in page.inner_text("#restart-fields")
+
+
+def test_editor_requires_otel_interval_of_at_least_one_second(editor):
+    page, cfg, posted = editor
+    _open_api_section(page)
+    for invalid in ("0", "0.5"):
+        page.fill("#otel-interval", invalid)
+        assert not page.locator("#otel-interval").evaluate("el => el.checkValidity()")
+        page.click("#btn-save")
+        assert posted == []
+    page.fill("#otel-interval", "1")
+    _save(page)
+    assert yaml.safe_load(cfg.read_text())["api"]["opentelemetry"] == {"interval_seconds": 1}
+
+
 def test_editor_key_ttls_round_trip(editor):
     """Loaded values fill their fields and are saved back unchanged."""
     page, cfg, posted = editor
