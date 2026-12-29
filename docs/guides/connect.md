@@ -76,7 +76,8 @@ An API key can only use a model after the key's user or project has acknowledged
 |---------|----------|
 | `GET /v1/models` | The model is not listed, unless you add `?include_unacknowledged=true`; it is then listed with its open `tags` and its `notice` |
 | `GET /v1/models/<id>` | `200 OK` with the model's acknowledgment fields: `tags` (`needs_ack`, `early_access` or both), `acknowledged_at` (`null`) and the `notice` to read before acknowledging |
-| `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations`, `POST /v1/messages`, `POST /v1/systemone`, `POST /v1/decisions` | `403 Forbidden` with `code: "consent_required"` and a message naming the acknowledge endpoint |
+| `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`, `POST /v1/audio/transcriptions`, `POST /v1/audio/translations`, `POST /v1/systemone`, `POST /v1/decisions` | `403 Forbidden` with `code: "consent_required"` and a message naming the acknowledge endpoint |
+| `POST /v1/messages` (Anthropic API) | `403 Forbidden` with `error.type: "permission_error"` (the Anthropic error format has no `code`); the message names the acknowledge endpoint (`POST /v1/models/<id>/acknowledge`) |
 
 Acknowledge the model once, either over the API or on the Lumen web pages:
 
