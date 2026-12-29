@@ -10,8 +10,8 @@ from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import aliased
 
+from lumen.decorators import admin_required, is_admin_eligible, login_required
 from lumen.decorators import is_admin as _is_admin
-from lumen.decorators import is_admin_eligible, login_required
 from lumen.extensions import db
 from lumen.models.api_key import KEY_PREFIXES, KEY_TYPE_NORMAL, KEY_TYPES, APIKey
 from lumen.models.conversation import Conversation
@@ -1011,7 +1011,7 @@ def usage_summary():
 
 
 @profile_bp.route("/api/usage/users/new")
-@login_required
+@admin_required
 def usage_users_new():
     if db.engine.dialect.name != "postgresql":
         return jsonify([])
@@ -1042,7 +1042,7 @@ def usage_users_new():
 
 
 @profile_bp.route("/api/usage/users/cumulative")
-@login_required
+@admin_required
 def usage_users_cumulative():
     if db.engine.dialect.name != "postgresql":
         return jsonify([])
