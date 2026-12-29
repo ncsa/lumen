@@ -443,6 +443,13 @@ ilw-content .btn-primary:active {
     box-shadow: 0 0 0 2px #fff;
 }
 
+/* Bootstrap also rings .btn-close and .navbar-toggler on plain :focus, so a
+   mouse press shows a ring too; keep rings for keyboard focus only. */
+:is(.btn, .btn-close, .nav-link, .navbar-brand, .navbar-toggler,
+    .attach-btn, .chip-remove, .consent-info-btn, .ack-btn, .cfg-nav-btn):focus:not(:focus-visible) {
+    box-shadow: none;
+}
+
 /* ── Navbar ──────────────────────────────────────────────────── */
 .navbar-lumen {
     background-color: #e2e3e3;
