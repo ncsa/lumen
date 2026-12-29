@@ -1128,6 +1128,13 @@ def _do_audio(kind: str):
     ``{type: "duration", seconds: N}`` and are billed per hour of audio, while
     gpt-4o-transcribe-style models report token usage and are billed per token.
     """
+    entity_id = g.entity.id
+    ak_id = g.api_key.id
+    # Release the connection api_key_required checked out before the form is
+    # touched: api_bp is CSRF-exempt, so the multipart body is read from the
+    # client here, and a slow upload must not pin a pool connection.
+    db.session.remove()
+
     model_name = request.form.get("model")
     upload = request.files.get("file")
     if not upload:
@@ -1135,8 +1142,7 @@ def _do_audio(kind: str):
     if not model_name:
         return _err("model is required")
 
-    # Read the upload into memory now, before we release the DB connection and
-    # call upstream — the request stream is not available after db.session.remove().
+    # Read the file into memory: the upstream call needs the bytes.
     file_name = upload.filename or "audio"
     file_data = upload.read()
     file_type = upload.content_type or "application/octet-stream"
@@ -1158,9 +1164,6 @@ def _do_audio(kind: str):
     model_config, endpoint, effective, err = _preflight(model_name, purpose="audio")
     if err:
         return err
-
-    entity_id = g.entity.id
-    ak_id = g.api_key.id
 
     # Forward the endpoint's override name, else the CANONICAL model name.
     remote_model     = endpoint.model_name or model_config.model_name
