@@ -229,49 +229,40 @@ def test_get_model_unknown_returns_404(client, api_key):
 # Monitor token
 # ---------------------------------------------------------------------------
 
-def test_monitor_token_can_list_models(app, client, test_model):
+def test_monitor_token_can_list_models(app, client, test_model, monkeypatch):
     monitor = "monitor-secret-token"
-    app.config["YAML_DATA"] = {**app.config.get("YAML_DATA", {}),
-                                "api": {"monitoring": {"token": monitor}}}
-    try:
-        resp = client.get("/v1/models", headers={"Authorization": f"Bearer {monitor}"})
-        assert resp.status_code == HTTPStatus.OK
-        # Monitor sees all models, not filtered by entity access
-        ids = [m["id"] for m in resp.get_json()["data"]]
-        assert test_model["model_name"] in ids
-    finally:
-        app.config["YAML_DATA"].pop("api", None)
+    monkeypatch.setitem(app.config, "YAML_DATA", {**app.config.get("YAML_DATA", {}),
+                                                  "api": {"monitoring": {"token": monitor}}})
+    resp = client.get("/v1/models", headers={"Authorization": f"Bearer {monitor}"})
+    assert resp.status_code == HTTPStatus.OK
+    # Monitor sees all models, not filtered by entity access
+    ids = [m["id"] for m in resp.get_json()["data"]]
+    assert test_model["model_name"] in ids
 
 
-def test_monitor_token_can_get_model(app, client, test_model):
+def test_monitor_token_can_get_model(app, client, test_model, monkeypatch):
     monitor = "monitor-secret-token-2"
-    app.config["YAML_DATA"] = {**app.config.get("YAML_DATA", {}),
-                                "api": {"monitoring": {"token": monitor}}}
-    try:
-        resp = client.get(
-            f"/v1/models/{test_model['model_name']}",
-            headers={"Authorization": f"Bearer {monitor}"},
-        )
-        assert resp.status_code == HTTPStatus.OK
-        assert resp.get_json()["id"] == test_model["model_name"]
-    finally:
-        app.config["YAML_DATA"].pop("api", None)
+    monkeypatch.setitem(app.config, "YAML_DATA", {**app.config.get("YAML_DATA", {}),
+                                                  "api": {"monitoring": {"token": monitor}}})
+    resp = client.get(
+        f"/v1/models/{test_model['model_name']}",
+        headers={"Authorization": f"Bearer {monitor}"},
+    )
+    assert resp.status_code == HTTPStatus.OK
+    assert resp.get_json()["id"] == test_model["model_name"]
 
 
-def test_monitor_token_blocked_from_chat_completions(app, client):
+def test_monitor_token_blocked_from_chat_completions(app, client, monkeypatch):
     monitor = "monitor-secret-token-3"
-    app.config["YAML_DATA"] = {**app.config.get("YAML_DATA", {}),
-                                "api": {"monitoring": {"token": monitor}}}
-    try:
-        resp = client.post(
-            "/v1/chat/completions",
-            headers={"Authorization": f"Bearer {monitor}"},
-            json={"model": "test-model", "messages": [{"role": "user", "content": "hi"}]},
-        )
-        assert resp.status_code == HTTPStatus.FORBIDDEN
-        assert resp.get_json()["error"]["type"] == "authentication_error"
-    finally:
-        app.config["YAML_DATA"].pop("api", None)
+    monkeypatch.setitem(app.config, "YAML_DATA", {**app.config.get("YAML_DATA", {}),
+                                                  "api": {"monitoring": {"token": monitor}}})
+    resp = client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {monitor}"},
+        json={"model": "test-model", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert resp.status_code == HTTPStatus.FORBIDDEN
+    assert resp.get_json()["error"]["type"] == "authentication_error"
 
 
 @pytest.mark.parametrize("call", [
@@ -1086,12 +1077,11 @@ def test_acknowledge_no_requirements_is_noop(
         assert count == 0
 
 
-def test_monitor_token_cannot_acknowledge(app, client, test_model):
+def test_monitor_token_cannot_acknowledge(app, client, test_model, monkeypatch):
     monitor = "monitor-ack-token"
-    with app.app_context():
-        yaml = dict(app.config.get("YAML_DATA") or {})
-        yaml["api"] = {**yaml.get("api", {}), "monitoring": {"token": monitor}}
-        app.config["YAML_DATA"] = yaml
+    yaml = dict(app.config.get("YAML_DATA") or {})
+    yaml["api"] = {**yaml.get("api", {}), "monitoring": {"token": monitor}}
+    monkeypatch.setitem(app.config, "YAML_DATA", yaml)
     resp = client.post(
         f"/v1/models/{test_model['model_name']}/acknowledge",
         headers={"Authorization": f"Bearer {monitor}"},

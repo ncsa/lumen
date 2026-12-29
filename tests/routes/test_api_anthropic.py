@@ -254,16 +254,13 @@ def test_disabled_entity(app, client, test_user, api_key, fresh_rate_limit):
     assert resp.get_json()["error"]["type"] == "permission_error"
 
 
-def test_monitor_token_cannot_send_messages(app, client, fresh_rate_limit):
+def test_monitor_token_cannot_send_messages(app, client, fresh_rate_limit, monkeypatch):
     monitor = "monitor-secret-anthropic"
-    app.config["YAML_DATA"] = {**app.config.get("YAML_DATA", {}),
-                                "api": {"monitoring": {"token": monitor}}}
-    try:
-        resp = _post(client, monitor)
-        assert resp.status_code == HTTPStatus.FORBIDDEN
-        assert resp.get_json()["error"]["type"] == "permission_error"
-    finally:
-        app.config["YAML_DATA"].pop("api", None)
+    monkeypatch.setitem(app.config, "YAML_DATA", {**app.config.get("YAML_DATA", {}),
+                                                  "api": {"monitoring": {"token": monitor}}})
+    resp = _post(client, monitor)
+    assert resp.status_code == HTTPStatus.FORBIDDEN
+    assert resp.get_json()["error"]["type"] == "permission_error"
 
 
 # ---------------------------------------------------------------------------
