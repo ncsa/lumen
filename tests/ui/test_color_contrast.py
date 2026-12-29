@@ -28,20 +28,36 @@ checked by hand. ``KNOWN_FAILURES`` maps (path, state, theme) to the selectors
 that still fail; a listed selector that passes fails the test too, so the list
 can only shrink.
 """
+import json
+import re
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from http import HTTPStatus
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
+from flask import abort
+from markupsafe import Markup
+from sqlalchemy import select
 
 from lumen.extensions import db
+from lumen.models.api_key import APIKey
+from lumen.models.conversation import Conversation
+from lumen.models.entity import Entity
 from lumen.models.entity_limit import EntityLimit
+from lumen.models.entity_manager import EntityManager
 from lumen.models.entity_model_consent import EntityModelConsent
+from lumen.models.group import Group
+from lumen.models.group_member import GroupMember
+from lumen.models.group_rule import GroupRule
+from lumen.models.message import Message
 from lumen.models.model_config import ModelConfig
 from lumen.models.model_endpoint import ModelEndpoint
+from lumen.services.audit import ERASED_USER_TOKEN, group_ref, project_ref, record_audit, user_ref
+from lumen.timeutils import utcnow
 from tests.conftest import make_group_with_member, make_project
+from tests.ui.conftest import VENDOR_JS
 from tests.ui.test_key_tables import (
     BOOTSTRAP_JS,
     BOOTSTRAP_JS_URL,
@@ -50,6 +66,7 @@ from tests.ui.test_key_tables import (
     _seed_privileged_keys,
 )
 from tests.ui.test_models_filter_browser import BOOTSTRAP_CSS, BOOTSTRAP_CSS_URL
+from tests.ui.test_usage_fetches import CHART_STUB
 
 VENDOR = Path(__file__).parent.parent / "fixtures" / "vendor"
 AXE_JS = VENDOR / "axe-core-4.14.1.min.js"
@@ -64,9 +81,12 @@ VENDORED = {
     TOOLKIT_CSS_URL: ("text/css", VENDOR / "illinois-toolkit-3.css"),
     TOOLKIT_JS_URL: ("application/javascript", VENDOR / "illinois-toolkit-3.js"),
     BRAND_CSS_URL: ("text/css", VENDOR / "illinois-brand.css"),
+    # The renderers /chat loads.
+    **{url: ("application/javascript", path) for url, path in VENDOR_JS.items()},
 }
 
 THEMES = ["default", "illinois", "uic", "uis"]
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 # (path, state, selectors the page must contain): the help index with its
 # active sidebar link, and a help page with inline code, a table, a blockquote
@@ -95,9 +115,52 @@ SKIPS: dict[tuple[str, str], dict[str, str]] = {
     ("/profile", "new key dialog, generating"): {"#key-type-select": _SELECT, "#key-ttl-select": _SELECT},
     ("/profile", "new key dialog, key generated"): {"#key-type-select": _SELECT, "#key-ttl-select": _SELECT},
     ("/profile", "edit expiry dialog"): {"#edit-key-ttl-select": _SELECT},
+    ("/connect", "user, default"): {"#connect-model": _SELECT},
+    ("/device?code={device_code}", "user, consent"): {"#consent-key-ttl": _SELECT},
+    ("/usage", "user, with data"): {"#period-select": _SELECT},
+    ("/usage", "admin, with data"): {"#period-select": _SELECT},
+    ("/projects", "user, active and inactive"): {"#project-per-page": _SELECT},
+    ("/projects", "admin, active and inactive"): {"#project-per-page": _SELECT},
+    ("/groups", "user, active and inactive"): {"#group-per-page": _SELECT},
+    ("/groups", "admin, active and inactive"): {"#group-per-page": _SELECT},
+    ("/groups/{group}", "user, members"): {"#member-per-page": _SELECT},
+    ("/groups/{group}", "admin, members"): {"#member-per-page": _SELECT},
+    ("/groups/{group}", "admin, rules tab"): {"#rule-match-1": _SELECT},
+    ("/admin/users", "admin, default"): {"#perPage": _SELECT},
+    ("/admin/config", "admin, default"): {"#a-theme": _SELECT, "#db-logging": _SELECT, "#log-level": _SELECT},
+    ("/admin/audit", "admin, every action kind"): {"#f-actor-mode": _SELECT, "#f-target": _SELECT, "#perPage": _SELECT},
 }
 
-KNOWN_FAILURES: dict[tuple[str, str, str], set[str]] = {}
+# Recorded by the full-site inventory; the later fixes empty it page group by page group.
+# Inline code in the Connect page's grey notes: #c32a74 on #e2e3e5, 4.18:1.
+_CONNECT_CODE = {
+    '#pane-opencode > .mt-2.alert-secondary[role="note"] > code:nth-child(3)',
+    '#pane-opencode > .mt-2.alert-secondary[role="note"] > ul > li:nth-child(1) > code',
+    '#pane-opencode > .mt-2.alert-secondary[role="note"] > ul > li:nth-child(2) > code',
+    '.mt-2.alert-secondary[role="note"] > code:nth-child(4)',
+    "code:nth-child(6)",
+    "li:nth-child(3) > code",
+}
+# The audit log's key buttons and model links in an open action: #0d6efd on #f8f9fa, 4.26:1.
+_AUDIT_LINKS = {
+    '.audit-child:nth-child(1) > td[data-label="Key"] > .audit-key.btn-link.btn-sm',
+    '.audit-child:nth-child(2) > td[data-label="Key"] > .audit-key.btn-link.btn-sm',
+    'a[href$="healthy-model"]',
+}
+KNOWN_FAILURES: dict[tuple[str, str, str], set[str]] = {
+    # Shared chrome and public pages.
+    **{("/connect", "user, default", theme): _CONNECT_CODE for theme in THEMES},
+    # The consent page's outline-warning acknowledge button: #ffc107 on white, 1.63:1.
+    **{("/device?code={device_code}", "user, consent", theme): {".btn-sm"} for theme in THEMES},
+    # Chat, usage and models. The message info icon is #a9adb1 on #f8f9fa, 2.14:1; a link in an
+    # assistant reply is #0d6efd on the theme's bubble colour.
+    **{("/chat", "user, conversation", theme): {".info-icon", 'a[href$="example.com"]'} for theme in THEMES},
+    # Projects, groups and admin pages. The config editor's Reset button is #6c757d on #f8f9fa, 4.44:1.
+    **{("/admin/config", "admin, default", theme): {"#btn-reset"} for theme in THEMES},
+    ("/admin/audit", "admin, every action kind", "default"): _AUDIT_LINKS,
+    ("/admin/audit", "admin, every action kind", "uic"): _AUDIT_LINKS,
+    ("/admin/audit", "admin, every action kind", "uis"): _AUDIT_LINKS,
+}
 
 STYLESHEET_LOADED = """async theme => {
     const missing = [];
@@ -208,7 +271,7 @@ def _page_opener(client, browser):
 
     pages = []
 
-    def _open(path):
+    def _open(path, status=HTTPStatus.OK):
         # Bootstrap turns its fades off for reduced motion, so a tab or dialog is
         # fully opaque once it is shown, and axe measures its final colours.
         page = browser.new_page(reduced_motion="reduce")
@@ -216,7 +279,7 @@ def _page_opener(client, browser):
         page.set_default_timeout(10_000)
         page.route("**/*", handle)
         response = page.goto(f"{ORIGIN}{path}")
-        assert response.status == HTTPStatus.OK, f"{path} answered {response.status}"
+        assert response.status == status, f"{path} answered {response.status}, expected {status}"
         return page
 
     return _open, pages
@@ -274,6 +337,8 @@ def _assert_contrast(page, path, state, theme, expected, context=None):
 
     found = {}
     for node in nodes:
+        # Row ids carry the seeded rows' uuids, which differ on every run.
+        node["selector"] = UUID_RE.sub("<uuid>", node["selector"])
         if node["kind"] == "incomplete" and node["selector"] in skips:
             continue
         found.setdefault(node["selector"], _describe(node))
@@ -393,3 +458,286 @@ def test_profile_text_contrast(app, admin_open_page, admin_user, state, coin_lim
         page.wait_for_selector("#key-tbody tr td .ttl-key-btn")
         action(page)
         _assert_contrast(page, "/profile", state, theme, expected, context)
+
+
+# --- Every other page ---------------------------------------------------------
+# Each page as the users who see it differently: signed out ("anon"), a normal
+# user ("user", a manager of the seeded project and a member of both groups) and
+# an admin in admin mode ("admin"). Every page built on base.html also shows the
+# announcement banner and one flash message per alert category base.html renders.
+# Paths name the seeded rows by their key in _seed_site; that template, not the
+# real path, is the key in KNOWN_FAILURES and SKIPS.
+
+FLASH_CATEGORIES = ["success", "danger", "warning", "info", "secondary"]
+ANNOUNCEMENT = Markup('Scheduled maintenance on Friday. <a href="/help/">Read more</a>')
+# /usage reads its numbers from TimescaleDB views, which the SQLite test database
+# lacks, so the page gets them from these stubs (#stat-* cards and the heatmap).
+USAGE_SUMMARY = {"requests": 1234, "tokens": 5_678_901, "cost": 12.5, "new_users": 3,
+                 "last_active": "2026-12-01T12:00:00Z"}
+USAGE_HEATMAP = [{"dow": dow, "hour": hour, "count": (dow + 1) * (hour + 1)} for dow in range(7) for hour in range(24)]
+
+
+def _seed_site(app, user_id, admin_id):
+    """Seed every state the pages below show; return {name: public id} for their paths."""
+    now = utcnow().replace(microsecond=0)
+    with app.app_context():
+        user, admin = db.session.get(Entity, user_id), db.session.get(Entity, admin_id)
+        other = Entity(entity_type="user", email="other@example.com", name="Other User", initials="OU", active=True)
+        db.session.add_all([other, Entity(entity_type="user", email="gone@example.com", name="Inactive User",
+                                          initials="IU", active=False)])
+        db.session.flush()
+
+        # Models in each health and access state, one with an admin notice, one only the admin may use.
+        models = {}
+        for name, needs_ack, early_access, notice, owner in (
+            ("healthy-model", False, False, "Responses may be **slow** this week.", None),
+            ("degraded-model", False, False, None, None),
+            ("down-model", False, False, None, None),
+            ("ack-model", True, True, None, None),
+            ("consented-model", True, False, None, None),
+            ("private-model", False, False, None, admin_id),
+        ):
+            models[name] = ModelConfig(model_name=name, input_cost_per_million=1, output_cost_per_million=2,
+                                       needs_ack=needs_ack, early_access=early_access, notice=notice,
+                                       ack_message="Read the terms first." if needs_ack else None,
+                                       owner_entity_id=owner, description=f"The {name}.")
+        db.session.add_all(models.values())
+        db.session.flush()
+        endpoints = [("healthy-model", True), ("degraded-model", True), ("degraded-model", False),
+                     ("down-model", False), ("ack-model", True), ("consented-model", True), ("private-model", True)]
+        db.session.add_all([
+            ModelEndpoint(model_config_id=models[name].id, url=f"http://localhost:9999/v{i}", model_name="dummy",
+                          api_key="k", healthy=healthy)
+            for i, (name, healthy) in enumerate(endpoints)
+        ])
+        db.session.add(EntityModelConsent(entity_id=user_id, model_config_id=models["consented-model"].id,
+                                          consented_at=datetime(2026, 1, 1)))
+
+        # Projects: an active one the admin owns with the user as manager and another member as user,
+        # with live, expired and revoked keys; an inactive one the user owns.
+        project = make_project("contrast-project", owner_id=admin_id)
+        db.session.add_all([
+            EntityManager(user_entity_id=user_id, project_entity_id=project.id, role="manager"),
+            EntityManager(user_entity_id=other.id, project_entity_id=project.id, role="user"),
+        ])
+        make_project("inactive-project", owner_id=user_id, active=False)
+        db.session.add_all([
+            APIKey(entity_id=project.id, created_by_entity_id=user_id, name="project-key", key_hash="a" * 64,
+                   key_hint="sk_proj...000a", expires_at=now + timedelta(days=3)),
+            APIKey(entity_id=project.id, created_by_entity_id=user_id, name="expired-project-key",
+                   key_hash="b" * 64, key_hint="sk_proj...000b", expires_at=now - timedelta(days=1),
+                   revoked_at=now - timedelta(days=1)),
+            APIKey(entity_id=project.id, created_by_entity_id=user_id, name="revoked-project-key",
+                   key_hash="c" * 64, key_hint="sk_proj...000c", revoked_at=now - timedelta(days=2),
+                   revoked_by_entity_id=admin_id),
+        ])
+
+        # Groups: an active one the admin owns, with a rule, and an inactive one; the user is in both.
+        group = Group(name="contrast-group", active=True, description="People in the contrast test.")
+        inactive_group = Group(name="inactive-group", active=False)
+        db.session.add_all([group, inactive_group])
+        db.session.flush()
+        db.session.add_all([
+            GroupMember(group_id=group.id, entity_id=admin_id, is_owner=True),
+            GroupMember(group_id=group.id, entity_id=user_id),
+            GroupMember(group_id=group.id, entity_id=project.id),
+            GroupMember(group_id=inactive_group.id, entity_id=user_id),
+            GroupRule(group_id=group.id, field="affiliation", match="contains", value="staff"),
+        ])
+
+        # A conversation for each signed-in user: a question with an attached document, and an
+        # answer with its thinking and token counts.
+        for owner_id in (user_id, admin_id):
+            conversation = Conversation(entity_id=owner_id, title="Contrast chat", model="healthy-model")
+            db.session.add(conversation)
+            db.session.flush()
+            db.session.add_all([
+                Message(conversation_id=conversation.id, role="user", created_at=datetime(2026, 1, 2, 3, 4, 5),
+                        content="[Document: notes.md]\n\nThe notes.\n\n---\n\nSummarise `notes.md`, please."),
+                Message(conversation_id=conversation.id, role="assistant", created_at=datetime(2026, 1, 2, 3, 4, 6),
+                        content="A **summary** with `code` and a [link](https://example.com).",
+                        thinking="The user wants a short summary.",
+                        input_tokens=30, output_tokens=12, thinking_tokens=5),
+            ])
+
+        # One audit action of each kind, as scripts/screenshots.py seeds them for audit-log.png.
+        key = db.session.execute(select(APIKey).filter_by(name="project-key")).scalar_one()
+
+        def at(hours):
+            return now - timedelta(hours=6 - hours)
+
+        signup = record_audit(user, "signup", actor=user, created_at=at(0))
+        record_audit(user, "group", None, group_ref(group), note="auto-join", part_of=signup)
+        record_audit(other, "role", None, "manager", note=project_ref(project), actor=admin, created_at=at(1))
+        created = record_audit(key, "created", actor=user, created_at=at(2))
+        record_audit(key, "owner", None, project_ref(project), part_of=created)
+        record_audit(key, "key_type", None, "normal", part_of=created)
+        reload = record_audit("config", "config.yaml reload", note="reload", created_at=at(3))
+        record_audit(("config", "rate_limiting"), "rate_limiting.chat", "60/minute", "120/minute", part_of=reload)
+        record_audit(models["healthy-model"], "input_cost_per_million", "1", "2", part_of=reload)
+        record_audit(project, "owner", ERASED_USER_TOKEN, user_ref(admin), actor=admin, created_at=at(4))
+        record_audit("user", "erased", created_at=at(5))
+        db.session.commit()
+        return {"project": project.uuid, "group": group.uuid, "user": user.uuid}
+
+
+def _sign_in(client, user, admin):
+    """Sign `user` in (None: stay signed out) and queue one flash message per alert category."""
+    with client.session_transaction() as sess:
+        if user:
+            sess.update(entity_uuid=user["uuid"], entity_name=user["name"], initials=user["initials"],
+                        gravatar_hash=user["gravatar_hash"], admin_mode=admin)
+        sess["_flashes"] = [(category, f"A {category} message.") for category in FLASH_CATEGORIES]
+
+
+def _device_code(client):
+    """Start a device-code key request; return its user code for the consent page."""
+    resp = client.post("/oauth/device_authorization",
+                       data={"client_id": "lumen-cli", "name": "contrast-check", "author": "lumen"})
+    assert resp.status_code == HTTPStatus.OK
+    return resp.get_json()["user_code"]
+
+
+def _wait(selector):
+    def action(page):
+        page.wait_for_selector(selector)
+    return action
+
+
+def _click(selector, then):
+    def action(page):
+        page.click(selector)
+        page.wait_for_selector(then)
+    return action
+
+
+def _chat_conversation(page):
+    # Dispatched, not clicked: in the illinois theme the toolkit footer can cover
+    # the sidebar while ilw-page lays the page out.
+    page.dispatch_event(".conv-item", "click")
+    page.wait_for_selector(".chat-bubble-user .attach-chip")
+    page.eval_on_selector(".thinking-block", "details => { details.open = true; }")
+    page.wait_for_selector(".thinking-block[open] .thinking-text")
+
+
+def _usage_with_data(page):
+    page.add_init_script(CHART_STUB)
+    for endpoint, body in (("summary", USAGE_SUMMARY), ("heatmap", USAGE_HEATMAP)):
+        page.route(f"**/api/usage/{endpoint}?**", lambda route, request, body=body: route.fulfill(
+            status=200, content_type="application/json", body=json.dumps(body)))
+    page.reload()
+    page.wait_for_function("document.getElementById('stat-tokens').textContent === '5.7 million'")
+    page.wait_for_selector("#heatmap-body td")
+
+
+def _project_keys(page):
+    page.click("#tab-keys")
+    page.wait_for_selector("#pane-keys.show")
+    page.check("#show-revoked-cb")
+    page.wait_for_selector("#pane-keys .badge.bg-secondary")
+
+
+def _open_audit_action(page):
+    page.wait_for_selector("#auditBody tr.audit-action")
+    page.click("#auditBody tr.audit-action:has-text('Config reloaded') .audit-toggle")
+    page.wait_for_selector("#auditBody tr.audit-action.is-open")
+
+
+def _server_error(monkeypatch, app):
+    def fail():
+        abort(HTTPStatus.INTERNAL_SERVER_ERROR)
+    monkeypatch.setitem(app.view_functions, "help_bp.index_page", fail)
+
+
+# (user, path, state, status, setup(monkeypatch, app) or None, action or None,
+#  selectors the state must contain, axe context)
+SITE_CASES = [
+    # Shared chrome and public pages.
+    ("anon", "/", "signed out", HTTPStatus.OK, None, None, ["a[href*='login']"], None),
+    ("user", "/admin/users", "403", HTTPStatus.FORBIDDEN, None, None, [".announcement-banner", ".alert-secondary"],
+     None),
+    ("user", "/contrast-missing", "404", HTTPStatus.NOT_FOUND, None, None, [".alert-success"], None),
+    ("user", "/help/", "500", HTTPStatus.INTERNAL_SERVER_ERROR, _server_error, None, [".alert-danger"], None),
+    ("user", "/connect", "default", HTTPStatus.OK, None, None, [".alert-warning"], None),
+    ("user", "/device", "code entry", HTTPStatus.OK, None, None, ["input"], None),
+    ("user", "/device?code={device_code}", "consent", HTTPStatus.OK, None, None, ["form"], None),
+    ("user", "/device/error", "unknown code", HTTPStatus.BAD_REQUEST, None, None, ["h1"], None),
+    # Chat, usage and models.
+    ("user", "/chat", "conversation", HTTPStatus.OK, None, _chat_conversation,
+     [".chat-bubble-user", ".chat-bubble-assistant", ".msg-meta", ".attach-chip"], None),
+    ("user", "/usage", "with data", HTTPStatus.OK, None, _usage_with_data, ["#stat-last-active"], None),
+    ("admin", "/usage", "with data", HTTPStatus.OK, None, _usage_with_data, ["#all-users-check"], None),
+    ("user", "/models", "every health and access state", HTTPStatus.OK, None, None, [
+        ".model-health[data-health=ok]", ".model-health[data-health=degraded]",
+        ".model-health[data-health=down]", ".model-row-ack .ack-btn", "li[data-model=consented-model]",
+    ], None),
+    ("user", "/models", "access list open", HTTPStatus.OK, None,
+     _click("li[data-model=ack-model] .model-row-toggle", "li[data-model=ack-model] .collapse.show"),
+     ["li[data-model=ack-model] .model-access-list"], None),
+    ("admin", "/models", "every health and access state", HTTPStatus.OK, None, None,
+     ["li[data-model=private-model]"], None),
+    ("user", "/models/healthy-model", "healthy, notice", HTTPStatus.OK, None, None, ["#model-notice"], None),
+    ("user", "/models/degraded-model", "degraded", HTTPStatus.OK, None, None, [".badge.bg-warning"], None),
+    ("user", "/models/down-model", "down", HTTPStatus.OK, None, None, [".badge.bg-danger"], None),
+    ("user", "/models/ack-model", "needs acknowledgement", HTTPStatus.OK, None, None,
+     [".card-header.bg-warning", "#ack-open-btn", ".badge.bg-info"], None),
+    ("user", "/models/ack-model", "acknowledgement dialog", HTTPStatus.OK, None, _click("#ack-open-btn", "#ackModal.show"),
+     ["#ack-accept-btn"], "#ackModal"),
+    ("user", "/models/consented-model", "acknowledged", HTTPStatus.OK, None, None,
+     [".card.border-warning .local-datetime"], None),
+    ("admin", "/models/private-model", "admin access card", HTTPStatus.OK, None, None,
+     ["#model-access-owner"], None),
+    # Projects, groups and admin pages.
+    ("user", "/projects", "active and inactive", HTTPStatus.OK, None, _wait("#project-tbody td a"),
+     ["#project-tbody .text-danger"], None),
+    ("admin", "/projects", "active and inactive", HTTPStatus.OK, None, _wait("#project-tbody td a"),
+     ["#project-tbody .toggle-btn"], None),
+    ("user", "/projects/{project}", "members", HTTPStatus.OK, None, None,
+     [".badge.bg-primary", ".badge.bg-secondary", ".badge.bg-light"], None),
+    ("user", "/projects/{project}", "keys tab, revoked shown", HTTPStatus.OK, None, _project_keys,
+     ["#pane-keys .badge.bg-secondary"], None),
+    ("user", "/projects/{project}", "models tab", HTTPStatus.OK, None, _click("#tab-models", "#pane-models.show"),
+     ["#pane-models .badge.bg-success", "#pane-models .badge.bg-warning", "#pane-models .badge.bg-danger"], None),
+    ("admin", "/projects/{project}", "members", HTTPStatus.OK, None, None, [".badge.bg-primary"], None),
+    ("user", "/groups", "active and inactive", HTTPStatus.OK, None, _wait("#group-tbody td a"),
+     ["#group-tbody .text-danger"], None),
+    ("admin", "/groups", "active and inactive", HTTPStatus.OK, None, _wait("#group-tbody td a"),
+     ["#group-tbody .text-danger"], None),
+    ("user", "/groups/{group}", "members", HTTPStatus.OK, None, _wait("#member-table .badge.bg-primary"),
+     ["#member-table .badge.bg-secondary"], None),
+    ("admin", "/groups/{group}", "members", HTTPStatus.OK, None, _wait("#member-table .badge.bg-primary"),
+     ["#member-table .badge.bg-secondary"], None),
+    ("admin", "/groups/{group}", "rules tab", HTTPStatus.OK, None, _click("#tab-rules", "#pane-rules.show"),
+     ["#pane-rules"], None),
+    ("admin", "/admin/users", "default", HTTPStatus.OK, None, _wait("#userTableBody tr td a"),
+     ["#userTableBody tr"], None),
+    ("admin", "/admin/users/{user}/profile", "another user's profile", HTTPStatus.OK, None, None,
+     ["#key-table"], None),
+    ("admin", "/admin/config", "default", HTTPStatus.OK, None, None, ["main"], None),
+    ("admin", "/admin/audit", "every action kind", HTTPStatus.OK, None, _open_audit_action,
+     ["#auditBody tr.audit-detail, #auditBody tr.is-open + tr"], None),
+]
+
+
+@pytest.mark.parametrize("theme", THEMES)
+@pytest.mark.parametrize(("who", "path", "state", "status", "setup", "action", "expected", "context"), SITE_CASES,
+                         ids=[f"{case[0]} {case[1]} {case[2]}" for case in SITE_CASES])
+def test_site_text_contrast(app, client, browser, test_user, admin_user, monkeypatch, who, path, state, status,
+                            setup, action, expected, context, theme):
+    ids = _seed_site(app, test_user["id"], admin_user["id"])
+    monkeypatch.setitem(app.config, "APP_ANNOUNCEMENT", ANNOUNCEMENT)
+    if setup:
+        setup(monkeypatch, app)
+    _sign_in(client, {"anon": None, "user": test_user, "admin": admin_user}[who], who == "admin")
+    if "{device_code}" in path:
+        ids["device_code"] = _device_code(client)
+    _open, pages = _page_opener(client, browser)
+    try:
+        with _theme(app, theme):
+            page = _open(path.format(**ids), status)
+            if action:
+                action(page)
+            _assert_contrast(page, path, f"{who}, {state}", theme, expected, context)
+    finally:
+        for page in pages:
+            page.close()
