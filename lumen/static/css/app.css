@@ -450,6 +450,15 @@ ilw-content .btn-primary:active {
     box-shadow: none;
 }
 
+/* The default theme's header is primary-coloured, so a primary ring would not
+   show on it: draw the ring white there. (0,3,0), and the full shorthand, so it
+   does not depend on the shared rule above. */
+.navbar-dark :is(.navbar-brand, .nav-link, .navbar-toggler):focus-visible {
+    outline: 3px solid #fff;
+    outline-offset: 2px;
+    box-shadow: none;
+}
+
 /* ── Navbar ──────────────────────────────────────────────────── */
 .navbar-lumen {
     background-color: #e2e3e3;

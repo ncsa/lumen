@@ -256,3 +256,34 @@ def test_shared_ring_has_white_halo(auth_client, browser, open_as):
     page = open_as(auth_client, browser, "/models", ".model-sort-btn")
     ring = _keyboard_focus(page, ".model-row-toggle, #main-content .btn:not(.model-sort-btn)")
     assert ring["shadow"] == WHITE_HALO, ring
+
+
+def _assert_white_ring(ring, what):
+    assert ring["focused"], f"{what} did not get focus"
+    assert ring["style"] == "solid", f"{what}: outline {ring}"
+    assert ring["width"] >= 2, f"{what}: outline {ring}"
+    assert ring["color"] == "rgb(255, 255, 255)", f"{what}: outline {ring}"
+
+
+def test_header_links_show_white_ring(auth_client, browser, open_as):
+    page = open_as(auth_client, browser, "/chat", "#chat-input")
+    nav = page.locator("nav.navbar-dark")
+    reached = []
+    for _ in range(40):
+        page.keyboard.press("Tab")
+        if not nav.evaluate("nav => nav.contains(document.activeElement)"):
+            if reached:
+                break  # Tab has left the header
+            continue
+        el = page.locator(":focus")
+        reached.append(el.evaluate("el => el.textContent.trim()"))
+        _assert_white_ring(el.evaluate(RING_JS), reached[-1])
+    assert reached[0] == page.locator(".navbar-brand").inner_text().strip(), reached
+    assert reached[-1] == "Log Out", reached
+    assert len(reached) == 1 + page.locator("nav .nav-link").count(), reached
+
+
+def test_header_menu_toggle_shows_white_ring(auth_client, browser, open_as):
+    page = open_as(auth_client, browser, "/chat", "#chat-input", width=375)
+    assert page.locator(".navbar-toggler").is_visible()
+    _assert_white_ring(_tab_to(page, ".navbar-toggler"), ".navbar-toggler")
