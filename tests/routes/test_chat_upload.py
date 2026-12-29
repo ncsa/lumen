@@ -64,20 +64,17 @@ def test_upload_text_file_returns_doc(auth_client):
     assert body["text"] == "hello world"
 
 
-def test_upload_text_file_truncated_at_max_chars(app, auth_client):
+def test_upload_text_file_truncated_at_max_chars(app, auth_client, monkeypatch):
     # Override max_text_chars via YAML_DATA so we don't have to allocate 100k bytes.
-    app.config["YAML_DATA"] = {
+    monkeypatch.setitem(app.config, "YAML_DATA", {
         **app.config.get("YAML_DATA", {}),
         "chat": {"upload": {"max_text_chars": 10}},
-    }
-    try:
-        resp = _post_upload(auth_client, "long.txt", b"abcdefghijklmnopqrstuvwxyz")
-        assert resp.status_code == HTTPStatus.OK
-        body = resp.get_json()
-        assert body["text"].startswith("abcdefghij")
-        assert "Document truncated" in body["text"]
-    finally:
-        app.config["YAML_DATA"].get("chat", {}).pop("upload", None)
+    })
+    resp = _post_upload(auth_client, "long.txt", b"abcdefghijklmnopqrstuvwxyz")
+    assert resp.status_code == HTTPStatus.OK
+    body = resp.get_json()
+    assert body["text"].startswith("abcdefghij")
+    assert "Document truncated" in body["text"]
 
 
 def test_upload_png_image_returns_data_url(auth_client):
@@ -115,18 +112,15 @@ def test_upload_corrupt_pdf_returns_400(auth_client):
     assert "PDF" in resp.get_json()["error"]
 
 
-def test_upload_custom_allowed_extensions(app, auth_client):
+def test_upload_custom_allowed_extensions(app, auth_client, monkeypatch):
     """upload.allowed_extensions in YAML_DATA narrows the whitelist."""
-    app.config["YAML_DATA"] = {
+    monkeypatch.setitem(app.config, "YAML_DATA", {
         **app.config.get("YAML_DATA", {}),
         "chat": {"upload": {"allowed_extensions": ["txt"]}},
-    }
-    try:
-        # png is no longer allowed
-        resp = _post_upload(auth_client, "pixel.png", _PNG_1x1)
-        assert resp.status_code == HTTPStatus.BAD_REQUEST
-        # txt still allowed
-        resp = _post_upload(auth_client, "ok.txt", b"hi")
-        assert resp.status_code == HTTPStatus.OK
-    finally:
-        app.config["YAML_DATA"].get("chat", {}).pop("upload", None)
+    })
+    # png is no longer allowed
+    resp = _post_upload(auth_client, "pixel.png", _PNG_1x1)
+    assert resp.status_code == HTTPStatus.BAD_REQUEST
+    # txt still allowed
+    resp = _post_upload(auth_client, "ok.txt", b"hi")
+    assert resp.status_code == HTTPStatus.OK

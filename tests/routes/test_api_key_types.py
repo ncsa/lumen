@@ -54,10 +54,9 @@ PROXY_ROUTES = [
 
 
 @pytest.fixture
-def monitor_token(app):
-    app.config["YAML_DATA"] = {**app.config.get("YAML_DATA", {}), "api": {"monitoring": {"token": MONITOR}}}
-    yield MONITOR
-    app.config["YAML_DATA"].pop("api", None)
+def monitor_token(app, monkeypatch):
+    monkeypatch.setitem(app.config, "YAML_DATA", {**app.config.get("YAML_DATA", {}), "api": {"monitoring": {"token": MONITOR}}})
+    return MONITOR
 
 
 @pytest.fixture

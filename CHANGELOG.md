@@ -22,6 +22,7 @@ All notable changes to Lumen will be documented in this file.
 - Chat no longer lets model output inject HTML through math rendering, and a literal `%%MATH_N%%` in a reply no longer breaks the message. (#893)
 - `seed_analytics.py` runs again against the current schema and reports its progress correctly. (#913)
 - Removes the unused `uptoken.sh` script, avatar CSS classes and `appPrompt` dialog helper. (#913)
+- Tests no longer leak shared app config between tests or wait on stale database lock checks, PostgreSQL test modules always restore their environment, and stale skips and timing-dependent tests are replaced with real assertions. (#902)
 
 ## [2.5.1] - 2026-12-13
 

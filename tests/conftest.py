@@ -1,3 +1,4 @@
+import copy
 import gc
 import os
 import warnings
@@ -307,6 +308,40 @@ def restore_config(app):
     yield
     app.config.clear()
     app.config.update(saved)
+
+
+_SHARED_CONFIG_KEYS = ("YAML_DATA", "MODEL_DEFAULTS", "WTF_CSRF_ENABLED")
+_MISSING = object()
+
+
+@pytest.fixture(autouse=True)
+def restore_shared_config(request):
+    """Put back the ``app.config`` keys tests change most, after every test that uses ``app``.
+
+    A safety net, not the fix: a test that changes shared config must still
+    restore it itself (``monkeypatch.setitem(app.config, ...)``). This catches
+    the ones that forget, which would otherwise leak into every later test of
+    the session-scoped app. It deep-copies ``YAML_DATA``, ``MODEL_DEFAULTS``
+    and ``WTF_CSRF_ENABLED`` before the test, so in-place edits to the nested
+    dicts are undone too, and puts the copies back afterward (a key that was
+    absent is removed again).
+
+    The opt-in ``restore_config`` fixture is different: it saves a shallow copy
+    of the whole ``app.config`` for tests that run ``apply_hot_config``. The two
+    can run together; this one tears down after ``restore_config`` and so has
+    the last word on these three keys.
+    """
+    if "app" not in request.fixturenames:
+        yield
+        return
+    config = request.getfixturevalue("app").config
+    saved = {key: copy.deepcopy(config[key]) if key in config else _MISSING for key in _SHARED_CONFIG_KEYS}
+    yield
+    for key, value in saved.items():
+        if value is _MISSING:
+            config.pop(key, None)
+        else:
+            config[key] = value
 
 
 @pytest.fixture

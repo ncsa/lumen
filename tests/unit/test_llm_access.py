@@ -697,9 +697,9 @@ def test_consent_satisfied_follows_consent_state(mc, row, expected):
     assert _consent_satisfied(row, mc) is expected
 
 
-def test_ack_notice_text_joins_both_notices(app):
+def test_ack_notice_text_joins_both_notices(app, monkeypatch):
     mc = SimpleNamespace(needs_ack=True, early_access=True, ack_message="Be good.")
+    monkeypatch.setitem(app.config, "MODEL_DEFAULTS", {"early_access_message": "Early bird."})
     with app.app_context():
-        app.config["MODEL_DEFAULTS"] = {"early_access_message": "Early bird."}
         assert ack_notice_text(mc) == "Be good.\n\nEarly bird."
         assert ack_notice_text(SimpleNamespace(needs_ack=False, early_access=False, ack_message=None)) is None
