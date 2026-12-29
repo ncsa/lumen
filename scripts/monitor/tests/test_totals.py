@@ -2,7 +2,7 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from monitor import migrate
 from monitor.config import ConfigStore
@@ -387,3 +387,46 @@ def test_split_by_day():
         (DAY, timedelta(days=1)),
         (DAY + timedelta(days=1), timedelta(hours=1)),
     ]
+
+
+def watermark_reads(session_factory, run_it):
+    """The `SELECT … max(` statements on `daily_stats` that `run_it()` sends."""
+    engine = session_factory.kw["bind"]
+    reads = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("SELECT") and "max(" in statement.lower() and "FROM daily_stats" in statement:
+            reads.append(statement)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        run_it()
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    return reads
+
+
+@pytest.mark.parametrize("count", [1, 10])
+def test_watermarks_are_read_twice_per_run_whatever_the_model_count(env, count):
+    """Once before the models, once to close earlier days; never once per model."""
+    store, factory = env
+    sf = factory()
+    models = [model(f"m{i}") for i in range(count)]
+    run(store, sf, MIDNIGHT + timedelta(hours=23), models=models)
+    reads = watermark_reads(sf, lambda: run(store, sf, MIDNIGHT + timedelta(days=1, minutes=5), models=models))
+    assert len(reads) == 2, reads
+    assert all(rows(sf, f"m{i}")[DAY].final for i in range(count))
+
+
+def test_a_day_closes_on_the_watermark_advanced_in_the_same_run(env):
+    """Before the run the day is counted to 23:00 only; the run counts it to midnight and then closes it."""
+    store, factory = env
+    sf = factory()
+    run(store, sf, MIDNIGHT + timedelta(hours=23))
+    before = rows(sf)[DAY]
+    assert all(getattr(before, column) == MIDNIGHT + timedelta(hours=23) for column in METRICS.values())
+    result = run(store, sf, MIDNIGHT + timedelta(days=1, minutes=5))
+    after = rows(sf)[DAY]
+    assert result.finalized == 1
+    assert after.final
+    assert all(getattr(after, column) == MIDNIGHT + timedelta(days=1) for column in METRICS.values())
