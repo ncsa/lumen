@@ -224,6 +224,7 @@ def devlogin():
 
 @auth_bp.route("/callback")
 def callback():
+    db.session.remove()  # return connection to pool before the IdP calls; the email lookup below opens a fresh one
     token = oauth.provider.authorize_access_token()
     userinfo = token.get("userinfo") or oauth.provider.userinfo()
 

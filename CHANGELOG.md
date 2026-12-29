@@ -24,6 +24,7 @@ All notable changes to Lumen will be documented in this file.
 - `seed_analytics.py` runs again against the current schema and reports its progress correctly. (#913)
 - Removes the unused `uptoken.sh` script, avatar CSS classes and `appPrompt` dialog helper. (#913)
 - `/help` pages keep the example host instead of inserting a `Host`, `X-Forwarded-Host` or `X-Forwarded-Proto` value that is not a plain `http(s)` origin (which allowed `javascript:` links), and are sent with `Cache-Control: no-store`. (#894)
+- Release the DB connection before outbound HTTP calls and upload processing so slow IdP, models.dev, Hugging Face or upload work cannot pin pool connections (#900)
 
 ## [2.5.1] - 2026-12-13
 

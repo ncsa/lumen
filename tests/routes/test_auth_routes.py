@@ -180,6 +180,31 @@ def test_callback_allows_verified_email(client, email_verified, email):
     assert "/chat" in resp.headers["Location"]
 
 
+def test_callback_releases_db_connection_before_idp_calls(app, auth_client, test_user):
+    """A re-login with a session cookie runs the before_request entity lookup;
+    its connection must be back in the pool before the IdP token exchange."""
+    from unittest.mock import MagicMock, patch
+
+    from lumen.blueprints.auth import routes as auth_routes
+    with app.app_context():
+        pool = db.engine.pool
+
+    def authorize_access_token():
+        assert pool.checkedout() == 0, "DB connection held across the IdP call"
+        return {"userinfo": {"email": "testuser@example.com", "name": "Renamed User"}}
+
+    provider = MagicMock()
+    provider.authorize_access_token.side_effect = authorize_access_token
+    with patch.object(auth_routes.oauth, "provider", provider, create=True):
+        resp = auth_client.get("/callback", follow_redirects=False)
+    assert resp.status_code == HTTPStatus.FOUND
+    assert urlparse(resp.headers["Location"]).path == "/chat"
+    provider.authorize_access_token.assert_called_once()
+    with app.app_context():
+        user = db.session.get(Entity, test_user["id"])
+        assert (user.name, user.initials) == ("Renamed User", "RU")
+
+
 # ---------------------------------------------------------------------------
 # Audit log: a new user writes a "signup" row, with one child per auto-join
 # group; a plain login writes none

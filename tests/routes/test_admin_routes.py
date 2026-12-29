@@ -888,6 +888,23 @@ def test_sync_model_api_returns_modelsdev_price(admin_client, monkeypatch, auto_
     assert ("input_cost_per_million" in data["updates"]) is price_updated
 
 
+def test_sync_model_api_releases_db_connection_before_sync(app, admin_client, monkeypatch):
+    """The models.dev fetch and endpoint probes run without a pooled connection."""
+    from lumen.extensions import db
+    from lumen.services import model_sync
+    with app.app_context():
+        pool = db.engine.pool
+
+    def fake_sync(model_def):
+        assert pool.checkedout() == 0, "DB connection held across the outbound sync"
+        return {"updates": {"context_window": 8192}, "removals": []}
+
+    monkeypatch.setattr(model_sync, "sync_model", fake_sync)
+    resp = admin_client.post("/admin/api/sync_model", json={"name": "m", "endpoints": []})
+    assert resp.status_code == HTTPStatus.OK
+    assert resp.get_json() == {"updates": {"context_window": 8192}, "removals": []}
+
+
 def test_admin_analytics_redirects_to_usage(admin_client):
     resp = admin_client.get("/admin/analytics", follow_redirects=False)
     assert resp.status_code == HTTPStatus.FOUND
