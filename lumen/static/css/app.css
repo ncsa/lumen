@@ -56,6 +56,31 @@ body.fill-viewport > :has(> #main-content) > footer {
         display: none;
     }
 }
+/* Short desktop windows (about 200% zoom): the header, banner and the smallest
+   page no longer fit one screen, so the page scrolls instead. The wrapper grows
+   with its content and the page's main panel (.chat-page-layout here,
+   .help-page and .cfg-layout in their templates) is one screen tall, so the
+   header and banner scroll away and the panel, with its own scrollers, fills
+   the screen. 30rem keeps 1280x600 (150% zoom) in the fixed layout: the
+   Illinois header, banner and smallest chat need about 434px. Touch screens
+   stay in the fixed layout, so focusing the input on a phone (its keyboard
+   shrinks the viewport) does not switch layouts. */
+@media (max-height: 30rem) and (pointer: fine) {
+    body.fill-viewport > :has(> #main-content) {
+        height: auto;
+        min-height: 100vh !important;
+        min-height: 100dvh !important;
+    }
+    /* Only the width stays contained (as themes/illinois sets it). */
+    body.fill-viewport #main-content {
+        contain: inline-size;
+    }
+    body.fill-viewport .chat-page-layout {
+        flex: none;
+        height: 100vh;
+        height: 100dvh;
+    }
+}
 
 /* ── Chat page layout ────────────────────────────────────────── */
 .chat-page-layout {
