@@ -35,21 +35,39 @@ CILogon provides federated login for research institutions (universities, nation
 3. Request these scopes: `openid email profile org.cilogon.userinfo`
 4. Note your `client_id` and `client_secret`
 
-### 3. Configure
+### 3. Set up Docker Compose
 
-Copy the example config and edit it:
+Copy the example compose file:
+
+```bash
+cp docker-compose.yml.example docker-compose.yml
+```
+
+Then edit `docker-compose.yml`:
+- **File ownership.** The `lumen` image runs as UID/GID 65532 and writes to `./lumen`, which the compose file
+  mounts at `/app/instance`. Before starting (and before pulling a new image when upgrading), run
+  `sudo chown -R 65532:65532 ./lumen`, or add `user: "1000:1000"` to both the `lumen` and `lumen-upgrade` services.
+- **ACME email.** Replace `admin@example.com` in `--certificatesresolvers.myresolver.acme.email=...` with your
+  email address, for Let's Encrypt.
+- **Domain.** Replace `lumen.example.com` in the Traefik rule ``Host(`lumen.example.com`)`` with your domain.
+
+### 4. Configure
+
+Copy the example config into `./lumen` (the compose file reads it as `/app/instance/config.yaml`) and edit it:
 
 ```bash
 cp config.yaml.example lumen/config.yaml
 ```
 
 At minimum, set:
-- `app.secret_key` — a long random string
+- `app.secret_key` — a long random string (`openssl rand -hex 32`)
+- `app.encryption_key` — a different long random string (`openssl rand -hex 32`); Lumen refuses to start without it
+- `app.debug: false` — the example ships `debug: true`, which is for local development only
 - `oauth2.client_id` and `oauth2.client_secret` — from CILogon
 - `admins` — your email address
 - `models` — at least one model endpoint (see below)
 
-### 4. Start the stack
+### 5. Start the stack
 
 ```bash
 docker compose up -d
@@ -146,7 +164,7 @@ uv run lumen
 
 Visit `http://localhost:5001`, click **Login**, and you'll be auto-logged in as `dev@example.com`.
 
-> **Note:** The `dev_user` option skips OAuth entirely and only works when `app.debug` is `true` (it returns 404 otherwise), so it is safe to leave configured but inert in non-debug deployments. Remove it (or leave it empty) to use normal CILogon authentication.
+> **Note:** The `dev_user` option skips OAuth entirely and is for local development only. It requires `app.debug: true`: when `app.debug` is off (so the session cookie is secure), Lumen logs an error and refuses to start while `dev_user` is set. Remove it (or leave it empty) to use normal CILogon authentication, and always remove it before deploying.
 
 ---
 
@@ -278,7 +296,6 @@ Auto-join rules add users to a group at login based on their CILogon attributes 
 
 ```yaml
 chat:
-  remove: hide   # "hide" = soft-delete (recoverable) | "delete" = permanent
   upload:
     max_size_mb: 10           # maximum file upload size
     max_text_chars: 100000    # maximum extracted text before truncation
@@ -392,6 +409,8 @@ api:
     token: "a-long-random-string"   # leave empty to disable
 ```
 
+> **Deprecated:** `api.monitoring.token` is removed in 2.7, and Lumen logs a warning on every config load while it is set. Use a **monitoring key** instead: an admin creates one on their Profile (**Key type: Monitoring**, prefix `sk_monitor_`). See [`api.monitoring`](docs/admin/config-application.md#apimonitoring) in the Admin Guide.
+
 ### Prometheus metrics
 
 Configured under the `api:` section:
@@ -400,9 +419,11 @@ Configured under the `api:` section:
 api:
   prometheus:
     enabled: true
-    token: "a-long-random-string"   # optional; Bearer token auth for /metrics
+    token: "a-long-random-string"   # required; Bearer token for /metrics (empty disables Prometheus)
     multiproc_dir: "/tmp/prom"      # required for multi-worker aggregation (mount as shared volume)
 ```
+
+`token` is required: `/metrics` only answers requests that send it as a Bearer token. With `enabled: true` and an empty `token`, Lumen logs an error at startup and disables Prometheus.
 
 On PostgreSQL, `/metrics` also reports TimescaleDB health. Each worker process caches its own
 check and refreshes it on the metrics snapshot thread every `ceil(300 / I) × I` seconds, where
