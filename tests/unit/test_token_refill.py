@@ -280,12 +280,12 @@ def test_new_balance_created_with_last_refill_at(app, test_user, test_model):
         from lumen.extensions import db
         from lumen.models.entity_balance import EntityBalance
         from lumen.models.entity_limit import EntityLimit
-        from lumen.services.llm import subtract_coins
+        from lumen.services.llm import check_coin_budget, subtract_coins
         from lumen.services.token_refill import refill_coin_balances
         db.session.add(EntityLimit(entity_id=entity_id, max_coins=100, refresh_coins=10, starting_coins=50))
         db.session.commit()
 
-        subtract_coins(entity_id, model_id, 1.0)
+        subtract_coins(entity_id, model_id, 1.0, effective=check_coin_budget(entity_id, model_id).effective)
         db.session.commit()
 
         bal = db.session.execute(select(EntityBalance).filter_by(entity_id=entity_id)).scalar_one_or_none()

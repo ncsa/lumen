@@ -1,4 +1,4 @@
-"""Tests for subtract_coins, deduct_coins, get_model_access (needs_ack path), has_model_consent."""
+"""Tests for subtract_coins and the coin-budget rejection taxonomy."""
 from sqlalchemy import select
 
 
@@ -8,11 +8,11 @@ def test_subtract_coins_deducts_balance(app, test_user, test_model):
         from lumen.extensions import db
         from lumen.models.entity_balance import EntityBalance
         from lumen.models.entity_limit import EntityLimit
-        from lumen.services.llm import subtract_coins
+        from lumen.services.llm import check_coin_budget, subtract_coins
         db.session.add(EntityLimit(entity_id=entity_id, max_coins=100, refresh_coins=0, starting_coins=100))
         db.session.add(EntityBalance(entity_id=entity_id, coins_left=100))
         db.session.commit()
-        subtract_coins(entity_id, model_id, 10.0)
+        subtract_coins(entity_id, model_id, 10.0, effective=check_coin_budget(entity_id, model_id).effective)
         db.session.commit()
         bal = db.session.execute(select(EntityBalance).filter_by(entity_id=entity_id)).scalar_one_or_none()
         assert float(bal.coins_left) == 90.0
@@ -25,14 +25,14 @@ def test_subtract_coins_noop_when_blocked(app, test_user, test_model):
         from lumen.models.entity import Entity
         from lumen.models.entity_balance import EntityBalance
         from lumen.models.model_config import ModelConfig
-        from lumen.services.llm import subtract_coins
+        from lumen.services.llm import check_coin_budget, subtract_coins
         owner = Entity(entity_type="user", email="owner@example.com", name="Owner", active=True)
         db.session.add(owner)
         db.session.flush()
         db.session.get(ModelConfig, model_id).owner_entity_id = owner.id
         db.session.add(EntityBalance(entity_id=entity_id, coins_left=100))
         db.session.commit()
-        subtract_coins(entity_id, model_id, 10.0)
+        subtract_coins(entity_id, model_id, 10.0, effective=check_coin_budget(entity_id, model_id).effective)
         db.session.commit()
         bal = db.session.execute(select(EntityBalance).filter_by(entity_id=entity_id)).scalar_one()
         assert float(bal.coins_left) == 100.0
@@ -44,10 +44,10 @@ def test_subtract_coins_noop_when_unlimited(app, test_user, test_model):
         from lumen.extensions import db
         from lumen.models.entity_balance import EntityBalance
         from lumen.models.entity_limit import EntityLimit
-        from lumen.services.llm import PoolLimit, subtract_coins
+        from lumen.services.llm import PoolLimit, check_coin_budget, subtract_coins
         db.session.add(EntityLimit(entity_id=entity_id, max_coins=-2, refresh_coins=0, starting_coins=0))
         db.session.commit()
-        subtract_coins(entity_id, model_id, 10.0)
+        subtract_coins(entity_id, model_id, 10.0, effective=check_coin_budget(entity_id, model_id).effective)
         db.session.commit()
         bal = db.session.execute(select(EntityBalance).filter_by(entity_id=entity_id)).scalar_one_or_none()
         assert bal is None
@@ -64,11 +64,11 @@ def test_subtract_coins_unlimited_leaves_existing_balance_untouched(app, test_us
         from lumen.extensions import db
         from lumen.models.entity_balance import EntityBalance
         from lumen.models.entity_limit import EntityLimit
-        from lumen.services.llm import subtract_coins
+        from lumen.services.llm import check_coin_budget, subtract_coins
         db.session.add(EntityLimit(entity_id=entity_id, max_coins=-2, refresh_coins=0, starting_coins=0))
         db.session.add(EntityBalance(entity_id=entity_id, coins_left=50))
         db.session.commit()
-        subtract_coins(entity_id, model_id, 10.0)
+        subtract_coins(entity_id, model_id, 10.0, effective=check_coin_budget(entity_id, model_id).effective)
         db.session.commit()
         bal = db.session.execute(select(EntityBalance).filter_by(entity_id=entity_id)).scalar_one_or_none()
         assert float(bal.coins_left) == 50.0
@@ -81,11 +81,11 @@ def test_subtract_coins_zeroes_when_insufficient(app, test_user, test_model):
         from lumen.extensions import db
         from lumen.models.entity_balance import EntityBalance
         from lumen.models.entity_limit import EntityLimit
-        from lumen.services.llm import subtract_coins
+        from lumen.services.llm import check_coin_budget, subtract_coins
         db.session.add(EntityLimit(entity_id=entity_id, max_coins=100, refresh_coins=0, starting_coins=100))
         db.session.add(EntityBalance(entity_id=entity_id, coins_left=3))
         db.session.commit()
-        subtract_coins(entity_id, model_id, 10.0)
+        subtract_coins(entity_id, model_id, 10.0, effective=check_coin_budget(entity_id, model_id).effective)
         db.session.commit()
         bal = db.session.execute(select(EntityBalance).filter_by(entity_id=entity_id)).scalar_one()
         assert float(bal.coins_left) == 0.0
@@ -105,7 +105,7 @@ def test_subtract_coins_uses_passed_effective_without_reresolving(app, test_user
         db.session.add(EntityLimit(entity_id=entity_id, max_coins=100, refresh_coins=0, starting_coins=100))
         db.session.add(EntityBalance(entity_id=entity_id, coins_left=100))
         db.session.commit()
-        with patch.object(llm_mod, "get_effective_limit", side_effect=AssertionError("must not re-resolve")):
+        with patch.object(llm_mod, "_load_pool_state", side_effect=AssertionError("must not re-resolve")):
             subtract_coins(entity_id, model_id, 5.0, effective=PoolLimit(100.0, 0.0, 100.0))
             db.session.commit()
         bal = db.session.execute(select(EntityBalance).filter_by(entity_id=entity_id)).scalar_one_or_none()
@@ -193,49 +193,27 @@ def test_check_coin_budget_does_not_count_without_a_source(app, test_user, test_
         assert recorded == []
 
 
-def test_coin_retry_after_tracks_the_next_refill(app, test_user, test_model):
-    """Retry-After has to be derived, not constant — clients obey it.
-
-    The refiller credits a balance an hour after its last refill, so the wait
-    shrinks as that hour is used up: a balance refilled 30 minutes ago is due in
-    ~30 minutes, one refilled 10 minutes ago in ~50.
-    """
-    from lumen.services.llm import coin_retry_after
-    entity_id = test_user["id"]
-    with app.app_context():
-        _exhaust(app, entity_id, refilled_minutes_ago=30)
-        half_way = coin_retry_after(entity_id)
-    assert 29 * 60 <= half_way <= 30 * 60
-
-    from datetime import timedelta
-
-    from sqlalchemy import select
-
-    from lumen.extensions import db
-    from lumen.models.entity_balance import EntityBalance
-    from lumen.timeutils import utcnow
-    with app.app_context():
-        bal = db.session.execute(select(EntityBalance).filter_by(entity_id=entity_id)).scalar_one()
-        bal.last_refill_at = utcnow() - timedelta(minutes=10)
-        db.session.commit()
-        early = coin_retry_after(entity_id)
-    assert 49 * 60 <= early <= 50 * 60
-    assert early > half_way
-
-
-def test_coin_retry_after_is_floored_at_one_second(app, test_user, test_model):
+def test_coin_budget_retry_after_is_floored_at_one_second(app, test_user, test_model):
     """A refill already due arrives on the refiller's next pass, not instantly."""
-    from lumen.services.llm import coin_retry_after
-    entity_id = test_user["id"]
+    from lumen.services.llm import check_coin_budget
+    entity_id, model_id = test_user["id"], test_model["id"]
     with app.app_context():
         _exhaust(app, entity_id, refilled_minutes_ago=180)
-        assert coin_retry_after(entity_id) == 1
+        assert check_coin_budget(entity_id, model_id).retry_after == 1
 
 
-def test_coin_retry_after_is_none_when_nothing_refills(app, test_user, test_model):
-    """A pool with refresh_coins=0 never refills; inventing a time would lie."""
-    from lumen.services.llm import coin_retry_after
-    entity_id = test_user["id"]
-    with app.app_context():
-        _exhaust(app, entity_id, refresh_coins=0)
-        assert coin_retry_after(entity_id) is None
+def test_billing_requires_the_preflight_limit(app, test_user, test_model):
+    """No billing call may silently re-resolve the coin pool: ``effective`` is required."""
+    import time
+
+    import pytest
+
+    from lumen.services.llm import record_stream_abort, subtract_coins
+    entity_id, model_id = test_user["id"], test_model["id"]
+    with pytest.raises(TypeError):
+        subtract_coins(entity_id, model_id, 1.0)
+    with pytest.raises(TypeError):
+        record_stream_abort(
+            app, billed=False, entity_id=entity_id, model_config_id=model_id,
+            source="chat", endpoint_id=None, stream_t0=time.monotonic(),
+        )

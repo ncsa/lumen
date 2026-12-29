@@ -11,12 +11,11 @@ from lumen.services.llm import (
     _resolve_single_access,
     ack_notice_text,
     bulk_model_access_info,
+    check_coin_budget,
     consent_state,
     entity_has_unlimited_pool,
-    get_model_access,
     get_model_access_status,
     get_pool_limit,
-    has_model_consent,
 )
 from tests.conftest import make_group_with_member, make_project, set_model_owner
 
@@ -24,6 +23,12 @@ from tests.conftest import make_group_with_member, make_project, set_model_owner
 @pytest.fixture
 def ids(app, test_user, test_model):
     return test_user["id"], test_model["id"]
+
+
+@pytest.fixture
+def pool(app, monkeypatch):
+    """An unlimited default pool, so model access alone decides check_coin_budget."""
+    monkeypatch.setitem(app.config, "TOKEN_DEFAULTS", {"max": -2, "refresh": 0, "starting": 0})
 
 
 def _make_entity(entity_type="user", email="other@example.com", name="Other"):
@@ -80,24 +85,24 @@ def test_public_model_allowed_for_project(app, ids):
 # Ownership
 # ---------------------------------------------------------------------------
 
-def test_owner_sees_own_model(app, ids):
+def test_owner_sees_own_model(app, ids, pool):
     entity_id, model_id = ids
     with app.app_context():
         set_model_owner(model_id, entity_id)
         assert get_model_access_status(entity_id, model_id) == "allowed"
-        assert get_model_access(entity_id, model_id) is True
+        assert check_coin_budget(entity_id, model_id).ok is True
 
 
-def test_owned_model_blocked_for_non_owner(app, ids):
+def test_owned_model_blocked_for_non_owner(app, ids, pool):
     entity_id, model_id = ids
     with app.app_context():
         owner_id = _make_entity()
         set_model_owner(model_id, owner_id)
         assert get_model_access_status(entity_id, model_id) == "blocked"
-        assert get_model_access(entity_id, model_id) is False
+        assert check_coin_budget(entity_id, model_id).reason == "no_access"
 
 
-def test_group_member_blocked_from_owned_model(app, ids):
+def test_group_member_blocked_from_owned_model(app, ids, pool):
     """Group membership never grants an owned model."""
     entity_id, model_id = ids
     with app.app_context():
@@ -105,7 +110,7 @@ def test_group_member_blocked_from_owned_model(app, ids):
         set_model_owner(model_id, owner_id)
         make_group_with_member(entity_id)
         assert get_model_access_status(entity_id, model_id) == "blocked"
-        assert get_model_access(entity_id, model_id) is False
+        assert check_coin_budget(entity_id, model_id).reason == "no_access"
 
 
 def test_project_group_member_blocked_from_owned_model(app, ids):
@@ -122,7 +127,7 @@ def test_project_group_member_blocked_from_owned_model(app, ids):
 # disabled / end_date always block, even for the owner
 # ---------------------------------------------------------------------------
 
-def test_disabled_model_blocked_even_for_owner(app, ids):
+def test_disabled_model_blocked_even_for_owner(app, ids, pool):
     entity_id, model_id = ids
     with app.app_context():
         from lumen.extensions import db
@@ -131,10 +136,10 @@ def test_disabled_model_blocked_even_for_owner(app, ids):
         db.session.get(ModelConfig, model_id).disabled = True
         db.session.commit()
         assert get_model_access_status(entity_id, model_id) == "blocked"
-        assert get_model_access(entity_id, model_id) is False
+        assert check_coin_budget(entity_id, model_id).reason == "no_access"
 
 
-def test_expired_model_blocked_even_for_owner(app, ids):
+def test_expired_model_blocked_even_for_owner(app, ids, pool):
     entity_id, model_id = ids
     with app.app_context():
         from datetime import timedelta
@@ -143,7 +148,7 @@ def test_expired_model_blocked_even_for_owner(app, ids):
         set_model_owner(model_id, entity_id)
         _set_end_date(app, model_id, utcnow() - timedelta(days=1))
         assert get_model_access_status(entity_id, model_id) == "blocked"
-        assert get_model_access(entity_id, model_id) is False
+        assert check_coin_budget(entity_id, model_id).reason == "no_access"
 
 
 # ---------------------------------------------------------------------------
@@ -181,23 +186,23 @@ def test_early_access_for_owner(app, ids):
 
 
 # ---------------------------------------------------------------------------
-# get_model_access (chat gate) and consent
+# check_coin_budget (chat and API gate) and consent
 # ---------------------------------------------------------------------------
 
-def test_public_model_allows_chat(app, ids):
+def test_public_model_allows_chat(app, ids, pool):
     entity_id, model_id = ids
     with app.app_context():
-        assert get_model_access(entity_id, model_id) is True
+        assert check_coin_budget(entity_id, model_id).ok is True
 
 
-def test_needs_ack_blocks_chat_without_consent(app, ids):
+def test_needs_ack_blocks_chat_without_consent(app, ids, pool):
     entity_id, model_id = ids
     with app.app_context():
         _set_needs_ack(app, model_id)
-        assert get_model_access(entity_id, model_id) is False
+        assert check_coin_budget(entity_id, model_id).reason == "needs_consent"
 
 
-def test_needs_ack_allows_chat_with_consent(app, ids):
+def test_needs_ack_allows_chat_with_consent(app, ids, pool):
     entity_id, model_id = ids
     with app.app_context():
         from lumen.extensions import db
@@ -210,44 +215,28 @@ def test_needs_ack_allows_chat_with_consent(app, ids):
             consented_at=utcnow(),
         ))
         db.session.commit()
-        assert get_model_access(entity_id, model_id) is True
+        assert check_coin_budget(entity_id, model_id).ok is True
 
 
-def test_has_model_consent_unknown_model_fails_closed(app, ids):
+def test_unknown_model_fails_closed(app, ids):
     entity_id, _ = ids
     with app.app_context():
-        assert has_model_consent(entity_id, 999999) is False
-
-
-def test_get_model_access_reuses_bulk_consent_result(monkeypatch):
-    entity_id, model_id = 1, 7
-    monkeypatch.setattr(
-        "lumen.services.llm.bulk_model_access_info",
-        lambda *_args, **_kwargs: ({model_id: "needs_ack"}, {model_id: object()}),
-    )
-
-    def unexpected_second_consent_lookup(*_args, **_kwargs):
-        raise AssertionError("get_model_access performed a second consent lookup")
-
-    monkeypatch.setattr(
-        "lumen.services.llm.has_model_consent",
-        unexpected_second_consent_lookup,
-    )
-    assert get_model_access(entity_id, model_id) is True
+        with pytest.raises(ValueError):
+            check_coin_budget(entity_id, 999999)
 
 
 # ---------------------------------------------------------------------------
 # early_access consent — second acknowledgement requirement, per-requirement
 # ---------------------------------------------------------------------------
 
-def test_early_access_blocks_chat_without_consent(app, ids):
+def test_early_access_blocks_chat_without_consent(app, ids, pool):
     entity_id, model_id = ids
     with app.app_context():
         _set_early_access(app, model_id)
-        assert get_model_access(entity_id, model_id) is False
+        assert check_coin_budget(entity_id, model_id).reason == "needs_consent"
 
 
-def test_early_access_allows_chat_with_early_ack(app, ids):
+def test_early_access_allows_chat_with_early_ack(app, ids, pool):
     entity_id, model_id = ids
     with app.app_context():
         from lumen.extensions import db
@@ -256,10 +245,10 @@ def test_early_access_allows_chat_with_early_ack(app, ids):
         _set_early_access(app, model_id)
         db.session.add(EntityModelConsent(entity_id=entity_id, model_config_id=model_id, early_access_at=utcnow()))
         db.session.commit()
-        assert get_model_access(entity_id, model_id) is True
+        assert check_coin_budget(entity_id, model_id).ok is True
 
 
-def test_needs_ack_consent_does_not_cover_later_early_access(app, ids):
+def test_needs_ack_consent_does_not_cover_later_early_access(app, ids, pool):
     """A model that gains early_access after the user consented must re-prompt."""
     entity_id, model_id = ids
     with app.app_context():
@@ -269,14 +258,14 @@ def test_needs_ack_consent_does_not_cover_later_early_access(app, ids):
         _set_needs_ack(app, model_id)
         db.session.add(EntityModelConsent(entity_id=entity_id, model_config_id=model_id, consented_at=utcnow()))
         db.session.commit()
-        assert has_model_consent(entity_id, model_id) is True
+        assert check_coin_budget(entity_id, model_id).ok is True
         _set_early_access(app, model_id)
-        assert has_model_consent(entity_id, model_id) is False
+        assert check_coin_budget(entity_id, model_id).reason == "needs_consent"
         _, consent_map = bulk_model_access_info(entity_id, [model_id])
         assert model_id not in consent_map
 
 
-def test_both_requirements_satisfied(app, ids):
+def test_both_requirements_satisfied(app, ids, pool):
     entity_id, model_id = ids
     with app.app_context():
         from lumen.extensions import db
@@ -287,7 +276,7 @@ def test_both_requirements_satisfied(app, ids):
         db.session.add(EntityModelConsent(entity_id=entity_id, model_config_id=model_id,
                                           consented_at=utcnow(), early_access_at=utcnow()))
         db.session.commit()
-        assert has_model_consent(entity_id, model_id) is True
+        assert check_coin_budget(entity_id, model_id).ok is True
         _, consent_map = bulk_model_access_info(entity_id, [model_id])
         assert model_id in consent_map
 
@@ -444,12 +433,12 @@ def test_resolve_single_access_end_date_boundary(frozen_llm_now, end_date, expec
     assert _resolve_single_access(False, None, model_end_date=end_date) == expected
 
 
-def test_model_blocked_at_exact_end_date(app, ids, frozen_llm_now):
+def test_model_blocked_at_exact_end_date(app, ids, pool, frozen_llm_now):
     entity_id, model_id = ids
     with app.app_context():
         _set_end_date(app, model_id, NOW)
         assert get_model_access_status(entity_id, model_id) == "blocked"
-        assert get_model_access(entity_id, model_id) is False
+        assert check_coin_budget(entity_id, model_id).reason == "no_access"
 
 
 def test_future_end_date_still_allowed(app, ids):
@@ -550,7 +539,7 @@ def test_blocked_model_is_counted_as_no_access(app, ids, test_model, monkeypatch
 
 
 def test_unacknowledged_model_is_counted_as_needs_consent(app, ids, test_model, monkeypatch):
-    """Both refusals are one None from get_effective_limit, and they are not the same.
+    """Both refusals deny access, and they are not the same.
 
     "Acknowledge this model" is the user's to fix from the model detail page;
     "no access" is not. A taxonomy that merged them would hide a support queue.

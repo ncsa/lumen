@@ -109,7 +109,7 @@ def chat_page():
     model_ids = [m.id for m in all_models]
     # Bulk-resolve access and consents to avoid N+1 per-model DB queries
     access_statuses, consent_map = bulk_model_access_info(entity_id, model_ids)
-    # Pool limit is entity-level; fetch once rather than once per model via get_effective_limit
+    # Pool limit is entity-level; fetch once rather than once per model
     pool = get_pool_limit(entity_id)
 
     # Include models that are accessible, funded, and have healthy endpoints.
