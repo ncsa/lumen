@@ -88,6 +88,15 @@ VENDORED = {
 THEMES = ["default", "illinois", "uic", "uis"]
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
+# An authorization-code request (/oauth/authorize) for a key with this name: its
+# consent page shows the destination, and for "contrast-key", which the user
+# already has, the existing-key block with Approve disabled until it is ticked.
+AUTHORIZE = ("/oauth/authorize?response_type=code&client_id=lumen-cli&name={key_name}"
+             "&redirect_uri=http://localhost:8123/callback&state=contrast&code_challenge_method=S256"
+             "&code_challenge=" + "A" * 43)
+AUTHORIZE_NEW = AUTHORIZE.format(key_name="contrast-new")
+AUTHORIZE_EXISTING = AUTHORIZE.format(key_name="contrast-key")
+
 # (path, state, selectors the page must contain): the help index with its
 # active sidebar link, and a help page with inline code, a table, a blockquote
 # and a link inside the blockquote. The selectors prove the page under test was
@@ -117,6 +126,8 @@ SKIPS: dict[tuple[str, str], dict[str, str]] = {
     ("/profile", "edit expiry dialog"): {"#edit-key-ttl-select": _SELECT},
     ("/connect", "user, default"): {"#connect-model": _SELECT},
     ("/device?code={device_code}", "user, consent"): {"#consent-key-ttl": _SELECT},
+    (AUTHORIZE_NEW, "user, code flow, new key"): {"#consent-key-ttl": _SELECT},
+    (AUTHORIZE_EXISTING, "user, code flow, existing key"): {"#consent-key-ttl": _SELECT},
     ("/usage", "user, with data"): {"#period-select": _SELECT},
     ("/usage", "admin, with data"): {"#period-select": _SELECT},
     ("/projects", "user, active and inactive"): {"#project-per-page": _SELECT},
@@ -149,17 +160,17 @@ _AUDIT_LINKS = {
 }
 KNOWN_FAILURES: dict[tuple[str, str, str], set[str]] = {
     # Shared chrome and public pages.
-    **{("/connect", "user, default", theme): _CONNECT_CODE for theme in THEMES},
-    # The consent page's outline-warning acknowledge button: #ffc107 on white, 1.63:1.
+    **{("/connect", "user, default", theme): set(_CONNECT_CODE) for theme in THEMES},
+    # The consent page's outline-warning acknowledge button, in both flows: #ffc107 on white, 1.63:1.
     **{("/device?code={device_code}", "user, consent", theme): {".btn-sm"} for theme in THEMES},
+    **{(AUTHORIZE_NEW, "user, code flow, new key", theme): {".btn-sm"} for theme in THEMES},
+    **{(AUTHORIZE_EXISTING, "user, code flow, existing key", theme): {".btn-sm"} for theme in THEMES},
     # Chat, usage and models. The message info icon is #a9adb1 on #f8f9fa, 2.14:1; a link in an
     # assistant reply is #0d6efd on the theme's bubble colour.
     **{("/chat", "user, conversation", theme): {".info-icon", 'a[href$="example.com"]'} for theme in THEMES},
     # Projects, groups and admin pages. The config editor's Reset button is #6c757d on #f8f9fa, 4.44:1.
     **{("/admin/config", "admin, default", theme): {"#btn-reset"} for theme in THEMES},
-    ("/admin/audit", "admin, every action kind", "default"): _AUDIT_LINKS,
-    ("/admin/audit", "admin, every action kind", "uic"): _AUDIT_LINKS,
-    ("/admin/audit", "admin, every action kind", "uis"): _AUDIT_LINKS,
+    **{("/admin/audit", "admin, every action kind", theme): set(_AUDIT_LINKS) for theme in ("default", "uic", "uis")},
 }
 
 STYLESHEET_LOADED = """async theme => {
@@ -532,6 +543,10 @@ def _seed_site(app, user_id, admin_id):
                    revoked_by_entity_id=admin_id),
         ])
 
+        # The user's own key that the authorization-code consent page offers to replace.
+        db.session.add(APIKey(entity_id=user_id, created_by_entity_id=user_id, name="contrast-key",
+                              key_hash="d" * 64, key_hint="sk_user...000d", created_at=now - timedelta(days=5)))
+
         # Groups: an active one the admin owns, with a rule, and an inactive one; the user is in both.
         group = Group(name="contrast-group", active=True, description="People in the contrast test.")
         inactive_group = Group(name="inactive-group", active=False)
@@ -662,6 +677,10 @@ SITE_CASES = [
     ("user", "/device", "code entry", HTTPStatus.OK, None, None, ["input"], None),
     ("user", "/device?code={device_code}", "consent", HTTPStatus.OK, None, None, ["form"], None),
     ("user", "/device/error", "unknown code", HTTPStatus.BAD_REQUEST, None, None, ["h1"], None),
+    ("user", AUTHORIZE_NEW, "code flow, new key", HTTPStatus.OK, None, None,
+     ["p.text-break.text-muted", "#consent-key-ttl", "#approve-btn:enabled"], None),
+    ("user", AUTHORIZE_EXISTING, "code flow, existing key", HTTPStatus.OK, None, None,
+     ["p.text-break.text-muted", "#overwrite-key", ".form-check .form-text", "#approve-btn:disabled"], None),
     # Chat, usage and models.
     ("user", "/chat", "conversation", HTTPStatus.OK, None, _chat_conversation,
      [".chat-bubble-user", ".chat-bubble-assistant", ".msg-meta", ".attach-chip"], None),
@@ -685,6 +704,8 @@ SITE_CASES = [
      ["#ack-accept-btn"], "#ackModal"),
     ("user", "/models/consented-model", "acknowledged", HTTPStatus.OK, None, None,
      [".card.border-warning .local-datetime"], None),
+    # No access: the page of a model only its owner may use answers 404 to everyone else.
+    ("user", "/models/private-model", "no access", HTTPStatus.NOT_FOUND, None, None, [".alert-success"], None),
     ("admin", "/models/private-model", "admin access card", HTTPStatus.OK, None, None,
      ["#model-access-owner"], None),
     # Projects, groups and admin pages.
