@@ -136,6 +136,15 @@ def test_math_in_a_raw_html_attribute_is_not_injected(chat, stored_reply):
     _assert_not_injected(page, chat)
 
 
+def test_math_nested_in_a_later_region_keeps_its_source_in_an_attribute(chat, stored_reply):
+    # The $...$ pass captures the already extracted \(x\) region.
+    title = "Price $5 (\\(x\\))–$10"
+    page = _show_stored(chat, stored_reply, f'<a title="{title}">x</a>')
+
+    assert page.get_attribute(f"{BUBBLE} a", "title") == title
+    assert chat.errors == []
+
+
 def test_math_in_a_markdown_link_title_is_not_injected(chat, stored_reply):
     page = _show_stored(chat, stored_reply, LINK_TITLE_PAYLOAD)
 
