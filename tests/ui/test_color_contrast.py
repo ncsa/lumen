@@ -161,8 +161,8 @@ RUN_AXE = """async context => {
             const fg = bg && color.getForegroundColor(node.element, false, bg);
             if (!bg || !fg) continue;
             const style = getComputedStyle(node.element);
-            const points = Math.ceil(parseFloat(style.fontSize) * 72) / 96;
-            const result = color.hasValidContrastRatio(bg, fg, points, parseFloat(style.fontWeight) >= 700);
+            const result = color.hasValidContrastRatio(bg, fg, parseFloat(style.fontSize),
+                                                       parseFloat(style.fontWeight) >= 700);
             Object.assign(node, {
                 kind: result.isValid ? 'passed' : 'violations',
                 fg: fg.toHexString(), bg: bg.toHexString(),
@@ -209,7 +209,9 @@ def _page_opener(client, browser):
     pages = []
 
     def _open(path):
-        page = browser.new_page()
+        # Bootstrap turns its fades off for reduced motion, so a tab or dialog is
+        # fully opaque once it is shown, and axe measures its final colours.
+        page = browser.new_page(reduced_motion="reduce")
         pages.append(page)
         page.set_default_timeout(10_000)
         page.route("**/*", handle)
@@ -265,6 +267,8 @@ def _assert_contrast(page, path, state, theme, expected, context=None):
     missing = page.evaluate(STYLESHEET_LOADED, theme)
     assert missing == [], f"stylesheet not loaded on {path}: {missing}"
     _show_everything(page)
+    # Measure only once nothing fades any more: text half faded in fails or passes by timing.
+    page.evaluate("() => Promise.all(document.getAnimations().map(animation => animation.finished))")
     page.add_script_tag(content=AXE_JS.read_text())
     nodes = page.evaluate(RUN_AXE, context)
 
