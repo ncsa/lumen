@@ -282,13 +282,15 @@ def _page_opener(client, browser):
 
     pages = []
 
-    def _open(path, status=HTTPStatus.OK):
+    def _open(path, status=HTTPStatus.OK, prepare=None):
         # Bootstrap turns its fades off for reduced motion, so a tab or dialog is
         # fully opaque once it is shown, and axe measures its final colours.
         page = browser.new_page(reduced_motion="reduce")
         pages.append(page)
         page.set_default_timeout(10_000)
         page.route("**/*", handle)
+        if prepare:
+            prepare(page)  # routes added later take precedence over handle
         response = page.goto(f"{ORIGIN}{path}")
         assert response.status == status, f"{path} answered {response.status}, expected {status}"
         return page
@@ -635,14 +637,21 @@ def _chat_conversation(page):
     page.wait_for_selector(".thinking-block[open] .thinking-text")
 
 
-def _usage_with_data(page):
+def _usage_stubs(page):
+    # Installed before the first load: a reload would render the page again
+    # without the flash messages, which the first render consumed.
     page.add_init_script(CHART_STUB)
     for endpoint, body in (("summary", USAGE_SUMMARY), ("heatmap", USAGE_HEATMAP)):
         page.route(f"**/api/usage/{endpoint}?**", lambda route, request, body=body: route.fulfill(
             status=200, content_type="application/json", body=json.dumps(body)))
-    page.reload()
+
+
+def _usage_with_data(page):
     page.wait_for_function("document.getElementById('stat-tokens').textContent === '5.7 million'")
     page.wait_for_selector("#heatmap-body td")
+
+
+_usage_with_data.prepare = _usage_stubs
 
 
 def _project_keys(page):
@@ -755,9 +764,15 @@ def test_site_text_contrast(app, client, browser, test_user, admin_user, monkeyp
     _open, pages = _page_opener(client, browser)
     try:
         with _theme(app, theme):
-            page = _open(path.format(**ids), status)
+            page = _open(path.format(**ids), status, prepare=getattr(action, "prepare", None))
             if action:
                 action(page)
+            if who != "anon":  # the landing page does not extend base.html
+                hidden = [f"alert-{category}" for category in FLASH_CATEGORIES
+                          if not page.locator(f".alert-{category}", has_text=f"A {category} message.").is_visible()]
+                if not page.locator(".announcement-banner").is_visible():
+                    hidden.append("announcement banner")
+                assert hidden == [], f"{path} ({who}, {state}) does not show {hidden}"
             _assert_contrast(page, path, f"{who}, {state}", theme, expected, context)
     finally:
         for page in pages:
